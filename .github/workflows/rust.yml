@@ -30,6 +30,24 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+  # The desktop apps use platform code (audio devices, screen capture,
+  # credential stores, autostart) that only compiles on its own system.
+  # Check it on every push rather than finding out at release time.
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - name: Lints
+        run: cargo clippy -p campfire-app -p campfire-host -p campfire-serverd --all-targets --locked -- -D warnings
+
   android:
     runs-on: ubuntu-latest
     steps:
