@@ -83,6 +83,10 @@ mod imp {
 
     pub fn ask_for_microphone() {}
 
+    /// A call started or ended. Desktops keep running in the background
+    /// anyway.
+    pub fn call_going(_going: bool) {}
+
     pub fn notify(title: &str, body: &str) {
         // Screenshots of the app shouldn't pop up on the desktop.
         if std::env::var_os("CAMPFIRE_APP_PREVIEW").is_some() {
@@ -160,6 +164,12 @@ mod imp {
 
     pub fn ask_for_microphone() {
         android::ask_for_microphone();
+    }
+
+    /// A call started or ended: keep the app (and the microphone) running in
+    /// the background while it lasts.
+    pub fn call_going(going: bool) {
+        android::call_service(going);
     }
 }
 

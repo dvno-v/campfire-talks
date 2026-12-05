@@ -16,7 +16,7 @@ use crate::text::{self, Mentions};
 use crate::worker::ServerKey;
 use crate::{
     AppState, CallPerson, ChannelItem, DraftImage, GifItem, ImageItem, MemberItem, MessageItem,
-    ReactionItem, ServerItem, media,
+    ReactionItem, ServerItem, media, platform,
 };
 
 /// Louder than this counts as speaking.
@@ -222,51 +222,6 @@ impl Controller {
         let online = |id: UserId| snapshot.is_some_and(|s| s.online.contains(&id));
         let user = |id: UserId| snapshot.and_then(|s| s.members.iter().find(|m| m.id == id));
 
-        // Who is in each call, and who is speaking in mine.
-        let my_call = self.call.as_ref().filter(|call| call.key == key);
-        let levels: std::collections::HashMap<u16, f32> = my_call
-            .map(|call| call.levels().into_iter().collect())
-            .unwrap_or_default();
-        let call_people = |channel: ChannelId| -> Vec<CallPerson> {
-            let Some((_, participants)) =
-                snapshot.and_then(|s| s.calls.iter().find(|(id, _)| *id == channel))
-            else {
-                return Vec::new();
-            };
-            let mine = my_call.filter(|call| call.channel == channel);
-            participants
-                .iter()
-                .map(|p| {
-                    let name =
-                        user(p.user).map_or_else(|| "Someone".to_string(), |u| u.username.clone());
-                    let me = mine.is_some_and(|call| call.slot == p.slot);
-                    CallPerson {
-                        slot: i32::from(p.slot),
-                        sharing: if me {
-                            my_call.is_some_and(|c| c.sharing)
-                        } else {
-                            p.sharing_screen
-                        },
-                        initials: text::initials(&name).into(),
-                        tone: text::tone(&name),
-                        name: name.into(),
-                        speaking: mine.is_some()
-                            && levels.get(&p.slot).is_some_and(|level| *level > SPEAKING),
-                        muted: if me {
-                            my_call.is_some_and(|c| c.muted)
-                        } else {
-                            p.muted
-                        },
-                        deafened: if me {
-                            my_call.is_some_and(|c| c.deafened)
-                        } else {
-                            p.deafened
-                        },
-                        me,
-                    }
-                })
-                .collect()
-        };
         let mut channels = Vec::new();
         let mut voices = Vec::new();
         let mut channel_voice = false;
@@ -295,7 +250,7 @@ impl Controller {
                         name: channel.name.clone().into(),
                         direct: false,
                         voice: true,
-                        people: ModelRc::new(VecModel::from(call_people(channel.id))),
+                        people: ModelRc::from(self.people_model(key, channel.id)),
                         initials: Default::default(),
                         tone: Default::default(),
                         presence: Default::default(),
@@ -374,7 +329,7 @@ impl Controller {
                             name: name.into(),
                             direct: true,
                             voice: false,
-                            people: ModelRc::new(VecModel::from(call_people(channel.id))),
+                            people: ModelRc::from(self.people_model(key, channel.id)),
                             initials: if others.len() > 1 {
                                 format!("{}", others.len() + 1).into()
                             } else {
@@ -398,40 +353,8 @@ impl Controller {
         }
         directs.sort_by_key(|(last, _)| std::cmp::Reverse(*last));
         replace(&self.models.channels, channels);
-        self.models.voices.set_vec(voices);
-        let open_call = server.channel.map(call_people).unwrap_or_default();
+        replace(&self.models.voices, voices);
         state.set_channel_voice(channel_voice);
-        state.set_channel_in_call(my_call.is_some_and(|call| Some(call.channel) == server.channel));
-        self.models.call.set_vec(open_call);
-        let any_call = self.call.as_ref();
-        state.set_in_call(any_call.is_some());
-        state.set_joining_call(self.joining_call.is_some());
-        state.set_call_muted(any_call.is_some_and(|c| c.muted));
-        state.set_call_deafened(any_call.is_some_and(|c| c.deafened));
-        state.set_call_code(any_call.map(|c| c.code()).unwrap_or_default().into());
-        state.set_call_problem(
-            any_call
-                .and_then(|c| c.problem())
-                .unwrap_or_default()
-                .into(),
-        );
-        let place = any_call
-            .and_then(|call| {
-                let server = self.server(call.key)?;
-                let channel = server
-                    .snapshot
-                    .as_ref()?
-                    .channels
-                    .iter()
-                    .find(|c| c.id == call.channel)?;
-                Some(if channel.kind == ChannelKind::Direct {
-                    format!("Private call · {}", server.name())
-                } else {
-                    format!("#{} · {}", channel.name, server.name())
-                })
-            })
-            .unwrap_or_default();
-        state.set_call_place(place.into());
         let ringing = self.ringing.and_then(|(key, _, caller)| {
             let server = self.server(key)?;
             let name = server.username(Some(caller));
@@ -446,25 +369,6 @@ impl Controller {
             }
             None => state.set_ringing_name(Default::default()),
         }
-        state.set_can_share_screen(cfg!(not(target_os = "android")));
-        state.set_call_sharing(any_call.is_some_and(|c| c.sharing));
-        state.set_share_starting(any_call.is_some_and(|c| c.share_starting));
-        state.set_share_watchers(any_call.map_or(0, |c| i32::from(c.watchers)));
-        let watched = any_call.and_then(|call| {
-            let slot = call.watched?;
-            let user = call.participants.iter().find(|p| p.slot == slot)?.user;
-            let snapshot = self.server(call.key)?.snapshot.as_ref()?;
-            Some(
-                snapshot
-                    .members
-                    .iter()
-                    .find(|m| m.id == user)
-                    .map_or_else(|| "Someone".to_string(), |m| m.username.clone()),
-            )
-        });
-        state.set_share_volume(self.share_volume());
-        state.set_watching_screen(watched.is_some());
-        state.set_watching_name(watched.unwrap_or_default().into());
         replace(
             &self.models.directs,
             directs.into_iter().map(|(_, item)| item).collect(),
@@ -615,7 +519,157 @@ impl Controller {
             replace(&self.models.gifs, items);
         }
 
+        self.render_calls();
         self.render_messages(channel.map(|channel| (key, channel)));
+    }
+
+    /// One model per channel for the people in its call, kept so rows are
+    /// updated in place rather than rebuilt.
+    fn people_model(&self, key: ServerKey, channel: ChannelId) -> Rc<VecModel<CallPerson>> {
+        self.models
+            .people
+            .borrow_mut()
+            .entry((key, channel))
+            .or_default()
+            .clone()
+    }
+
+    /// Who is in the call in `channel`, and who of them is speaking if it's
+    /// this device's call.
+    fn call_people(&self, key: ServerKey, channel: ChannelId) -> Vec<CallPerson> {
+        let Some(server) = self.server(key) else {
+            return Vec::new();
+        };
+        let Some(snapshot) = &server.snapshot else {
+            return Vec::new();
+        };
+        let Some((_, participants)) = snapshot.calls.iter().find(|(id, _)| *id == channel) else {
+            return Vec::new();
+        };
+        let mine = self
+            .call
+            .as_ref()
+            .filter(|call| call.key == key && call.channel == channel);
+        let levels: HashMap<u16, f32> = mine
+            .map(|call| call.levels().into_iter().collect())
+            .unwrap_or_default();
+        participants
+            .iter()
+            .map(|p| {
+                let name = snapshot
+                    .members
+                    .iter()
+                    .find(|m| m.id == p.user)
+                    .map_or_else(|| "Someone".to_string(), |u| u.username.clone());
+                let me = mine.filter(|call| call.slot == p.slot);
+                CallPerson {
+                    slot: i32::from(p.slot),
+                    sharing: me.map_or(p.sharing_screen, |c| c.sharing),
+                    initials: text::initials(&name).into(),
+                    tone: text::tone(&name),
+                    name: name.into(),
+                    speaking: levels.get(&p.slot).is_some_and(|level| *level > SPEAKING),
+                    muted: me.map_or(p.muted, |c| c.muted),
+                    deafened: me.map_or(p.deafened, |c| c.deafened),
+                    me: me.is_some(),
+                }
+            })
+            .collect()
+    }
+
+    /// Everything about calls: who is in them, who is speaking, and this
+    /// device's call. Runs ten times a second during a call, so it touches
+    /// nothing else.
+    pub fn render_calls(&mut self) {
+        let ui = self.ui();
+        let state = ui.global::<AppState>();
+        let mut open_call = Vec::new();
+        let mut channel_in_call = false;
+        if let Some(server) = self.current() {
+            let key = server.key;
+            let channels: Vec<ChannelId> = server
+                .snapshot
+                .as_ref()
+                .map(|s| {
+                    s.channels
+                        .iter()
+                        .filter(|c| c.kind != ChannelKind::Text)
+                        .map(|c| c.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for channel in channels {
+                replace(
+                    &self.people_model(key, channel),
+                    self.call_people(key, channel),
+                );
+            }
+            if let Some(channel) = server.channel {
+                open_call = self.call_people(key, channel);
+                channel_in_call = self
+                    .call
+                    .as_ref()
+                    .is_some_and(|call| call.key == key && call.channel == channel);
+            }
+        }
+        replace(&self.models.call, open_call);
+        state.set_channel_in_call(channel_in_call);
+        let any_call = self.call.as_ref();
+        state.set_in_call(any_call.is_some());
+        state.set_joining_call(self.joining_call.is_some());
+        state.set_call_muted(any_call.is_some_and(|c| c.muted));
+        state.set_call_deafened(any_call.is_some_and(|c| c.deafened));
+        state.set_call_code(any_call.map(|c| c.code()).unwrap_or_default().into());
+        state.set_call_problem(
+            any_call
+                .and_then(|c| c.problem())
+                .unwrap_or_default()
+                .into(),
+        );
+        let place = any_call
+            .and_then(|call| {
+                let server = self.server(call.key)?;
+                let channel = server
+                    .snapshot
+                    .as_ref()?
+                    .channels
+                    .iter()
+                    .find(|c| c.id == call.channel)?;
+                Some(if channel.kind == ChannelKind::Direct {
+                    format!("Private call · {}", server.name())
+                } else {
+                    format!("#{} · {}", channel.name, server.name())
+                })
+            })
+            .unwrap_or_default();
+        state.set_call_place(place.into());
+        state.set_can_share_screen(cfg!(not(target_os = "android")));
+        state.set_call_sharing(any_call.is_some_and(|c| c.sharing));
+        state.set_share_starting(any_call.is_some_and(|c| c.share_starting));
+        state.set_share_watchers(any_call.map_or(0, |c| i32::from(c.watchers)));
+        let watched = any_call.and_then(|call| {
+            let slot = call.watched?;
+            let user = call.participants.iter().find(|p| p.slot == slot)?.user;
+            let snapshot = self.server(call.key)?.snapshot.as_ref()?;
+            Some(
+                snapshot
+                    .members
+                    .iter()
+                    .find(|m| m.id == user)
+                    .map_or_else(|| "Someone".to_string(), |m| m.username.clone()),
+            )
+        });
+        state.set_share_volume(self.share_volume());
+        state.set_watching_screen(watched.is_some());
+        state.set_watching_name(watched.unwrap_or_default().into());
+
+        // Tell the system while a call goes on, so it isn't cut off in the
+        // background.
+        let in_call = self.call.is_some();
+        if in_call != self.call_service {
+            self.call_service = in_call;
+            platform::call_going(in_call);
+        }
     }
 
     fn render_messages(&mut self, open: Option<(ServerKey, ChannelId)>) {

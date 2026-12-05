@@ -122,6 +122,24 @@ pub fn ask_for_microphone() {
     });
 }
 
+/// Start or stop the foreground service that keeps a call going while the
+/// app is in the background.
+pub fn call_service(on: bool) {
+    call(|env, activity| {
+        env.call_method(
+            activity,
+            if on {
+                "startCallService"
+            } else {
+                "stopCallService"
+            },
+            "()V",
+            &[],
+        )?;
+        Ok(())
+    });
+}
+
 pub fn notify(title: &str, text: &str) {
     call(|env, activity| {
         let title = env.new_string(title)?;

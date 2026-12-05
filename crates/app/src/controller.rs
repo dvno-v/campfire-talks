@@ -245,7 +245,13 @@ pub struct Models {
     pub choices: Rc<VecModel<ChoiceItem>>,
     pub voices: Rc<VecModel<ChannelItem>>,
     pub call: Rc<VecModel<crate::CallPerson>>,
+    /// Who is in each channel's call, one model per channel that stays put,
+    /// so the sidebar's rows aren't rebuilt as people speak.
+    pub people: RefCell<HashMap<(ServerKey, ChannelId), People>>,
 }
+
+/// The people in one channel's call.
+pub type People = Rc<VecModel<crate::CallPerson>>;
 
 impl Models {
     fn new() -> Self {
@@ -267,6 +273,7 @@ impl Models {
             choices: Rc::default(),
             voices: Rc::default(),
             call: Rc::default(),
+            people: RefCell::default(),
         }
     }
 
@@ -344,6 +351,9 @@ pub struct Controller {
     /// caller).
     pub ringing: Option<(ServerKey, ChannelId, UserId)>,
     pub ring_timer: Timer,
+    /// Whether the system has been told a call is going on (on Android, so
+    /// the call keeps going in the background).
+    pub call_service: bool,
     /// Listening to the microphone on the Calls settings page.
     pub mic_test: Option<campfire_voice::engine::MicTest>,
 }
@@ -396,6 +406,7 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
         share_volume_before_mute: 0.0,
         ringing: None,
         ring_timer: Timer::default(),
+        call_service: false,
         mic_test: None,
     };
     let state = ui.global::<AppState>();
@@ -451,7 +462,7 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
                 }
                 if controller.call.is_some() {
                     controller.show_screen();
-                    controller.render();
+                    controller.render_calls();
                 }
             });
         });
