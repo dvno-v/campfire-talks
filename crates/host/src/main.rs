@@ -5,6 +5,7 @@
 
 mod config;
 mod hosting;
+mod natpmp;
 mod network;
 
 use std::path::PathBuf;

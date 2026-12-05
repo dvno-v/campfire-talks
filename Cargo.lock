@@ -923,6 +923,7 @@ dependencies = [
  "anyhow",
  "campfire-server",
  "dirs",
+ "getrandom 0.4.3",
  "igd-next",
  "qrcode",
  "serde",

@@ -70,7 +70,7 @@ Status: in progress
       the router refuses or the connection is behind carrier-grade NAT
 - [x] Invite links with QR codes
 - [x] Start and stop; who is online
-- [ ] NAT-PMP / PCP for routers without UPnP
+- [x] NAT-PMP / PCP for routers without UPnP
 - [ ] Tray icon, keep running with the window closed, start on login
 - [ ] Storage used and logs
 - [ ] One-click and scheduled encrypted backups, and restore

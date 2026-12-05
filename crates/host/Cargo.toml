@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow = "1.0.105"
 campfire-server = { version = "0.1.0", path = "../server" }
 dirs = "7.0.0"
+getrandom = "0.4.3"
 igd-next = { version = "0.18.0", default-features = false, features = ["aio_tokio"] }
 qrcode = { version = "0.15.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }

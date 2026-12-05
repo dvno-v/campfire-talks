@@ -1,5 +1,9 @@
-//! Opening the server's port on the home router with UPnP, and working out
-//! which address friends should use.
+//! Opening the server's port on the home router, and working out which
+//! address friends should use.
+//!
+//! UPnP is tried first. When no router answers it, or the router refuses,
+//! the default gateway is asked with PCP and then NAT-PMP (see
+//! [`crate::natpmp`]).
 //!
 //! Nothing here contacts a service outside the local network: the router is
 //! the only thing asked, so a home connection behind carrier-grade NAT is
@@ -12,10 +16,14 @@ use igd_next::aio::Gateway;
 use igd_next::aio::tokio::{Tokio, search_gateway};
 use igd_next::{AddPortError, PortMappingProtocol, SearchOptions};
 
+use crate::natpmp;
+
 /// Ask for an hour and renew every half hour, so a mapping disappears soon
 /// after the manager stops even if it could not remove it.
 pub const LEASE_SECONDS: u32 = 60 * 60;
 pub const RENEW_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Renew no more often than this, however short a lease the router grants.
+const SHORTEST_RENEW_INTERVAL: Duration = Duration::from_secs(60);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 const DESCRIPTION: &str = "Campfire";
 
@@ -23,9 +31,10 @@ const DESCRIPTION: &str = "Campfire";
 pub enum PortState {
     /// The router forwards the port to this computer.
     Opened,
-    /// No router answered UPnP discovery.
+    /// No router answered UPnP, PCP, or NAT-PMP.
     NoRouter,
-    /// Automatic port opening is switched off with `CAMPFIRE_HOST_NO_UPNP`.
+    /// Automatic port opening is switched off with `CAMPFIRE_HOST_NO_UPNP`,
+    /// which covers all three protocols.
     Disabled,
     /// A router answered but refused the mapping.
     Refused(String),
@@ -47,7 +56,9 @@ impl Report {
         let port = self.port;
         match &self.state {
             PortState::Opened => format!("UDP port {port} is open on your router."),
-            PortState::NoRouter => "No router offered automatic port opening (UPnP).".into(),
+            PortState::NoRouter => {
+                "No router offered automatic port opening (UPnP, PCP, or NAT-PMP).".into()
+            }
             PortState::Disabled => "Automatic port opening is switched off.".into(),
             PortState::Refused(reason) => {
                 format!("Your router wouldn't open the port: {reason}.")
@@ -83,33 +94,75 @@ impl Report {
     }
 }
 
-/// A port mapping to renew and finally remove.
-pub struct Mapping {
-    gateway: Gateway<Tokio>,
-    local: SocketAddr,
-    port: u16,
-    lease: u32,
+/// A port mapping to renew and finally remove, with the protocol that made
+/// it.
+pub struct Mapping(Kind);
+
+enum Kind {
+    Upnp {
+        gateway: Gateway<Tokio>,
+        local: SocketAddr,
+        port: u16,
+        lease: u32,
+    },
+    /// PCP or NAT-PMP.
+    Pmp(natpmp::PortMapping),
 }
 
 impl Mapping {
-    pub async fn renew(&self) -> Result<(), AddPortError> {
-        self.gateway
-            .add_port(
-                PortMappingProtocol::UDP,
-                self.port,
-                self.local,
-                self.lease,
-                DESCRIPTION,
-            )
-            .await
+    /// How often to renew: every half hour, or at half the lease when the
+    /// router granted less than an hour.
+    pub fn renew_every(&self) -> Duration {
+        let lease = match &self.0 {
+            Kind::Upnp { lease, .. } => *lease,
+            Kind::Pmp(mapping) => mapping.lifetime(),
+        };
+        if lease == 0 {
+            return RENEW_EVERY;
+        }
+        (Duration::from_secs(lease.into()) / 2).clamp(SHORTEST_RENEW_INTERVAL, RENEW_EVERY)
+    }
+
+    pub async fn renew(&mut self) -> anyhow::Result<()> {
+        match &mut self.0 {
+            Kind::Upnp {
+                gateway,
+                local,
+                port,
+                lease,
+            } => upnp_add_port(gateway, *local, *port, *lease).await?,
+            Kind::Pmp(mapping) => {
+                mapping.renew().await?;
+                let (wanted, granted) = (mapping.internal_port(), mapping.external_port());
+                if granted != wanted {
+                    anyhow::bail!("the router moved it to port {granted}");
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn remove(self) {
-        let _ = self
-            .gateway
-            .remove_port(PortMappingProtocol::UDP, self.port)
-            .await;
+        match self.0 {
+            Kind::Upnp { gateway, port, .. } => {
+                let _ = gateway.remove_port(PortMappingProtocol::UDP, port).await;
+            }
+            Kind::Pmp(mapping) => {
+                let _ = mapping.remove().await;
+            }
+        }
     }
+}
+
+async fn upnp_add_port(
+    gateway: &Gateway<Tokio>,
+    local: SocketAddr,
+    port: u16,
+    lease: u32,
+) -> Result<(), AddPortError> {
+    gateway
+        .add_port(PortMappingProtocol::UDP, port, local, lease, DESCRIPTION)
+        .await
 }
 
 /// Find the router, check its WAN address, and forward `port` to this
@@ -124,6 +177,17 @@ pub async fn open_port(port: u16) -> (Report, Option<Mapping>) {
         };
         return (report, None);
     }
+    let (report, mapping) = open_with_upnp(port).await;
+    if matches!(report.state, PortState::NoRouter | PortState::Refused(_))
+        && let Some(gateway) = natpmp::default_gateway()
+    {
+        let gateway = SocketAddr::from((gateway, natpmp::PORT));
+        return open_with_pcp_or_natpmp(port, gateway, report).await;
+    }
+    (report, mapping)
+}
+
+async fn open_with_upnp(port: u16) -> (Report, Option<Mapping>) {
     let mut options = SearchOptions::default();
     options.timeout = Some(SEARCH_TIMEOUT);
     let gateway = match tokio::time::timeout(SEARCH_TIMEOUT * 2, search_gateway(options)).await {
@@ -164,16 +228,11 @@ pub async fn open_port(port: u16) -> (Report, Option<Mapping>) {
         );
     };
     let local = SocketAddr::new(lan, port);
-    let mut mapping = Mapping {
-        gateway,
-        local,
-        port,
-        lease: LEASE_SECONDS,
-    };
-    let mut result = mapping.renew().await;
+    let mut lease = LEASE_SECONDS;
+    let mut result = upnp_add_port(&gateway, local, port, lease).await;
     if matches!(result, Err(AddPortError::OnlyPermanentLeasesSupported)) {
-        mapping.lease = 0;
-        result = mapping.renew().await;
+        lease = 0;
+        result = upnp_add_port(&gateway, local, port, lease).await;
     }
     match result {
         Ok(()) => (
@@ -183,7 +242,12 @@ pub async fn open_port(port: u16) -> (Report, Option<Mapping>) {
                 public_ip: wan_ip,
                 state: PortState::Opened,
             },
-            Some(mapping),
+            Some(Mapping(Kind::Upnp {
+                gateway,
+                local,
+                port,
+                lease,
+            })),
         ),
         Err(error) => {
             let state = PortState::Refused(error.to_string());
@@ -200,9 +264,54 @@ pub async fn open_port(port: u16) -> (Report, Option<Mapping>) {
     }
 }
 
+/// Ask `gateway` (the router's address and port 5351) with PCP, then
+/// NAT-PMP, after UPnP found no router or was refused. What UPnP found
+/// stands unless the router answers; when both refuse, UPnP's reason is
+/// kept.
+async fn open_with_pcp_or_natpmp(
+    port: u16,
+    gateway: SocketAddr,
+    upnp: Report,
+) -> (Report, Option<Mapping>) {
+    let mapping = match natpmp::map_udp(gateway, port, LEASE_SECONDS).await {
+        Ok(mapping) => mapping,
+        Err(error @ natpmp::Error::Refused { .. })
+            if !matches!(upnp.state, PortState::Refused(_)) =>
+        {
+            let state = PortState::Refused(error.to_string());
+            return (Report { state, ..upnp }, None);
+        }
+        Err(_) => return (upnp, None),
+    };
+    let lan_ip = Some(mapping.internal_ip());
+    let public_ip = mapping.external_ip();
+    let granted = mapping.external_port();
+    let state = match public_ip {
+        Some(ip) if !is_public(ip) => PortState::CarrierNat(ip),
+        // Invite links carry the server's own port, so a different
+        // external port would not help.
+        _ if granted != port => {
+            PortState::Refused(format!("it offered UDP port {granted} instead of {port}"))
+        }
+        _ => PortState::Opened,
+    };
+    let report = Report {
+        port,
+        lan_ip,
+        public_ip: public_ip.filter(|ip| is_public(*ip)),
+        state,
+    };
+    if report.state == PortState::Opened {
+        (report, Some(Mapping(Kind::Pmp(mapping))))
+    } else {
+        let _ = mapping.remove().await;
+        (report, None)
+    }
+}
+
 /// The local address the OS would use to reach `target` (or the internet).
 /// Connecting a UDP socket sends nothing; it only consults the routing table.
-fn lan_ip_towards(target: Option<SocketAddr>) -> Option<IpAddr> {
+pub(crate) fn lan_ip_towards(target: Option<SocketAddr>) -> Option<IpAddr> {
     let target = target.unwrap_or_else(|| SocketAddr::from(([192, 0, 2, 1], 9)));
     let bind: SocketAddr = if target.is_ipv6() {
         (Ipv6Addr::UNSPECIFIED, 0).into()
@@ -240,6 +349,7 @@ pub fn is_public(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::natpmp::fake::{FakeGateway, Router, Speaks, closed_port};
 
     #[test]
     fn recognises_addresses_that_are_not_public() {
@@ -274,5 +384,119 @@ mod tests {
         assert_eq!(report(PortState::NoRouter).advertise_host(), "192.168.1.20");
         let nat = PortState::CarrierNat("100.64.1.1".parse().unwrap());
         assert_eq!(report(nat).advertise_host(), "192.168.1.20");
+    }
+
+    fn upnp_report(state: PortState) -> Report {
+        Report {
+            port: 7443,
+            lan_ip: Some("192.168.1.20".parse().unwrap()),
+            public_ip: None,
+            state,
+        }
+    }
+
+    #[tokio::test]
+    async fn opens_the_port_with_pcp_when_upnp_finds_no_router() {
+        let gateway = FakeGateway::start(Router::default()).await;
+        let (report, mapping) =
+            open_with_pcp_or_natpmp(7443, gateway.addr, upnp_report(PortState::NoRouter)).await;
+        assert_eq!(report.state, PortState::Opened);
+        assert_eq!(report.public_ip, Some("203.0.114.7".parse().unwrap()));
+        assert_eq!(report.lan_ip, Some(Ipv4Addr::LOCALHOST.into()));
+        assert_eq!(report.advertise_host(), "203.0.114.7");
+        let mut mapping = mapping.expect("a mapping");
+        assert_eq!(mapping.renew_every(), RENEW_EVERY);
+        mapping.renew().await.unwrap();
+        mapping.remove().await;
+        let lifetimes: Vec<_> = gateway
+            .requests()
+            .iter()
+            .map(|request| u32::from_be_bytes(request[4..8].try_into().unwrap()))
+            .collect();
+        assert_eq!(lifetimes, [3600, 3600, 0]);
+    }
+
+    #[tokio::test]
+    async fn opens_the_port_with_natpmp_when_upnp_is_refused() {
+        let router = Router {
+            speaks: Speaks::NatPmp,
+            max_lifetime: 600,
+            ..Router::default()
+        };
+        let gateway = FakeGateway::start(router).await;
+        let upnp = upnp_report(PortState::Refused("no".into()));
+        let (report, mapping) = open_with_pcp_or_natpmp(7443, gateway.addr, upnp).await;
+        assert_eq!(report.state, PortState::Opened);
+        assert_eq!(report.public_ip, Some("203.0.114.7".parse().unwrap()));
+        // A ten-minute lease is renewed every five minutes.
+        assert_eq!(mapping.unwrap().renew_every(), Duration::from_secs(300));
+    }
+
+    #[tokio::test]
+    async fn reports_carrier_grade_nat_from_pcp_and_removes_the_mapping() {
+        let router = Router {
+            external_ip: Ipv4Addr::new(100, 64, 0, 9),
+            ..Router::default()
+        };
+        let gateway = FakeGateway::start(router).await;
+        let (report, mapping) =
+            open_with_pcp_or_natpmp(7443, gateway.addr, upnp_report(PortState::NoRouter)).await;
+        assert_eq!(
+            report.state,
+            PortState::CarrierNat("100.64.0.9".parse().unwrap())
+        );
+        assert!(mapping.is_none());
+        let requests = gateway.requests();
+        assert_eq!(requests.len(), 2, "mapped, then deleted");
+        assert_eq!(requests[1][4..8], [0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_different_external_port() {
+        let router = Router {
+            port_offset: 1,
+            ..Router::default()
+        };
+        let gateway = FakeGateway::start(router).await;
+        let (report, mapping) =
+            open_with_pcp_or_natpmp(7443, gateway.addr, upnp_report(PortState::NoRouter)).await;
+        assert_eq!(
+            report.state,
+            PortState::Refused("it offered UDP port 7444 instead of 7443".into())
+        );
+        assert_eq!(report.advertise_host(), "127.0.0.1");
+        assert!(mapping.is_none());
+        assert_eq!(gateway.requests().len(), 2, "mapped, then deleted");
+    }
+
+    #[tokio::test]
+    async fn explains_a_pcp_refusal_when_upnp_found_nothing() {
+        let router = Router {
+            refuse: Some(2),
+            ..Router::default()
+        };
+        let gateway = FakeGateway::start(router).await;
+        let (report, mapping) =
+            open_with_pcp_or_natpmp(7443, gateway.addr, upnp_report(PortState::NoRouter)).await;
+        assert_eq!(
+            report.summary(),
+            "Your router wouldn't open the port: port mapping is switched off or not allowed (PCP)."
+        );
+        assert_eq!(report.lan_ip, Some("192.168.1.20".parse().unwrap()));
+        assert!(mapping.is_none());
+
+        // When UPnP refused too, its reason stands.
+        let upnp = upnp_report(PortState::Refused("UPnP said no".into()));
+        let (report, _) = open_with_pcp_or_natpmp(7443, gateway.addr, upnp).await;
+        assert_eq!(report.state, PortState::Refused("UPnP said no".into()));
+    }
+
+    #[tokio::test]
+    async fn keeps_the_upnp_report_when_nothing_answers() {
+        let (report, mapping) =
+            open_with_pcp_or_natpmp(7443, closed_port(), upnp_report(PortState::NoRouter)).await;
+        assert_eq!(report.state, PortState::NoRouter);
+        assert_eq!(report.lan_ip, Some("192.168.1.20".parse().unwrap()));
+        assert!(mapping.is_none());
     }
 }

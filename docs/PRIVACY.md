@@ -60,7 +60,7 @@ session, the app deletes its token from the file.
 `host.json` (server name, port, and any address you typed for invite links) and
 the server's data directory, both under `campfire-host/` in the same per-user
 data folder as the app. To find its public address and open the port it talks
-only to your router, over UPnP on the local network.
+only to your router, over UPnP, PCP, or NAT-PMP on the local network.
 
 ## Honest boundary
 

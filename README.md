@@ -86,11 +86,13 @@ cargo run --release -p campfire-host
 ```
 
 Name the server and press **Start hosting**. The app runs the server, asks your
-router to open the port (UPnP), and shows a one-time owner link plus invite
-links with QR codes. If your router can't open ports automatically, or your
-internet provider shares one public address between customers (carrier-grade
-NAT), it says so and explains what to do instead. The server runs while the app
-is open. Set `CAMPFIRE_HOST_NO_UPNP=1` to keep it from touching your router.
+router to open the port (UPnP, or PCP and NAT-PMP for routers without UPnP),
+and shows a one-time owner link plus invite links with QR codes. If your router
+can't open ports automatically, or your internet provider shares one public
+address between customers (carrier-grade NAT), it says so and explains what to
+do instead. The server runs while the app is open. Set
+`CAMPFIRE_HOST_NO_UPNP=1` to keep it from touching your router; despite the
+name, it switches off all three protocols.
 
 ## Run a headless server
 

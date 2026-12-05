@@ -23,7 +23,7 @@ it over QUIC. There is no web server, reverse proxy, or browser involved.
 | `serverd` | server, clap | Command line: flags, printing the owner link, signal handling |
 | `client-core` | proto, quinn, rustls | Connecting with a pinned fingerprint, typed requests, event channel |
 | `app` | client-core, slint, tokio | The chat app: Slint UI, saved servers, one background worker per server |
-| `host` | server, slint, igd-next, qrcode | Campfire Host: runs the server in-process, router port mapping, invite links and QR codes |
+| `host` | server, slint, igd-next, qrcode | Campfire Host: runs the server in-process, router port mapping (UPnP, PCP, NAT-PMP), invite links and QR codes |
 
 Boundary rules:
 
@@ -88,11 +88,24 @@ running server and the router mapping, and the UI sends it commands (start,
 stop, new invite, change the advertised address).
 
 To choose the address in invite links, it asks the router over UPnP for its WAN
-address and to forward the UDP port to this computer. A WAN address in a
-private or shared range (such as 100.64.0.0/10) means carrier-grade NAT, so no
-mapping can help and the app says so. The mapping is leased for an hour,
-renewed every half hour, and removed when the server stops. Nothing outside the
-local network is contacted to find the public address.
+address and to forward the UDP port to this computer. If nothing answers UPnP,
+or the router refuses, it asks the default gateway again with PCP (RFC 6887)
+and then NAT-PMP (RFC 6886). Both are one small UDP request to port 5351,
+written by hand in `natpmp.rs`. A router that only speaks NAT-PMP answers the
+PCP request with "unsupported version"; one that ignores PCP gets the NAT-PMP
+request after three tries (250 ms, 500 ms, 1 s). On Linux the gateway comes
+from the default route in `/proc/net/route`; on other systems it is guessed as
+the .1 address of this computer's network.
+
+Whichever protocol answers, a WAN address in a private or shared range (such as
+100.64.0.0/10) means carrier-grade NAT, so no mapping can help and the app says
+so. PCP and NAT-PMP may grant a different external port than the one asked for;
+invite links carry the server's own port, so the app removes such a mapping and
+reports the port as refused. The mapping is leased for an hour, renewed every
+half hour (or at half the lease, if the router grants less) with the protocol
+that created it, and removed when the server stops. `CAMPFIRE_HOST_NO_UPNP=1`
+switches off all three protocols. Nothing outside the local network is
+contacted to find the public address.
 
 ## Events
 
