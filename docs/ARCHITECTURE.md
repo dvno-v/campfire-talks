@@ -96,27 +96,61 @@ details.
 The manager links the server library and runs it in its own process; there is
 no second program to install or supervise. One background task owns the
 running server and the router mapping, and the UI sends it commands (start,
-stop, new invite, change the advertised address).
+stop, new invite, change the advertised address). Backups run in a task of
+their own. The backup passphrase lives in the system's password store, which
+may wait for someone to unlock it, so it is only ever read off the UI thread
+and outside the hosting loop: the server starts, renews its mapping, and stops
+while the store waits.
 
 To choose the address in invite links, it asks the router over UPnP for its WAN
-address and to forward the UDP port to this computer. If nothing answers UPnP,
-or the router refuses, it asks the default gateway again with PCP (RFC 6887)
-and then NAT-PMP (RFC 6886). Both are one small UDP request to port 5351,
-written by hand in `natpmp.rs`. A router that only speaks NAT-PMP answers the
-PCP request with "unsupported version"; one that ignores PCP gets the NAT-PMP
-request after three tries (250 ms, 500 ms, 1 s). On Linux the gateway comes
-from the default route in `/proc/net/route`; on other systems it is guessed as
-the .1 address of this computer's network.
+address and to forward the UDP port to this computer. Any device on the network
+can answer a UPnP search, so where the system names the default gateway, only
+that address counts; if another device answers first, the gateway is asked
+directly. If nothing answers UPnP, or the router refuses, it asks the default
+gateway again with PCP (RFC 6887) and then NAT-PMP (RFC 6886). Both are one
+small UDP request to port 5351, written by hand in `natpmp.rs`. A router that
+only speaks NAT-PMP answers the PCP request with "unsupported version"; one
+that ignores PCP gets the NAT-PMP request after three tries (250 ms, 500 ms,
+1 s). On Linux the gateway comes from the default route in `/proc/net/route`;
+on other systems it is guessed as the .1 address of this computer's network,
+and UPnP answers are not filtered.
 
-Whichever protocol answers, a WAN address in a private or shared range (such as
-100.64.0.0/10) means carrier-grade NAT, so no mapping can help and the app says
-so. PCP and NAT-PMP may grant a different external port than the one asked for;
-invite links carry the server's own port, so the app removes such a mapping and
-reports the port as refused. The mapping is leased for an hour, renewed every
-half hour (or at half the lease, if the router grants less) with the protocol
-that created it, and removed when the server stops. `CAMPFIRE_HOST_NO_UPNP=1`
-switches off all three protocols. Nothing outside the local network is
-contacted to find the public address.
+The router's WAN address decides what invite links carry:
+
+| WAN address | Meaning | Invite links carry |
+| --- | --- | --- |
+| Public | The port is open to everyone | The WAN address |
+| 100.64.0.0/10 | Carrier-grade NAT: no mapping can help | The LAN address |
+| 10/8, 172.16/12, 192.168/16 | Another router or modem in front; the port must be forwarded there too | The LAN address |
+| None, or nothing usable | Not reachable from outside as far as the app can tell | The LAN address |
+
+An address the person enters replaces the LAN address. PCP and NAT-PMP may
+grant a different external port than the one asked for; invite links carry the
+server's own port, so the app removes such a mapping and reports the port as
+refused. The mapping is leased for an hour, renewed every half hour (or at half
+the lease, if the router grants less) with the protocol that created it, and
+removed when the server stops. Each renewal reads the WAN address again, so a
+new address from the provider reaches new invite links. A router that only
+accepts UPnP mappings without an expiry gets one, recorded in `host.json`, and
+removed on the next start if the app did not stop cleanly.
+`CAMPFIRE_HOST_NO_UPNP=1` switches off all three protocols. Nothing outside the
+local network is contacted to find the public address.
+
+Daily backups are named `<server>-automatic-<date>-<time>.campfire-backup`.
+Only files with that name, for that server, are ever deleted, the oldest first,
+keeping seven; backups made by hand or downloaded from a VPS are never deleted.
+
+For a server on a VPS, Campfire Host keeps one SSH connection open while it
+runs and drives the machine with shell scripts sent on standard input, as root
+or through `sudo -k -S`, so the password never appears in a command line and
+cached sudo credentials are never relied on. The first connection to an
+address shows the server's SSH key fingerprint and logs in only once the
+person confirms it; the key is then pinned in `vps-known-hosts.json`, and a
+different key later is refused until the server is forgotten and set up again.
+The server runs as a systemd service with a dynamic user. A VPS backup is
+written under `/var/tmp` there, streamed into a `.partial` file here, and
+renamed only once the command reported success and the file starts like an
+age file.
 
 ## Events
 

@@ -2,7 +2,10 @@
 
 This guide covers the headless `campfire-server`, for a VPS or an always-on
 machine. To host from your own desktop, Campfire Host does all of this for you;
-see the [README](../README.md#host-a-server).
+see the [README](../README.md#host-a-server). Campfire Host can also set up a
+VPS over SSH. The first time it connects, it shows the server's SSH key
+fingerprint and waits for you to confirm it: if your provider's control panel
+shows a fingerprint for the server, check that they match.
 
 No domain name, HTTPS certificate, reverse proxy, or Docker is needed.
 
@@ -97,12 +100,22 @@ Forward **UDP** port 7443 on your router to the server's LAN address. Router
 pages call this "port forwarding", "virtual server", or "NAT rules". It must be
 UDP; forwarding only TCP will not work.
 
+If your router is plugged into another router or modem, often one from your
+internet provider, the port must be forwarded on both: on the outer one to your
+router's WAN address, and on your router to the server. A sign is a WAN address
+on your router's status page starting with 192.168., 10., or 172.16. to 172.31.
+Some provider modems have a "bridge" or "modem only" mode that removes the
+second router instead.
+
 Some internet providers use carrier-grade NAT, especially on mobile broadband
 and some fibre plans. Then no port forward can work, because the public address
 belongs to the provider. A sign is that the WAN address on your router's status
 page is different from the address the outside world sees, often in the range
 100.64.0.0–100.127.255.255. Ask the provider for a public IPv4 address, or use
 a VPS.
+
+Campfire Host recognises both cases from the router's WAN address and says
+which one applies.
 
 To test, connect from a phone on mobile data rather than from the same Wi-Fi.
 
@@ -185,7 +198,10 @@ keeps the data it replaces in a folder beside it. The identity comes back too,
 so existing apps and unused invite links keep working. Anything newer than the
 backup is lost.
 
-Campfire Host does the same from its window, and can back up every day.
+Campfire Host does the same from its window, and can back up every day. Daily
+backups are named `<server>-automatic-<date>-<time>.campfire-backup`, and it
+keeps the newest seven of those; it never deletes backups made by hand, backups
+downloaded from a VPS, or other servers' backups.
 
 ## Upgrading
 
