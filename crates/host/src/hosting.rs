@@ -54,8 +54,7 @@ struct Running {
 pub async fn run(data_dir: PathBuf, mut commands: mpsc::UnboundedReceiver<Command>, post: Poster) {
     let mut running: Option<Running> = None;
     let mut status_tick = tokio::time::interval(STATUS_EVERY);
-    let mut renew_tick = tokio::time::interval(network::RENEW_EVERY);
-    renew_tick.reset();
+    let mut renew_tick = renew_timer(network::RENEW_EVERY);
     loop {
         tokio::select! {
             command = commands.recv() => match command {
@@ -65,6 +64,9 @@ pub async fn run(data_dir: PathBuf, mut commands: mpsc::UnboundedReceiver<Comman
                         stop(old).await;
                     }
                     running = start(&data_dir, config, &post).await;
+                    if let Some(Running { mapping: Some(mapping), .. }) = &running {
+                        renew_tick = renew_timer(mapping.renew_every());
+                    }
                 }
                 Some(Command::Stop) => {
                     if let Some(old) = running.take() {
@@ -102,10 +104,17 @@ pub async fn run(data_dir: PathBuf, mut commands: mpsc::UnboundedReceiver<Comman
                 }
             }
             _ = renew_tick.tick() => {
-                if let Some(Running { mapping: Some(mapping), .. }) = &running
-                    && let Err(error) = mapping.renew().await
-                {
-                    post(Update::Notice(format!("Couldn't renew the router port: {error}")));
+                if let Some(Running { mapping: Some(mapping), .. }) = &mut running {
+                    match mapping.renew().await {
+                        // The router may grant a different lease each time.
+                        Ok(()) if mapping.renew_every() != renew_tick.period() => {
+                            renew_tick = renew_timer(mapping.renew_every());
+                        }
+                        Ok(()) => {}
+                        Err(error) => post(Update::Notice(format!(
+                            "Couldn't renew the router port: {error}"
+                        ))),
+                    }
                 }
             }
         }
@@ -113,6 +122,11 @@ pub async fn run(data_dir: PathBuf, mut commands: mpsc::UnboundedReceiver<Comman
     if let Some(old) = running.take() {
         stop(old).await;
     }
+}
+
+/// Ticks every `every`, starting `every` from now.
+fn renew_timer(every: Duration) -> tokio::time::Interval {
+    tokio::time::interval_at(tokio::time::Instant::now() + every, every)
 }
 
 async fn start(data_dir: &std::path::Path, host: HostConfig, post: &Poster) -> Option<Running> {
