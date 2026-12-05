@@ -201,7 +201,7 @@ pub(super) async fn delete(state: &State, user: User, message: MessageId) -> Out
             Ok((channel, removed))
         })
         .await?;
-    state.remove_media_files(&removed);
+    state.remove_media_files(removed).await;
     state.publish_in(
         &channel,
         Event::MessageDeleted {

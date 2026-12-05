@@ -637,7 +637,7 @@ pub(super) async fn delete(state: &State, conn: &Conn, user: User, password: Str
             Ok((successor, removed, gifs, emptied))
         })
         .await?;
-    state.remove_media_files(&removed_media);
+    state.remove_media_files(removed_media).await;
     // This connection stays open long enough to receive the answer.
     conn.end();
     state.end_sessions(

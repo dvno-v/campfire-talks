@@ -290,7 +290,7 @@ pub(super) async fn remove_gif(state: &State, user: User, id: GifId) -> Outcome 
             Ok(removed)
         })
         .await?;
-    state.remove_media_files(&removed);
+    state.remove_media_files(removed).await;
     state.publish(Event::GifRemoved(id));
     Ok(Response::Ok)
 }

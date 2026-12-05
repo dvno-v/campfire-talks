@@ -166,12 +166,23 @@ impl State {
         })
     }
 
-    /// Remove media files whose rows are gone. A missing file is fine.
-    pub fn remove_media_files(&self, ids: &[campfire_proto::MediaId]) {
-        for id in ids {
-            for thumbnail in [false, true] {
-                let _ = std::fs::remove_file(self.media_path(*id, thumbnail));
+    /// Remove media files whose rows are gone, on the blocking thread pool.
+    /// A missing file is fine.
+    pub async fn remove_media_files(&self, ids: Vec<campfire_proto::MediaId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let paths: Vec<PathBuf> = ids
+            .iter()
+            .flat_map(|id| [self.media_path(*id, false), self.media_path(*id, true)])
+            .collect();
+        let removing = tokio::task::spawn_blocking(move || {
+            for path in paths {
+                let _ = std::fs::remove_file(path);
             }
+        });
+        if removing.await.is_err() {
+            tracing::error!("removing image files failed");
         }
     }
 
@@ -492,7 +503,7 @@ async fn housekeeping(state: Arc<State>) {
             tracing::error!("deleting expired sessions and invites failed: {error}");
         }
         match state.db.call(|db| db::purge(db, now())).await {
-            Ok(deleted) => state.remove_media_files(&deleted),
+            Ok(deleted) => state.remove_media_files(deleted).await,
             Err(error) => tracing::error!("applying retention failed: {error}"),
         }
     }

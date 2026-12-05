@@ -162,7 +162,7 @@ pub(super) async fn delete(state: &State, user: User, channel: ChannelId) -> Out
             Ok(removed)
         })
         .await?;
-    state.remove_media_files(&removed);
+    state.remove_media_files(removed).await;
     // Anyone in a call there is dropped from it.
     state.calls.end(channel);
     state.publish(Event::ChannelDeleted(channel));
