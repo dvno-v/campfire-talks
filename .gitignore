@@ -1,12 +1,5 @@
-__pycache__/
-*.py[cod]
-.venv/
-node_modules/
-data/
-backups/
-secrets/
-.env
-.DS_Store
-
 /target
 /campfire-data
+# Data from the old Python version, if you still have it locally.
+/data
+.DS_Store
