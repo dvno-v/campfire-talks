@@ -147,11 +147,14 @@ fn tile_differs(a: &RgbaImage, b: &RgbaImage, x: u32, y: u32, w: u32, h: u32) ->
     })
 }
 
+/// A tile's pieces so far, by frame and tile position.
+type Partial = HashMap<(u32, u16, u16), Vec<Option<Vec<u8>>>>;
+
 /// Rebuilds a shared screen from pieces as they arrive.
 #[derive(Default)]
 pub struct Decoder {
     canvas: Option<RgbaImage>,
-    partial: HashMap<(u32, u16, u16), Vec<Option<Vec<u8>>>>,
+    partial: Partial,
     newest: u32,
 }
 
