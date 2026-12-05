@@ -6,6 +6,7 @@
 //! upload. A share can carry the computer's sound too ([`SoundSharer`]),
 //! which the call's audio engine plays for those watching.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
@@ -21,9 +22,15 @@ use crate::screen::{Decoder, Encoder};
 use crate::video::{VideoDecoder, VideoEncoder};
 
 /// How often a watcher without a picture asks again.
-const ASK_AGAIN: Duration = Duration::from_millis(1500);
+const ASK_AGAIN: Duration = Duration::from_millis(1000);
 /// A watcher asks for a keyframe at most this often.
 const ASK_GAP: Duration = Duration::from_millis(500);
+/// Video pictures a sharer keeps for sending again: about two seconds.
+const HISTORY: usize = 64;
+/// Bytes of video a sharer keeps for sending again, at most.
+const HISTORY_BYTES: usize = 16 * 1024 * 1024;
+/// A piece goes again at most this often, however many viewers ask.
+const RESEND_EVERY: Duration = Duration::from_millis(50);
 
 /// How a screen is shared, chosen by the sharer for each share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -102,6 +109,14 @@ enum Pictures {
     Video(Box<VideoEncoder>),
 }
 
+/// A video picture as sent, kept in case a viewer asks for some of it again.
+struct Sent {
+    number: u32,
+    pieces: Vec<Vec<u8>>,
+    bytes: usize,
+    resent: Vec<Option<Instant>>,
+}
+
 /// Turns pictures of this device's screen into encrypted datagrams.
 pub struct Sharer {
     channel: ChannelId,
@@ -112,6 +127,8 @@ pub struct Sharer {
     sequence: Arc<AtomicU32>,
     quality: Quality,
     pictures: Pictures,
+    history: VecDeque<Sent>,
+    history_bytes: usize,
 }
 
 impl Sharer {
@@ -136,6 +153,8 @@ impl Sharer {
             sequence,
             quality,
             pictures,
+            history: VecDeque::new(),
+            history_bytes: 0,
         })
     }
 
@@ -170,12 +189,69 @@ impl Sharer {
             Pictures::Tiles(encoder) => (media::VIDEO, encoder.encode(image)),
             Pictures::Video(encoder) => (media::SCREEN_VIDEO, encoder.encode(image)),
         };
-        pieces
+        let datagrams = pieces.iter().map(|piece| self.seal(kind, piece)).collect();
+        if kind == media::SCREEN_VIDEO
+            && let Some(number) = pieces.first().and_then(|p| crate::video::picture_number(p))
+        {
+            self.keep(number, pieces);
+        }
+        datagrams
+    }
+
+    fn seal(&self, kind: u8, piece: &[u8]) -> Vec<u8> {
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        seal(&self.key, self.channel, self.slot, kind, sequence, piece)
+    }
+
+    fn keep(&mut self, number: u32, pieces: Vec<Vec<u8>>) {
+        let bytes = pieces.iter().map(Vec::len).sum();
+        self.history_bytes += bytes;
+        self.history.push_back(Sent {
+            number,
+            resent: vec![None; pieces.len()],
+            pieces,
+            bytes,
+        });
+        while self.history.len() > HISTORY || self.history_bytes > HISTORY_BYTES {
+            let Some(oldest) = self.history.pop_front() else {
+                break;
+            };
+            self.history_bytes -= oldest.bytes;
+        }
+    }
+
+    /// The datagrams to send again for a viewer missing some of video
+    /// picture `number`: the pieces listed, or all of them when none are.
+    /// Each goes under a new sequence number. Pieces too old to have kept,
+    /// or sent again just now for someone else, are left out.
+    pub fn resend(&mut self, number: u32, pieces: &[u16]) -> Vec<Vec<u8>> {
+        let now = Instant::now();
+        let Some(sent) = self.history.iter_mut().find(|s| s.number == number) else {
+            return Vec::new();
+        };
+        let wanted: Vec<usize> = if pieces.is_empty() {
+            (0..sent.pieces.len()).collect()
+        } else {
+            pieces.iter().map(|&i| usize::from(i)).collect()
+        };
+        let mut chosen = Vec::new();
+        for index in wanted {
+            let Some(resent) = sent.resent.get_mut(index) else {
+                continue;
+            };
+            if resent.is_some_and(|at| now.duration_since(at) < RESEND_EVERY) {
+                continue;
+            }
+            *resent = Some(now);
+            chosen.push(index);
+        }
+        let pieces: Vec<Vec<u8>> = chosen
             .into_iter()
-            .map(|piece| {
-                let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-                seal(&self.key, self.channel, self.slot, kind, sequence, &piece)
-            })
+            .map(|index| sent.pieces[index].clone())
+            .collect();
+        pieces
+            .iter()
+            .map(|piece| self.seal(media::SCREEN_VIDEO, piece))
             .collect()
     }
 }
@@ -273,6 +349,32 @@ impl SoundSharer {
     pub fn clear(&mut self) {
         self.pending.clear();
     }
+}
+
+/// Ask the member in `slot` to send pieces of video picture `number` again
+/// (none listed: all of them).
+pub fn resend_request(slot: u16, number: u32, pieces: &[u16]) -> Vec<u8> {
+    let mut datagram = media::sent(media::RESEND_REQUEST, 0).to_vec();
+    datagram.extend_from_slice(&slot.to_be_bytes());
+    datagram.extend_from_slice(&number.to_be_bytes());
+    for piece in pieces.iter().take(crate::video::MAX_RESEND) {
+        datagram.extend_from_slice(&piece.to_be_bytes());
+    }
+    datagram
+}
+
+/// Read a forwarded resend request's payload: the picture's number and the
+/// pieces wanted.
+pub fn parse_resend_request(payload: &[u8]) -> Option<(u32, Vec<u16>)> {
+    let number = u32::from_be_bytes(payload.get(2..6)?.try_into().ok()?);
+    let pieces = payload[6..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .take(crate::video::MAX_RESEND)
+        .map(|b| u16::from_be_bytes(*b))
+        .collect();
+    Some((number, pieces))
 }
 
 /// Ask `slot` to send its whole screen.
@@ -373,6 +475,22 @@ impl Viewer {
     fn take_keyframe_wanted(&mut self) -> bool {
         self.is_video && self.video.take_keyframe_wanted()
     }
+
+    /// Video pieces to ask for again.
+    pub fn take_resends(&mut self) -> Vec<(u32, Vec<u16>)> {
+        if self.is_video {
+            self.video.take_resends()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Keep track of time while nothing arrives.
+    pub fn tick(&mut self) {
+        if self.is_video {
+            self.video.tick(Instant::now());
+        }
+    }
 }
 
 /// A token bucket: `rate` bytes a second, up to a tenth of a second's worth
@@ -416,6 +534,9 @@ pub enum ShareControl {
     SetKey(MediaKey),
     /// A viewer wants the whole picture.
     Refresh,
+    /// A viewer is missing pieces of a video picture: its number, and which
+    /// pieces (none: all).
+    Resend(u32, Vec<u16>),
     /// How many are watching; with nobody, nothing is sent.
     Watchers(u16),
 }
@@ -512,30 +633,68 @@ impl Sharing {
                             let _ = sound.send(control);
                         }
                     };
-                    while !stop.load(Ordering::Relaxed) {
-                        let started = Instant::now();
-                        while let Ok(control) = receiver.try_recv() {
-                            match control {
-                                ShareControl::SetKey(key) => {
-                                    tell_sound(SoundControl::SetKey(key.clone()));
-                                    sharer.set_key(key);
+                    // Send datagrams at the share's pace; false once stopped.
+                    let send_paced = |datagrams: Vec<Vec<u8>>, pace: &mut Pace| {
+                        for datagram in datagrams {
+                            if !pace.wait(datagram.len(), &stop) {
+                                return false;
+                            }
+                            send(datagram);
+                        }
+                        true
+                    };
+                    let handle = |control: ShareControl,
+                                  sharer: &mut Sharer,
+                                  watched: &mut bool,
+                                  pace: &mut Pace|
+                     -> bool {
+                        match control {
+                            ShareControl::SetKey(key) => {
+                                tell_sound(SoundControl::SetKey(key.clone()));
+                                sharer.set_key(key);
+                            }
+                            ShareControl::Refresh => sharer.refresh(),
+                            ShareControl::Resend(number, pieces) => {
+                                if *watched {
+                                    return send_paced(sharer.resend(number, &pieces), pace);
                                 }
-                                ShareControl::Refresh => sharer.refresh(),
-                                ShareControl::Watchers(count) => {
-                                    if count > 0 && !watched {
-                                        sharer.refresh();
+                            }
+                            ShareControl::Watchers(count) => {
+                                if count > 0 && !*watched {
+                                    sharer.refresh();
+                                }
+                                *watched = count > 0;
+                                tell_sound(SoundControl::Watched(*watched));
+                            }
+                        }
+                        true
+                    };
+                    let mut started = Instant::now();
+                    while !stop.load(Ordering::Relaxed) {
+                        // Until the next picture is due, see to requests as
+                        // they come, so a missing piece goes again at once.
+                        let due = started + interval;
+                        loop {
+                            let wait = due.saturating_duration_since(Instant::now());
+                            match receiver.recv_timeout(wait) {
+                                Ok(control) => {
+                                    if !handle(control, &mut sharer, &mut watched, &mut pace) {
+                                        return;
                                     }
-                                    watched = count > 0;
-                                    tell_sound(SoundControl::Watched(watched));
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    std::thread::sleep(wait);
+                                    break;
                                 }
                             }
                         }
+                        started = Instant::now();
                         let fresh = frames();
                         if !watched {
                             if fresh.is_some() {
                                 last = fresh;
                             }
-                            std::thread::sleep(interval);
                             continue;
                         }
                         let picture = match (&fresh, &last) {
@@ -544,19 +703,13 @@ impl Sharing {
                             (None, Some(last)) if sharer.due() => Some(last),
                             _ => None,
                         };
-                        if let Some(picture) = picture {
-                            for datagram in sharer.frame(picture) {
-                                if !pace.wait(datagram.len(), &stop) {
-                                    return;
-                                }
-                                send(datagram);
-                            }
+                        if let Some(picture) = picture
+                            && !send_paced(sharer.frame(picture), &mut pace)
+                        {
+                            return;
                         }
                         if fresh.is_some() {
                             last = fresh;
-                        }
-                        if let Some(rest) = interval.checked_sub(started.elapsed()) {
-                            std::thread::sleep(rest);
                         }
                     }
                 })
@@ -632,7 +785,7 @@ impl Watching {
                     let mut published = Instant::now();
                     let mut ask_now = false;
                     while !stop.load(Ordering::Relaxed) {
-                        let control = match receiver.recv_timeout(Duration::from_millis(50)) {
+                        let control = match receiver.recv_timeout(Duration::from_millis(20)) {
                             Ok(control) => Some(control),
                             Err(mpsc::RecvTimeoutError::Timeout) => None,
                             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -648,15 +801,23 @@ impl Watching {
                                 viewer.watch(slot);
                                 watching = slot;
                                 changed = true;
-                                if let Some(slot) = slot {
-                                    ask(keyframe_request(slot));
-                                    asked = Instant::now();
-                                }
+                                // The app asks once the server passes the
+                                // screen on; ask again if nothing comes.
+                                asked = Instant::now();
                             }
                             None => {}
                         }
-                        // Ask for a whole picture when video loses one, and
-                        // keep asking until a picture arrives.
+                        // Ask for missing pieces again; failing that, for a
+                        // whole picture, and keep asking until one arrives.
+                        if quiet {
+                            viewer.tick();
+                        }
+                        let resends = viewer.take_resends();
+                        if let Some(slot) = watching {
+                            for (number, pieces) in resends {
+                                ask(resend_request(slot, number, &pieces));
+                            }
+                        }
                         ask_now |= viewer.take_keyframe_wanted();
                         if let Some(slot) = watching
                             && ((ask_now && asked.elapsed() >= ASK_GAP)
@@ -856,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn watching_asks_for_a_picture_and_shows_it() {
+    fn watching_asks_for_a_picture_until_one_comes_and_shows_it() {
         let key = MediaKey::random(0).unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let watching = {
@@ -865,7 +1026,11 @@ mod tests {
         };
         watching.control(WatchControl::AddKey(1, key.clone()));
         watching.control(WatchControl::Watch(Some(1)));
-        std::thread::sleep(Duration::from_millis(100));
+        // The app asks first, once the server knows; this asks again when
+        // nothing comes of that.
+        std::thread::sleep(ASK_AGAIN / 2);
+        assert!(lock(&asked).is_empty(), "the app asks first");
+        std::thread::sleep(ASK_AGAIN);
         let request = lock(&asked).first().cloned().expect("asked for a picture");
         let (kind, _, payload) = media::parse_sent(&request).unwrap();
         assert_eq!(
@@ -912,15 +1077,54 @@ mod tests {
         assert_eq!(viewer.picture().unwrap().dimensions(), (320, 200));
         assert!(!viewer.stuck());
 
-        // Lose a whole picture; the ones after it can't be shown.
-        sharer.frame(&screen(2));
+        // Lose a whole picture: the viewer asks for it again, and holds the
+        // ones after it back meanwhile.
+        let lost = sharer.frame(&screen(2));
+        assert!(!lost.is_empty());
         for shade in 3..7 {
             for datagram in sharer.frame(&screen(shade)) {
                 viewer.receive(&forwarded(&datagram, 2));
             }
         }
-        assert!(viewer.take_keyframe_wanted());
-        assert!(viewer.stuck(), "frozen until a keyframe");
+        let resends = viewer.take_resends();
+        assert_eq!(resends.len(), 1);
+        assert!(!viewer.take_keyframe_wanted(), "no keyframe needed yet");
+        // The request crosses the server like any other.
+        let (number, pieces) = &resends[0];
+        let request = resend_request(2, *number, pieces);
+        let (kind, _, payload) = media::parse_sent(&request).unwrap();
+        assert_eq!(kind, media::RESEND_REQUEST);
+        assert_eq!(&payload[..2], &2u16.to_be_bytes());
+        let (number, pieces) = parse_resend_request(payload).unwrap();
+        let again = sharer.resend(number, &pieces);
+        assert_eq!(again.len(), lost.len(), "the whole picture");
+        assert!(
+            sharer.resend(number, &pieces).is_empty(),
+            "not twice at once for viewers asking together"
+        );
+        let before = viewer.picture().cloned();
+        for datagram in &again {
+            viewer.receive(&forwarded(datagram, 2));
+        }
+        assert_ne!(viewer.picture().cloned(), before, "caught up");
+        assert!(!viewer.stuck());
+
+        // A picture too old to have kept can't be sent again; the viewer
+        // then gives up on it and asks for a keyframe (see video.rs).
+        assert!(sharer.resend(number.wrapping_sub(1000), &[]).is_empty());
+    }
+
+    #[test]
+    fn resend_requests_list_at_most_what_fits() {
+        let many: Vec<u16> = (0..1000).collect();
+        let request = resend_request(3, 77, &many);
+        assert!(request.len() <= campfire_proto::MEDIA_MAX_BYTES);
+        let (_, _, payload) = media::parse_sent(&request).unwrap();
+        let (number, pieces) = parse_resend_request(payload).unwrap();
+        assert_eq!(number, 77);
+        assert_eq!(pieces, many[..crate::video::MAX_RESEND]);
+        assert_eq!(parse_resend_request(&[0, 3, 0, 0, 0, 9]), Some((9, vec![])));
+        assert_eq!(parse_resend_request(&[0, 3, 0]), None);
     }
 
     #[test]

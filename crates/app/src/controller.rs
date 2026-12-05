@@ -34,6 +34,8 @@ pub const PAGE: u16 = 50;
 const NOTICE_TIME: Duration = Duration::from_secs(5);
 const TYPING_SHOWN: Duration = Duration::from_secs(6);
 pub const TYPING_EVERY: Duration = Duration::from_secs(3);
+/// Media keys kept while joining a call, at most.
+const EARLY_KEYS_MAX: usize = campfire_client::proto::VOICE_MAX_PARTICIPANTS * 2;
 
 thread_local! {
     static CONTROLLER: RefCell<Option<Controller>> = const { RefCell::new(None) };
@@ -295,6 +297,10 @@ pub struct Controller {
     // Calls.
     pub call: Option<crate::call::Call>,
     pub joining_call: Option<ChannelId>,
+    /// Media keys that arrived while joining, before the call started.
+    pub early_keys: Vec<(ServerKey, u16, Vec<u8>)>,
+    /// What a muted screen's sound comes back to.
+    pub share_volume_before_mute: f32,
     /// Someone started a call in a direct conversation: (server, channel,
     /// caller).
     pub ringing: Option<(ServerKey, ChannelId, UserId)>,
@@ -346,6 +352,8 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
         search_seq: 0,
         call: None,
         joining_call: None,
+        early_keys: Vec::new(),
+        share_volume_before_mute: 0.0,
         ringing: None,
         ring_timer: Timer::default(),
         mic_test: None,
@@ -457,6 +465,14 @@ impl Controller {
     pub fn current_mut(&mut self) -> Option<&mut Server> {
         let key = self.current?;
         self.server_mut(key)
+    }
+
+    /// Every server connection there is now.
+    pub fn clients(&self) -> Vec<Arc<Client>> {
+        self.servers
+            .iter()
+            .filter_map(|server| server.client.clone())
+            .collect()
     }
 
     /// Run `work` in the background and apply its result on the UI thread.
@@ -970,7 +986,20 @@ impl Controller {
                 let caller = participants
                     .first()
                     .map(|p| (p.user, server.username(Some(p.user)), server.name()));
-                if let Some(snapshot) = &mut server.snapshot {
+                // The server announces a join before answering it, so a list
+                // from before this device joined can still be on its way
+                // after the answer: it says nothing about this call.
+                let mine = self
+                    .call
+                    .as_ref()
+                    .filter(|call| call.key == key && call.channel == channel);
+                let stale = mine.is_some_and(|call| {
+                    !call.includes_me(&participants) && !call.dropped_by(&participants)
+                });
+                if !stale
+                    && let Some(server) = self.server_mut(key)
+                    && let Some(snapshot) = &mut server.snapshot
+                {
                     snapshot.calls.retain(|(id, _)| *id != channel);
                     if !participants.is_empty() {
                         snapshot.calls.push((channel, participants.clone()));
@@ -980,13 +1009,11 @@ impl Controller {
                     .call
                     .as_mut()
                     .filter(|call| call.key == key && call.channel == channel)
+                    && !stale
+                    && !call.changed(participants.clone())
                 {
-                    if participants.iter().any(|p| p.slot == call.slot) {
-                        call.update(participants);
-                    } else {
-                        // Dropped from the call, such as when the channel went.
-                        self.call = None;
-                    }
+                    // Dropped from the call, such as when the channel went.
+                    self.call = None;
                 }
                 let this = |ringing: &Option<(ServerKey, ChannelId, UserId)>| {
                     ringing.is_some_and(|(k, c, _)| k == key && c == channel)
@@ -1030,6 +1057,11 @@ impl Controller {
             Event::KeyShared { from_slot, sealed } => {
                 if let Some(call) = self.call.as_mut().filter(|call| call.key == key) {
                     call.key_shared(from_slot, &sealed);
+                } else if self.joining_call.is_some() && self.early_keys.len() < EARLY_KEYS_MAX {
+                    // Members hand over their keys as soon as they see this
+                    // device arrive, which can be before the server's answer
+                    // to joining: keep them for the call.
+                    self.early_keys.push((key, from_slot, sealed));
                 }
             }
             Event::Resync => {

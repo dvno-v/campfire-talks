@@ -237,6 +237,7 @@ version (1) | kind (1) | slot (u16) | sequence (u32) | payload
 | 3 keyframe request | the member in the slot named by the payload | that slot (u16) |
 | 4 screen video | those watching the sender, while the sender says it is sharing | encrypted piece of an H.264 picture |
 | 5 screen sound | those watching the sender, while the sender says it is sharing | encrypted stereo Opus |
+| 6 resend request | the member in the slot named by the payload | that slot (u16), a picture number (u32), and up to 256 piece numbers (u16 each); no piece numbers means the whole picture |
 
 The version is 1. Datagrams over 1,200 bytes, of unknown kinds, or from
 connections not in a call are dropped, and each connection may send at most

@@ -626,8 +626,20 @@ impl Client {
     }
 
     pub async fn close(self) {
+        self.say_goodbye();
+        self.endpoint.wait_idle().await;
+    }
+
+    /// Close the connection, so the server lets go of this device (and any
+    /// call it was in) at once rather than when it stops hearing from it.
+    /// [`Client::closed`] waits for the goodbye to go out.
+    pub fn say_goodbye(&self) {
         self.connection
             .close(VarInt::from_u32(close::NORMAL), b"bye");
+    }
+
+    /// Wait until the connection has finished closing.
+    pub async fn closed(&self) {
         self.endpoint.wait_idle().await;
     }
 }

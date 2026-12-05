@@ -84,6 +84,9 @@ pub enum Control {
     Cue(crate::core::Cue),
     /// Play the sound of the screen shared from this slot, or of none.
     Watch(Option<u16>),
+    /// How loud to play a watched screen's sound, from 0 (silent) to 1 (as
+    /// sent).
+    ShareVolume(f32),
 }
 
 /// Which microphone and speaker to use, by cpal device id; `None` is the
@@ -330,6 +333,7 @@ fn apply(core: &mut Core, control: Control) {
         Control::Deafened(deafened) => core.deafened = deafened,
         Control::Cue(cue) => core.cue(cue),
         Control::Watch(slot) => core.watch(slot),
+        Control::ShareVolume(volume) => core.set_share_volume(volume),
     }
 }
 

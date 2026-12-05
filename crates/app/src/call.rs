@@ -27,8 +27,15 @@ pub struct Call {
     client: Arc<Client>,
     runtime: tokio::runtime::Handle,
     pub participants: Vec<VoiceParticipant>,
+    /// Whether a member list from after this device joined has arrived.
+    /// Until then, a list without it is older than the join, not a sign
+    /// that it was dropped.
+    confirmed: bool,
     /// Who has this device's current media key, by slot and public key.
     shared: HashMap<u16, [u8; 32]>,
+    /// Keys from slots not in the member list yet, opened once the list
+    /// catches up.
+    unopened: Vec<(u16, Vec<u8>)>,
     pub muted: bool,
     pub deafened: bool,
     // Screens.
@@ -63,6 +70,31 @@ impl Call {
     pub fn code(&self) -> String {
         let keys: Vec<[u8; 32]> = self.participants.iter().map(|p| p.public_key).collect();
         crypto::call_code(&keys)
+    }
+
+    /// Whether `participants` has this device in it, as this call.
+    pub fn includes_me(&self, participants: &[VoiceParticipant]) -> bool {
+        let me = self.identity.public();
+        participants
+            .iter()
+            .any(|p| p.slot == self.slot && p.public_key == me)
+    }
+
+    /// A member list arrived: true if it's current and was applied, false
+    /// if it doesn't have this device in it.
+    pub fn changed(&mut self, participants: Vec<VoiceParticipant>) -> bool {
+        if !self.includes_me(&participants) {
+            return false;
+        }
+        self.confirmed = true;
+        self.update(participants);
+        true
+    }
+
+    /// Whether a list without this device in it means it was dropped,
+    /// rather than being from before it joined.
+    pub fn dropped_by(&self, participants: &[VoiceParticipant]) -> bool {
+        self.confirmed && !self.includes_me(participants)
     }
 
     pub fn levels(&self) -> Vec<(u16, f32)> {
@@ -147,6 +179,13 @@ impl Call {
                 self.shared.clear();
             }
         }
+        // Keys that came before their sender's arrival did.
+        let waiting = std::mem::take(&mut self.unopened);
+        for (from_slot, sealed) in waiting {
+            if !departed.contains(&from_slot) {
+                self.key_shared(from_slot, &sealed);
+            }
+        }
         // Stop watching a screen that's no longer shared.
         if let Some(watched) = self.watched
             && !self
@@ -169,7 +208,13 @@ impl Call {
         self.engine.control(Control::Watch(slot));
         let client = self.client.clone();
         self.runtime.spawn(async move {
-            let _ = client.watch_screen(slot).await;
+            // Ask for a whole picture only once the server passes the
+            // screen on: one asked for sooner goes to nobody.
+            if client.watch_screen(slot).await.is_ok()
+                && let Some(slot) = slot
+            {
+                let _ = client.send_media(campfire_voice::share::keyframe_request(slot));
+            }
         });
     }
 
@@ -245,6 +290,11 @@ impl Call {
     /// Someone handed us their media key.
     pub fn key_shared(&mut self, from_slot: u16, sealed: &[u8]) {
         let Some(sender) = self.participants.iter().find(|p| p.slot == from_slot) else {
+            // Their arrival hasn't reached this device yet: keep the key
+            // until it does.
+            if self.unopened.len() < UNOPENED_MAX {
+                self.unopened.push((from_slot, sealed.to_vec()));
+            }
             return;
         };
         let route = Route {
@@ -256,6 +306,11 @@ impl Call {
             self.engine.control(Control::AddKey(from_slot, key.clone()));
             self.watching.control(WatchControl::AddKey(from_slot, key));
         }
+    }
+
+    /// How loud a watched screen's sound plays, 0 to 1.
+    pub fn set_share_volume(&self, volume: f32) {
+        self.engine.control(Control::ShareVolume(volume));
     }
 
     pub fn set_muted(&mut self, muted: bool) {
@@ -292,6 +347,15 @@ impl Call {
     }
 }
 
+/// How loud a watched screen's sound plays until changed, in percent:
+/// a little under full, since shared videos and games are usually mixed far
+/// louder than voices.
+const SHARE_VOLUME: u8 = 70;
+
+/// Keys from unknown senders kept at most: one from everyone in a full
+/// call, twice over.
+const UNOPENED_MAX: usize = campfire_client::proto::VOICE_MAX_PARTICIPANTS * 2;
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -326,6 +390,7 @@ impl Controller {
         };
         let public = identity.public();
         self.joining_call = Some(channel);
+        self.early_keys.clear();
         self.spawn(async move {
             let joined = client.join_call(channel, public).await;
             move |c: &mut Controller| {
@@ -362,6 +427,7 @@ impl Controller {
             // Late or dropped audio is better than queued audio.
             let _ = sender.send_media(datagram);
         });
+        engine.control(Control::ShareVolume(self.share_volume()));
         let asker = client.clone();
         let watching = Watching::start(channel, move |request| {
             let _ = asker.send_media(request);
@@ -389,6 +455,18 @@ impl Controller {
                         }
                         false
                     }
+                    Some(media::RESEND_REQUEST) => {
+                        let wanted =
+                            media::parse_forwarded(&datagram).and_then(|(_, _, _, payload)| {
+                                campfire_voice::share::parse_resend_request(payload)
+                            });
+                        if let Some((number, pieces)) = wanted
+                            && let Some(share) = lock(&share).as_ref()
+                        {
+                            let _ = share.send(ShareControl::Resend(number, pieces));
+                        }
+                        false
+                    }
                     // Voices, and the sound of a screen being watched.
                     _ => audio.send(Control::Datagram(datagram.to_vec())).is_err(),
                 };
@@ -407,7 +485,9 @@ impl Controller {
             client,
             runtime: self.runtime.clone(),
             participants: Vec::new(),
+            confirmed: false,
             shared: HashMap::new(),
+            unopened: Vec::new(),
             muted: false,
             deafened: false,
             watching,
@@ -422,12 +502,37 @@ impl Controller {
             share_starting: false,
             watchers: 0,
         };
-        call.update(participants);
+        // The server announces a join before it answers, so the call's
+        // newest member list may have come already: it's newer than the
+        // answer's when it has this device in it.
+        let newer = self
+            .server(key)
+            .and_then(|server| server.snapshot.as_ref())
+            .and_then(|snapshot| snapshot.calls.iter().find(|(id, _)| *id == channel))
+            .map(|(_, list)| list.clone())
+            .filter(|list| call.includes_me(list));
+        let participants = match newer {
+            Some(list) => {
+                call.confirmed = true;
+                list
+            }
+            None => participants,
+        };
+        call.update(participants.clone());
+        // So are keys members sent once they saw this device arrive.
+        for (_, from_slot, sealed) in self
+            .early_keys
+            .drain(..)
+            .filter(|(server, _, _)| *server == key)
+        {
+            call.key_shared(from_slot, &sealed);
+        }
         self.call = Some(call);
         if let Some(server) = self.server_mut(key)
             && let Some(snapshot) = &mut server.snapshot
         {
             snapshot.calls.retain(|(id, _)| *id != channel);
+            snapshot.calls.push((channel, participants));
         }
     }
 
@@ -585,6 +690,40 @@ impl Controller {
                 }
             });
             self.render();
+        }
+    }
+
+    /// How loud a watched screen's sound plays, 0 to 1.
+    pub fn share_volume(&self) -> f32 {
+        f32::from(self.prefs.share_volume.unwrap_or(SHARE_VOLUME).min(100)) / 100.0
+    }
+
+    /// Turn a watched screen's sound up or down; `keep` remembers it.
+    pub fn set_share_volume(&mut self, volume: f32, keep: bool) {
+        let percent = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+        self.prefs.share_volume = Some(percent);
+        if let Some(call) = &self.call {
+            call.set_share_volume(self.share_volume());
+        }
+        if keep {
+            self.save_prefs();
+        }
+    }
+
+    /// Mute a watched screen's sound, or bring it back as it was.
+    pub fn toggle_share_volume(&mut self) {
+        let volume = self.share_volume();
+        if volume > 0.0 {
+            self.share_volume_before_mute = volume;
+            self.set_share_volume(0.0, true);
+        } else {
+            let before = self.share_volume_before_mute;
+            let restored = if before > 0.0 {
+                before
+            } else {
+                f32::from(SHARE_VOLUME) / 100.0
+            };
+            self.set_share_volume(restored, true);
         }
     }
 

@@ -68,6 +68,9 @@ pub fn wire(ui: &AppWindow) {
     });
     state.on_choose_share_quality(|name| with(|c| c.choose_share_quality(&name)));
     state.on_set_share_sound(|on| with(|c| c.set_share_sound(on)));
+    // Called as the slider moves: no need to redraw everything each time.
+    state.on_set_share_volume(|volume, keep| peek(|c| c.set_share_volume(volume, keep)));
+    state.on_toggle_share_volume(|| with(Controller::toggle_share_volume));
     state.on_watch_screen(|slot| with(|c| c.watch_screen(u16::try_from(slot).ok())));
     state.on_stop_watching(|| with(|c| c.watch_screen(None)));
     state.on_toggle_call_mute(|| {
@@ -726,7 +729,7 @@ impl Controller {
     fn send(&mut self) {
         let ui = self.ui();
         let state = ui.global::<AppState>();
-        let text = emoji::expand_shortcodes(&state.get_draft());
+        let text = emoji::expand(&state.get_draft());
         let Some(server) = self.current() else { return };
         let (Some(client), Some(channel)) = (server.client.clone(), server.channel) else {
             self.notice("Not connected yet.");

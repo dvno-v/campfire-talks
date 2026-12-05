@@ -997,6 +997,18 @@ async fn calls_forward_media_only_within_the_call() {
         media::KEYFRAME_REQUEST
     );
     assert!(next_media(&mut cedar_media).await.is_none());
+    // Or for missing pieces of a video picture: only the sharer gets it.
+    let mut ask = media::sent(media::RESEND_REQUEST, 0).to_vec();
+    ask.extend_from_slice(&owner_slot.to_be_bytes());
+    ask.extend_from_slice(&[0, 0, 0, 9, 0, 2]);
+    birch.send_media(ask).unwrap();
+    let received = next_media(&mut owner_media)
+        .await
+        .expect("the sharer hears");
+    let (kind, _, _, payload) = media::parse_forwarded(&received).unwrap();
+    assert_eq!(kind, media::RESEND_REQUEST);
+    assert_eq!(&payload[2..], &[0, 0, 0, 9, 0, 2]);
+    assert!(next_media(&mut cedar_media).await.is_none());
     birch.watch_screen(None).await.unwrap();
     let watching = wait_for(&mut owner_events, |event| match event {
         Event::ScreenWatchers { count } => Some(count),

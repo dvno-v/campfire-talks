@@ -228,7 +228,7 @@ impl Calls {
                 .filter(|m| m.conn != conn && m.watching == Some(slot))
                 .map(|m| m.connection.clone())
                 .collect(),
-            media::KEYFRAME_REQUEST => {
+            kind if media::is_request(kind) => {
                 let wanted = u16::from_be_bytes(payload.get(..2)?.try_into().ok()?);
                 call.members
                     .iter()

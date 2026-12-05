@@ -714,6 +714,16 @@ pub mod media {
     pub const SCREEN_VIDEO: u8 = 4;
     /// The sound of a shared screen: stereo Opus.
     pub const SCREEN_AUDIO: u8 = 5;
+    /// Ask a sender to send pieces of a video picture again. The payload is
+    /// the sender's slot (u16), the picture's number (u32), and the pieces'
+    /// indexes (u16 each; none means all of them).
+    pub const RESEND_REQUEST: u8 = 6;
+
+    /// Whether `kind` asks something of one member, and so goes only to the
+    /// slot named at the start of its payload.
+    pub fn is_request(kind: u8) -> bool {
+        matches!(kind, KEYFRAME_REQUEST | RESEND_REQUEST)
+    }
 
     /// Whether `kind` belongs to a screen share, and so goes only to the
     /// people watching it.

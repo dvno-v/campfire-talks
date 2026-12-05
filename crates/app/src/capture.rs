@@ -11,7 +11,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use campfire_voice::screen::{Frame, Layout};
 use campfire_voice::share::Quality;
@@ -211,7 +211,7 @@ mod wayland {
 
     /// Frames closer together than this share of the quality's interval are
     /// skipped, as the share wouldn't send them.
-    fn min_gap(quality: Quality) -> Duration {
+    fn min_gap(quality: Quality) -> std::time::Duration {
         quality.interval() * 4 / 5
     }
 

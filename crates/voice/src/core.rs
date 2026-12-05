@@ -161,6 +161,8 @@ pub struct Core {
     speakers: HashMap<u16, Jitter>,
     /// The screen being watched, and its sound.
     watching: Option<(u16, Jitter)>,
+    /// What a watched screen's sound is multiplied by.
+    share_gain: f32,
     pub muted: bool,
     pub deafened: bool,
     level: f32,
@@ -196,6 +198,7 @@ impl Core {
             sequence: 0,
             speakers: HashMap::new(),
             watching: None,
+            share_gain: 1.0,
             muted: false,
             deafened: false,
             level: 0.0,
@@ -238,6 +241,18 @@ impl Core {
         if self.watching.as_ref().map(|(s, _)| *s) != slot {
             self.watching = slot.map(|slot| (slot, Jitter::with_channels(Channels::Stereo)));
         }
+    }
+
+    /// How loud a watched screen's sound plays, from 0 (silent) to 1 (as
+    /// sent). Loudness is heard roughly as the square of the gain, so the
+    /// gain follows the volume's square to make the steps feel even.
+    pub fn set_share_volume(&mut self, volume: f32) {
+        let volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.share_gain = volume * volume;
     }
 
     /// Feed 10 ms of microphone audio; returns a datagram every 20 ms.
@@ -338,7 +353,7 @@ impl Core {
             let mut shared = [0.0f32; FRAME * 2];
             if sound.pop(&mut shared) {
                 for (out, sample) in mixed.iter_mut().zip(shared) {
-                    *out += sample;
+                    *out += sample * self.share_gain;
                 }
             }
         }
@@ -539,6 +554,26 @@ mod watching {
             right += r;
         }
         assert!(left > 1.0 && right > 1.0, "left {left}, right {right}");
+        // At half volume the gain is a quarter: a sixteenth of the power.
+        let mut played = |bob: &mut Core, from: usize| -> f32 {
+            let mut power = 0.0;
+            for step in from..from + 20 {
+                for datagram in sharer.push(&music(step)) {
+                    bob.receive(&media::forward(&datagram, 2).unwrap());
+                }
+                let (l, r) = sides(&bob.playout_stereo());
+                power += l + r;
+            }
+            power
+        };
+        let full = played(&mut bob, 100);
+        bob.set_share_volume(0.5);
+        let half = played(&mut bob, 200);
+        let ratio = half / full;
+        assert!((0.04..0.09).contains(&ratio), "{ratio}");
+        bob.set_share_volume(0.0);
+        assert_eq!(played(&mut bob, 300), 0.0, "silent");
+        bob.set_share_volume(1.0);
         // Deafened: silence.
         bob.deafened = true;
         bob.watch(None);

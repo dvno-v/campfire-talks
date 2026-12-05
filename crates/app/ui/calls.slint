@@ -1,4 +1,4 @@
-import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Toggle } from "theme.slint";
+import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Toggle, Slider } from "theme.slint";
 import { AppState, CallPerson } from "state.slint";
 
 // A small red "LIVE" tag for someone sharing their screen.
@@ -286,6 +286,33 @@ export component ScreenViewer inherits Rectangle {
                 vertical-alignment: center;
                 overflow: elide;
                 horizontal-stretch: 1;
+            }
+            // The screen's own sound, apart from the call's voices.
+            HorizontalLayout {
+                spacing: 2px;
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    icon: AppState.share-volume > 0 ? Icons.volume : Icons.volume-off;
+                    tooltip: AppState.share-volume > 0 ? "Mute the screen's sound" : "Hear the screen's sound";
+                    clicked => {
+                        AppState.toggle-share-volume();
+                    }
+                }
+                Slider {
+                    y: (parent.height - self.height) / 2;
+                    width: root.narrow ? 72px : 110px;
+                    label: "Screen sound volume";
+                    value <=> AppState.share-volume;
+                    changed(volume) => {
+                        AppState.set-share-volume(volume, false);
+                    }
+                    finished(volume) => {
+                        AppState.set-share-volume(volume, true);
+                    }
+                }
+            }
+            Rectangle {
+                width: 6px;
             }
             IconButton {
                 y: (parent.height - self.height) / 2;

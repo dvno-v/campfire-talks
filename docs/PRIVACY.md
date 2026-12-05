@@ -61,7 +61,8 @@ backups; it lives in memory only.
 - Your session token for each server, in the system password store
   (Keychain, Windows Credential Manager, or the Secret Service on Linux). Where
   there is none, and on Android, it goes in `servers.json` instead.
-- `prefs.json`: recently used emoji and your skin tone choice.
+- `prefs.json`: recently used emoji, your skin tone choice, your call
+  devices, and how you last shared your screen and set its volume.
 - `instance`: a port number and a random secret, so a second copy of the app
   can hand an invite link to the first.
 

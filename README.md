@@ -25,7 +25,8 @@ It collects only the data a feature actually needs.
   video at 30 frames a second, with the computer's sound if you like
 - Replies, reactions, edits, @mentions, spoilers, links, and simple
   formatting (`**bold**`, `*italic*`, `` `code` ``, `~~struck~~`, `||spoiler||`)
-- An emoji picker with search and skin tones, and `:shortcode:` completion
+- An emoji picker with search and skin tones, `:shortcode:` completion, and
+  emoticons such as `:D` or `<3` turned into emoji when you send
 - Images and animated GIFs, with camera metadata stripped on the server
 - A GIF library on each server: save GIFs from the chat, find them by tag,
   and send them again, without any GIF website seeing it

@@ -466,6 +466,7 @@ impl Controller {
                     .map_or_else(|| "Someone".to_string(), |m| m.username.clone()),
             )
         });
+        state.set_share_volume(self.share_volume());
         state.set_watching_screen(watched.is_some());
         state.set_watching_name(watched.unwrap_or_default().into());
         replace(

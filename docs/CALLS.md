@@ -78,8 +78,8 @@ screen, not a video stream.
 | --- | --- |
 | Encoder | OpenH264, built from source into the app, in its real-time screen-content mode with a constant bitrate. When a picture won't fit the bitrate, the encoder skips it rather than falling behind. Encoding takes about 6 ms a picture at 720p and 15 ms at 1080p on one core of a recent x86 desktop |
 | Datagrams | Each encoded picture is cut into pieces of at most 1,100 bytes, numbered so the watcher can put them back together |
-| Loss | Each picture builds on the one before, so when a piece is lost the watcher keeps showing the last whole picture and asks for a keyframe (a picture that stands alone). The sharer sends one at once, at most one every 300 ms. A watcher that's still stuck asks again |
-| Newcomers | A new watcher asks for a keyframe and starts from it |
+| Loss | Each picture builds on the one before, so a watcher shows pictures only in order. When a piece is missing for 60 ms, the watcher asks the sharer to send those pieces again; the sharer keeps its last 64 pictures (at most 16 MB) for this. Later pictures wait meanwhile, so the screen pauses briefly rather than smearing. If a piece still hasn't come after four asks, or is too old to be resent, the watcher keeps showing the last whole picture and asks for a keyframe (a picture that stands alone) instead. The sharer sends one at once, at most one every 300 ms. A watcher that's still stuck asks again |
+| Newcomers | A new watcher asks for a keyframe and starts from it, asking again every second until a picture arrives |
 | Pace | Sent at most 1.4 times as fast as the bitrate, so a keyframe after a cut doesn't go out in one burst |
 
 ### Sound
@@ -95,6 +95,7 @@ themselves echoed back.
 | Capture, macOS | ScreenCaptureKit, leaving out Campfire's own sound. Needs macOS 13 or later, and the Screen & System Audio Recording permission |
 | Codec | Opus (`mousiki`) in music mode, stereo, 48 kHz, 128 kbit/s, 20 ms frames. Silence isn't sent |
 | Playback | Watchers hear it in stereo alongside the call, with the same jitter buffer as voices. The echo canceller is fed it too, so a watcher on speakers doesn't send it back into the call |
+| Volume | Each watcher sets how loud it plays with the slider above the shared screen, or mutes it with the speaker button beside it. It starts at 70% and the app remembers the setting; it only changes what that watcher hears |
 
 If the sound can't be captured, the share goes on without it and the app
 says why.

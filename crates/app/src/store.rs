@@ -37,6 +37,9 @@ pub struct Prefs {
     /// Leave the computer's sound out of screen shares.
     #[serde(default)]
     pub share_without_sound: bool,
+    /// How loud a watched screen's sound plays, in percent.
+    #[serde(default)]
+    pub share_volume: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

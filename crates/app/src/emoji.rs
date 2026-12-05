@@ -219,9 +219,89 @@ pub fn suggestions(draft: &str, members: &[String], skin: i32) -> Vec<Suggestion
     Vec::new()
 }
 
+/// Emoticons people type, and the shortcode of the emoji each becomes. Only
+/// ones that rarely mean anything else: no `B)` (a list item) or `D:` (a
+/// drive).
+const EMOTICONS: [(&str, &str); 37] = [
+    (":)", "slightly_smiling_face"),
+    (":-)", "slightly_smiling_face"),
+    ("=)", "slightly_smiling_face"),
+    (":D", "smiley"),
+    (":-D", "smiley"),
+    ("=D", "smiley"),
+    ("xD", "laughing"),
+    ("XD", "laughing"),
+    (";)", "wink"),
+    (";-)", "wink"),
+    (":(", "slightly_frowning_face"),
+    (":-(", "slightly_frowning_face"),
+    ("=(", "slightly_frowning_face"),
+    (":'(", "cry"),
+    (":')", "smiling_face_with_tear"),
+    ("T_T", "sob"),
+    (":P", "stuck_out_tongue"),
+    (":p", "stuck_out_tongue"),
+    (":-P", "stuck_out_tongue"),
+    (":-p", "stuck_out_tongue"),
+    (";P", "stuck_out_tongue_winking_eye"),
+    (";p", "stuck_out_tongue_winking_eye"),
+    (":O", "open_mouth"),
+    (":o", "open_mouth"),
+    (":-O", "open_mouth"),
+    (":-o", "open_mouth"),
+    (":|", "neutral_face"),
+    (":-|", "neutral_face"),
+    ("-_-", "expressionless"),
+    (":/", "confused"),
+    (":-/", "confused"),
+    (":*", "kissing"),
+    (":-*", "kissing"),
+    (">:(", "angry"),
+    ("^_^", "blush"),
+    ("<3", "heart"),
+    ("</3", "broken_heart"),
+];
+
+/// Turn what people type into emoji as a message is sent: complete
+/// `:shortcodes:`, and emoticons such as `:D` or `<3` standing on their own.
+/// Text between backticks is code and stays as typed.
+pub fn expand(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        // Code spans as the message renderer finds them: from a backtick to
+        // the next one on the same line, with something in between.
+        let mut rest = line;
+        loop {
+            let span = rest.find('`').and_then(|open| {
+                let length = rest[open + 1..].find('`')?;
+                Some((open, open + 1 + length + 1, length))
+            });
+            match span {
+                Some((open, close, length)) if length > 0 => {
+                    out.push_str(&emoticons(&shortcodes(&rest[..open])));
+                    out.push_str(&rest[open..close]);
+                    rest = &rest[close..];
+                }
+                Some((open, ..)) => {
+                    out.push_str(&emoticons(&shortcodes(&rest[..=open])));
+                    rest = &rest[open + 1..];
+                }
+                None => {
+                    out.push_str(&emoticons(&shortcodes(rest)));
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Replace complete `:shortcodes:` with their emoji, as people often type
 /// them out in full.
-pub fn expand_shortcodes(text: &str) -> String {
+fn shortcodes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find(':') {
@@ -246,6 +326,33 @@ pub fn expand_shortcodes(text: &str) -> String {
         }
     }
     out.push_str(rest);
+    out
+}
+
+/// Replace emoticons that are a word of their own, allowing the punctuation
+/// that ends a sentence after them.
+fn emoticons(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for piece in text.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end_matches(char::is_whitespace);
+        let space = &piece[word.len()..];
+        let bare = word.trim_end_matches(['.', ',', '!', '?']);
+        let found = [word, bare].into_iter().find_map(|candidate| {
+            EMOTICONS
+                .iter()
+                .find(|(emoticon, _)| *emoticon == candidate)
+                .and_then(|(_, code)| emojis::get_by_shortcode(code))
+                .map(|emoji| (candidate.len(), emoji.as_str()))
+        });
+        match found {
+            Some((length, emoji)) => {
+                out.push_str(emoji);
+                out.push_str(&word[length..]);
+            }
+            None => out.push_str(word),
+        }
+        out.push_str(space);
+    }
     out
 }
 
@@ -279,9 +386,40 @@ mod tests {
     #[test]
     fn complete_shortcodes_expand() {
         assert_eq!(
-            expand_shortcodes("nice :+1: at 10:30 :nope:"),
+            expand("nice :+1: at 10:30 :nope:"),
             "nice 👍 at 10:30 :nope:"
         );
+    }
+
+    #[test]
+    fn emoticons_become_emoji() {
+        assert_eq!(expand(":D"), "😃");
+        assert_eq!(expand("hi :) see you :P"), "hi 🙂 see you 😛");
+        assert_eq!(expand("thanks <3, bye :(!"), "thanks ❤️, bye 🙁!");
+        assert_eq!(
+            expand("two\nlines :D\n:'(  spaced"),
+            "two\nlines 😃\n😢  spaced"
+        );
+        // Only on their own: not in words, links, times, or lists.
+        assert_eq!(
+            expand("a:D https://example.com/:P 10:30 B) 1<3 :Dx"),
+            "a:D https://example.com/:P 10:30 B) 1<3 :Dx"
+        );
+        // Code stays as typed, on either side of it.
+        assert_eq!(expand("`:D` and :D `:+1:`:+1:"), "`:D` and 😃 `:+1:`👍");
+        // A lone backtick isn't code.
+        assert_eq!(expand("` :D"), "` 😃");
+        assert_eq!(expand("`` :D"), "`` 😃");
+    }
+
+    #[test]
+    fn every_emoticon_has_an_emoji() {
+        for (emoticon, code) in EMOTICONS {
+            assert!(
+                emojis::get_by_shortcode(code).is_some(),
+                "{emoticon} → {code}"
+            );
+        }
     }
 
     #[test]

@@ -40,6 +40,20 @@ pub fn run(store: store::Store, link: Option<String>) -> Result<(), slint::Platf
     }
     ui.run()?;
     drop(ui);
+    // Say goodbye to every server, so this device leaves its calls now
+    // instead of lingering in them until the server gives up on it.
+    let clients = controller::peek(|c| c.clients());
+    for client in &clients {
+        client.say_goodbye();
+    }
+    runtime.block_on(async {
+        let all = async {
+            for client in &clients {
+                client.closed().await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(500), all).await;
+    });
     runtime.shutdown_timeout(Duration::from_secs(1));
     Ok(())
 }

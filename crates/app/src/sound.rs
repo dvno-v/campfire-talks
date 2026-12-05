@@ -267,8 +267,10 @@ mod system {
                 push(
                     &queue,
                     bytes
-                        .chunks_exact(4)
-                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b)),
                 );
             })
             .register()
@@ -415,7 +417,7 @@ mod system {
                     let data = &mut buffer.datas_mut()[0];
                     let mut written = 0;
                     if let Some(bytes) = data.data() {
-                        for chunk in bytes.chunks_exact_mut(4) {
+                        for chunk in bytes.as_chunks_mut::<4>().0 {
                             t += 0.5 / 48_000.0;
                             let s = 0.5 * (t * 440.0 * std::f32::consts::TAU).sin();
                             chunk.copy_from_slice(&s.to_le_bytes());
@@ -581,8 +583,10 @@ mod system {
                         let raw: Vec<u8> = bytes.drain(..whole).collect();
                         push(
                             &queue,
-                            raw.chunks_exact(4)
-                                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                            raw.as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|b| f32::from_le_bytes(*b)),
                         );
                     }
                     let _ = client.stop_stream();
