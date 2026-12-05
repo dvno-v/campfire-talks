@@ -1,0 +1,442 @@
+//! The device-independent heart of a call: microphone audio in, encrypted
+//! datagrams out; datagrams in, mixed speaker audio out. Everything is 48 kHz
+//! mono `f32` in 10 ms (capture) and 20 ms (playout) frames.
+
+use std::collections::{BTreeMap, HashMap};
+
+use aec3::nodes::audio::AudioFormat;
+use aec3::pipelines::linear;
+use campfire_proto::{ChannelId, media};
+use mousiki::{Application, Bandwidth, Bitrate, Channels, Decoder, Encoder, Signal};
+
+use crate::crypto::{self, Header, MediaKey};
+
+pub const RATE: u32 = 48_000;
+/// Samples in 10 ms, the echo canceller's step.
+pub const STEP: usize = 480;
+/// Samples in 20 ms, one Opus frame.
+pub const FRAME: usize = 960;
+const BITRATE: i32 = 24_000;
+const MAX_PACKET: usize = 1000;
+/// Packets buffered before a speaker starts playing.
+const START_DEPTH: usize = 3;
+/// More than this and the buffer skips ahead to catch up.
+const MAX_DEPTH: usize = 12;
+/// How quickly a speaking indicator fades.
+const LEVEL_DECAY: f32 = 0.85;
+
+/// One speaker's incoming audio: reordering, loss concealment, decoding.
+struct Jitter {
+    decoder: Decoder,
+    packets: BTreeMap<u32, Vec<u8>>,
+    next: Option<u32>,
+    playing: bool,
+    level: f32,
+}
+
+impl Jitter {
+    fn new() -> Self {
+        Self {
+            decoder: Decoder::new(RATE, Channels::Mono).expect("valid decoder settings"),
+            packets: BTreeMap::new(),
+            next: None,
+            playing: false,
+            level: 0.0,
+        }
+    }
+
+    fn push(&mut self, sequence: u32, packet: Vec<u8>) {
+        if self.next.is_some_and(|next| sequence < next) {
+            return;
+        }
+        self.packets.insert(sequence, packet);
+        if self.packets.len() > MAX_DEPTH {
+            // Fell behind: jump to a little before the newest packet.
+            let newest = *self.packets.keys().next_back().expect("not empty");
+            let resume = newest.saturating_sub(START_DEPTH as u32 - 1);
+            self.packets = self.packets.split_off(&resume);
+            self.next = Some(resume);
+        }
+    }
+
+    /// The next 20 ms, or `None` while waiting for enough audio.
+    fn pop(&mut self, out: &mut [f32; FRAME]) -> bool {
+        if !self.playing {
+            if self.packets.len() < START_DEPTH {
+                return false;
+            }
+            self.playing = true;
+            self.next = self.packets.keys().next().copied();
+        }
+        let Some(next) = self.next else {
+            return false;
+        };
+        let decoded = match self.packets.remove(&next) {
+            Some(packet) => self.decoder.decode_float(&packet, out, false).is_ok(),
+            None if !self.packets.is_empty() => {
+                // Lost: recover from the next packet's redundancy if it has
+                // some, otherwise conceal.
+                let after = self.packets.get(&(next + 1)).cloned();
+                match after {
+                    Some(packet) => self.decoder.decode_float(&packet, out, true).is_ok(),
+                    None => self.conceal(out),
+                }
+            }
+            None => {
+                // Ran dry: wait to refill, as if starting again.
+                self.playing = false;
+                self.next = None;
+                return false;
+            }
+        };
+        self.next = Some(next.wrapping_add(1));
+        if !decoded {
+            out.fill(0.0);
+        }
+        let rms = (out.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt();
+        self.level = self.level.max(rms).max(self.level * LEVEL_DECAY);
+        true
+    }
+
+    fn conceal(&mut self, out: &mut [f32; FRAME]) -> bool {
+        let mut pcm = [0i16; FRAME];
+        match self.decoder.conceal(&mut pcm) {
+            Ok(_) => {
+                for (sample, value) in out.iter_mut().zip(pcm) {
+                    *sample = f32::from(value) / 32768.0;
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+pub struct Core {
+    channel: ChannelId,
+    slot: u16,
+    key: MediaKey,
+    /// Each sender's keys: current and previous epoch, so packets in flight
+    /// during a change still play.
+    keys: HashMap<u16, Vec<MediaKey>>,
+    encoder: Encoder,
+    echo: linear::LinearPipeline,
+    pending: Vec<f32>,
+    sequence: u32,
+    speakers: HashMap<u16, Jitter>,
+    pub muted: bool,
+    pub deafened: bool,
+    level: f32,
+}
+
+impl Core {
+    pub fn new(channel: ChannelId, slot: u16, key: MediaKey) -> Self {
+        // Wideband speech keeps Opus in its SILK speech mode: clear voices
+        // ("HD voice") at a low bitrate, and none of the music-mode code.
+        let mut encoder = Encoder::builder(RATE, Channels::Mono, Application::Voip)
+            .bitrate(Bitrate::Bits(BITRATE))
+            .max_bandwidth(Bandwidth::Wideband)
+            .signal(Signal::Voice)
+            .build()
+            .expect("valid encoder settings");
+        // Redundancy so one lost packet can be rebuilt from the next.
+        let _ = encoder.set_inband_fec(true);
+        let _ = encoder.set_packet_loss_perc(10);
+        let format = AudioFormat::ten_ms(RATE, 1);
+        let echo = linear::builder(format, format)
+            .build()
+            .expect("valid echo canceller settings");
+        Self {
+            channel,
+            slot,
+            key,
+            keys: HashMap::new(),
+            encoder,
+            echo,
+            pending: Vec::with_capacity(FRAME),
+            sequence: 0,
+            speakers: HashMap::new(),
+            muted: false,
+            deafened: false,
+            level: 0.0,
+        }
+    }
+
+    pub fn key(&self) -> &MediaKey {
+        &self.key
+    }
+
+    pub fn set_key(&mut self, key: MediaKey) {
+        self.key = key;
+    }
+
+    /// Accept a sender's key, keeping the one before it for a moment.
+    pub fn add_key(&mut self, slot: u16, key: MediaKey) {
+        let keys = self.keys.entry(slot).or_default();
+        keys.retain(|k| k.epoch != key.epoch);
+        keys.push(key);
+        if keys.len() > 2 {
+            keys.remove(0);
+        }
+    }
+
+    /// Forget someone who left.
+    pub fn forget(&mut self, slot: u16) {
+        self.keys.remove(&slot);
+        self.speakers.remove(&slot);
+    }
+
+    /// Feed 10 ms of microphone audio; returns a datagram every 20 ms.
+    pub fn capture(&mut self, frame: &[f32]) -> Option<Vec<u8>> {
+        debug_assert_eq!(frame.len(), STEP);
+        let mut cleaned = [0.0f32; STEP];
+        let produced = self
+            .echo
+            .process_capture_frame(frame, &mut cleaned)
+            .unwrap_or(false);
+        let cleaned: &[f32] = if produced { &cleaned } else { frame };
+        let rms = (cleaned.iter().map(|s| s * s).sum::<f32>() / STEP as f32).sqrt();
+        self.level = if self.muted {
+            0.0
+        } else {
+            self.level.max(rms).max(self.level * LEVEL_DECAY)
+        };
+        self.pending.extend_from_slice(cleaned);
+        if self.pending.len() < FRAME {
+            return None;
+        }
+        let samples: Vec<f32> = self.pending.drain(..FRAME).collect();
+        if self.muted {
+            return None;
+        }
+        let mut packet = [0u8; MAX_PACKET];
+        let size = self.encoder.encode_float(&samples, &mut packet).ok()?;
+        let sequence = self.sequence;
+        self.sequence = self.sequence.wrapping_add(1);
+        let header = Header {
+            channel: self.channel,
+            kind: media::AUDIO,
+            slot: self.slot,
+            sequence,
+        };
+        let mut datagram = media::sent(media::AUDIO, sequence).to_vec();
+        datagram.extend_from_slice(&crypto::encrypt(&self.key, &header, &packet[..size]));
+        Some(datagram)
+    }
+
+    /// Take in a forwarded datagram.
+    pub fn receive(&mut self, datagram: &[u8]) {
+        let Some((kind, slot, sequence, payload)) = media::parse_forwarded(datagram) else {
+            return;
+        };
+        if kind != media::AUDIO || slot == self.slot {
+            return;
+        }
+        let Some(epoch) = crypto::epoch_of(payload) else {
+            return;
+        };
+        let Some(key) = self
+            .keys
+            .get(&slot)
+            .and_then(|keys| keys.iter().find(|k| k.epoch == epoch))
+        else {
+            return;
+        };
+        let header = Header {
+            channel: self.channel,
+            kind,
+            slot,
+            sequence,
+        };
+        if let Ok(packet) = crypto::decrypt(key, &header, payload) {
+            self.speakers
+                .entry(slot)
+                .or_insert_with(Jitter::new)
+                .push(sequence, packet);
+        }
+    }
+
+    /// The next 20 ms of everyone else, mixed. It is also what the echo
+    /// canceller learns to remove from the microphone.
+    pub fn playout(&mut self) -> [f32; FRAME] {
+        let mut mixed = [0.0f32; FRAME];
+        let mut frame = [0.0f32; FRAME];
+        for speaker in self.speakers.values_mut() {
+            if speaker.pop(&mut frame) {
+                for (out, sample) in mixed.iter_mut().zip(frame) {
+                    *out += sample;
+                }
+            } else {
+                speaker.level *= LEVEL_DECAY;
+            }
+        }
+        for sample in &mut mixed {
+            *sample = sample.clamp(-1.0, 1.0);
+        }
+        if self.deafened {
+            mixed.fill(0.0);
+        }
+        for step in mixed.as_chunks::<STEP>().0 {
+            let _ = self.echo.handle_render_frame(step);
+        }
+        mixed
+    }
+
+    /// How loud each speaker is right now, 0 to 1, with this device's own
+    /// slot included.
+    pub fn levels(&self) -> Vec<(u16, f32)> {
+        let mut levels: Vec<(u16, f32)> = self
+            .speakers
+            .iter()
+            .map(|(slot, speaker)| (*slot, speaker.level))
+            .collect();
+        levels.push((self.slot, self.level));
+        levels
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(step: usize) -> Vec<f32> {
+        (0..STEP)
+            .map(|i| {
+                let t = (step * STEP + i) as f32 / RATE as f32;
+                0.3 * (t * 440.0 * std::f32::consts::TAU).sin()
+            })
+            .collect()
+    }
+
+    fn energy(frame: &[f32]) -> f32 {
+        frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32
+    }
+
+    #[test]
+    fn a_tone_crosses_the_call() {
+        let alice_key = MediaKey::random(0).unwrap();
+        let mut alice = Core::new(5, 0, alice_key.clone());
+        let mut bob = Core::new(5, 1, MediaKey::random(0).unwrap());
+        let mut heard = 0.0;
+        for step in 0..100 {
+            if let Some(datagram) = alice.capture(&tone(step)) {
+                if step == 10 {
+                    // Before bob has the key: dropped, not played.
+                    bob.receive(&media::forward(&datagram, 0).unwrap());
+                    continue;
+                }
+                if step == 11 {
+                    bob.add_key(0, alice_key.clone());
+                }
+                bob.receive(&media::forward(&datagram, 0).unwrap());
+            }
+            if step % 2 == 1 {
+                heard += energy(&bob.playout());
+            }
+        }
+        assert!(heard > 0.5, "bob hears alice (energy {heard})");
+        let level = bob
+            .levels()
+            .into_iter()
+            .find(|(slot, _)| *slot == 0)
+            .unwrap()
+            .1;
+        assert!(level > 0.05, "alice shows as speaking ({level})");
+    }
+
+    #[test]
+    fn muted_and_deafened() {
+        let key = MediaKey::random(0).unwrap();
+        let mut alice = Core::new(5, 0, key.clone());
+        alice.muted = true;
+        assert!((0..10).all(|step| alice.capture(&tone(step)).is_none()));
+        let mut bob = Core::new(5, 1, MediaKey::random(0).unwrap());
+        bob.add_key(0, key.clone());
+        let mut talker = Core::new(5, 0, key);
+        bob.deafened = true;
+        for step in 0..40 {
+            if let Some(datagram) = talker.capture(&tone(step)) {
+                bob.receive(&media::forward(&datagram, 0).unwrap());
+            }
+            if step % 2 == 1 {
+                assert_eq!(energy(&bob.playout()), 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn lost_and_reordered_packets_still_play() {
+        let key = MediaKey::random(0).unwrap();
+        let mut alice = Core::new(5, 0, key.clone());
+        let mut bob = Core::new(5, 1, MediaKey::random(0).unwrap());
+        bob.add_key(0, key);
+        let mut datagrams = Vec::new();
+        for step in 0..60 {
+            if let Some(datagram) = alice.capture(&tone(step)) {
+                datagrams.push(media::forward(&datagram, 0).unwrap());
+            }
+        }
+        // Drop every fifth packet and swap neighbours.
+        let mut shuffled: Vec<Vec<u8>> = datagrams
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| i % 5 != 4)
+            .map(|(_, d)| d)
+            .collect();
+        for pair in shuffled.chunks_mut(2) {
+            pair.reverse();
+        }
+        let mut frames = 0;
+        for datagram in &shuffled {
+            bob.receive(datagram);
+            if energy(&bob.playout()) > 0.001 {
+                frames += 1;
+            }
+        }
+        assert!(frames > 15, "most of it plays ({frames} frames)");
+    }
+}
+
+#[cfg(test)]
+mod budget {
+    use super::*;
+
+    /// Bytes per second one speaker sends, measured on a speech-like signal
+    /// (a pitched voice with syllable-rate loudness changes and breath
+    /// noise). docs/CALLS.md quotes this.
+    #[test]
+    fn measured_bitrate() {
+        let mut core = Core::new(1, 0, MediaKey::random(0).unwrap());
+        let mut seed: u32 = 1;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as f32 / 32768.0 - 1.0
+        };
+        let seconds = 10;
+        let mut bytes = 0;
+        let mut packets = 0;
+        for step in 0..(seconds * 100) {
+            let frame: Vec<f32> = (0..STEP)
+                .map(|i| {
+                    let t = (step * STEP + i) as f32 / RATE as f32;
+                    let syllable = (0.5 + 0.5 * (t * 4.0 * std::f32::consts::TAU).sin()).powi(2);
+                    let voice = (t * 140.0 * std::f32::consts::TAU).sin()
+                        + 0.5 * (t * 280.0 * std::f32::consts::TAU).sin()
+                        + 0.25 * (t * 420.0 * std::f32::consts::TAU).sin();
+                    0.2 * syllable * voice + 0.01 * noise()
+                })
+                .collect();
+            if let Some(datagram) = core.capture(&frame) {
+                bytes += datagram.len();
+                packets += 1;
+            }
+        }
+        let per_second = bytes / seconds;
+        let packet_rate = packets / seconds;
+        println!("{per_second} bytes/s of datagrams, {packet_rate} packets/s");
+        assert_eq!(packet_rate, 50);
+        // Measured at about 4,200: Opus near 24.5 kbit/s plus 23 bytes of
+        // header and authentication per packet.
+        assert!((3_000..5_000).contains(&per_second), "{per_second}");
+    }
+}
