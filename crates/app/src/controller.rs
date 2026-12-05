@@ -71,7 +71,10 @@ pub struct Server {
     pub complete: HashSet<ChannelId>,
     pub loading: HashSet<ChannelId>,
     pub channel: Option<ChannelId>,
+    /// A word or two for the header, such as "Offline"; empty when ready.
     pub status: String,
+    /// Why the server can't be used right now, when that needs explaining.
+    pub problem: String,
     pub logged_out: bool,
     pub typing: HashMap<ChannelId, Vec<(UserId, Instant)>>,
     /// Where the "new" line goes: the last message read when the channel was
@@ -520,6 +523,7 @@ impl Controller {
             } else {
                 "Connecting…".into()
             },
+            problem: String::new(),
             logged_out,
             typing: HashMap::new(),
             marker: HashMap::new(),
@@ -556,9 +560,14 @@ impl Controller {
 
     // ----- From the connection worker -----
 
-    pub fn set_status(&mut self, key: ServerKey, text: String) {
+    /// Show how the connection is doing; `problem`, if given, replaces the
+    /// longer explanation.
+    pub fn set_status(&mut self, key: ServerKey, text: String, problem: Option<String>) {
         if let Some(server) = self.server_mut(key) {
             server.status = text;
+            if let Some(problem) = problem {
+                server.problem = problem;
+            }
         }
     }
 
@@ -603,6 +612,7 @@ impl Controller {
             if let Some(server) = self.server_mut(key) {
                 server.logged_out = true;
                 server.status = "Logged out".into();
+                server.problem.clear();
             }
             self.notice(message);
         }
@@ -613,6 +623,7 @@ impl Controller {
             server.logged_out = true;
             server.client = None;
             server.status = "Logged out".into();
+            server.problem.clear();
             if let Some(saved) = &mut server.saved {
                 saved.token.clear();
             }
@@ -628,6 +639,7 @@ impl Controller {
         };
         server.client = Some(client);
         server.status.clear();
+        server.problem.clear();
         server.logged_out = false;
         let renamed = match &mut server.saved {
             Some(saved) if saved.name != snapshot.server.name => {

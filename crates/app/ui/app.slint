@@ -168,6 +168,27 @@ component Conversation inherits Rectangle {
                 }
             }
         }
+        if !AppState.logged-out && AppState.connection-problem != "": Rectangle {
+            height: problem-row.preferred-height;
+            problem-row := HorizontalLayout {
+                padding: 12px;
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 8px;
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: Icons.alert;
+                    tint: Palette.warning;
+                }
+                Text {
+                    text: AppState.connection-problem;
+                    color: Palette.muted;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
         if !AppState.logged-out && AppState.cannot-post != "" && !AppState.channel-voice: Rectangle {
             height: 56px;
             HorizontalLayout {

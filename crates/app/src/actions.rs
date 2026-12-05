@@ -385,9 +385,12 @@ impl Controller {
         if link == "show" {
             return;
         }
-        let Ok(invite) = link.trim().parse::<InviteLink>() else {
-            self.notice("That invite link doesn't look right.");
-            return;
+        let invite = match link.trim().parse::<InviteLink>() {
+            Ok(invite) => invite,
+            Err(error) => {
+                self.notice(worker::invite_problem(&error));
+                return;
+            }
         };
         let known = self
             .servers
@@ -447,7 +450,7 @@ impl Controller {
         let invite: InviteLink = match link.trim().parse() {
             Ok(invite) => invite,
             Err(error) => {
-                state.set_join_error(format!("That link doesn't look right: {error}.").into());
+                state.set_join_error(worker::invite_problem(&error).into());
                 return;
             }
         };

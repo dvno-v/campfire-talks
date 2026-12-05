@@ -545,6 +545,7 @@ impl Controller {
         state.set_can_moderate(role.can_moderate());
         state.set_can_manage_server(role.can_manage_server());
         state.set_connection_status(server.status.clone().into());
+        state.set_connection_problem(server.problem.clone().into());
         state.set_logged_out(server.logged_out);
         state.set_has_older(loaded && !complete);
         state.set_loading_older(loaded && loading);
