@@ -18,7 +18,7 @@ pub(super) async fn authenticate(
     conn: &Arc<Conn>,
     attempt: impl Future<Output = Outcome<(String, User)>>,
 ) -> Outcome {
-    if !state.auth_limiter.allow(conn.remote) {
+    if !state.auth_limiter.allow(conn.address) {
         return Err(fail(
             ErrorCode::RateLimited,
             "too many attempts; wait a minute",

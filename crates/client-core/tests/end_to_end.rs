@@ -768,6 +768,49 @@ async fn requests_need_login() {
 }
 
 #[tokio::test]
+async fn one_address_gets_a_share_of_the_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let mut open = Vec::new();
+    for _ in 0..16 {
+        open.push(Client::connect(server.address()).await.unwrap());
+    }
+    assert!(
+        Client::connect(server.address()).await.is_err(),
+        "the 17th from one address is refused"
+    );
+    let (first, _) = open.remove(0);
+    first.close().await;
+    let mut again = None;
+    for _ in 0..50 {
+        if let Ok(connected) = Client::connect(server.address()).await {
+            again = Some(connected);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(again.is_some(), "a closed connection frees its place");
+
+    // Before logging in, requests must be small.
+    let (client, _) = &open[0];
+    let huge = client
+        .login("ash", &"x".repeat(100_000), DEVICE)
+        .await
+        .unwrap_err();
+    assert!(
+        !matches!(
+            huge,
+            ClientError::Api(ApiError {
+                code: ErrorCode::InvalidCredentials,
+                ..
+            })
+        ),
+        "refused before it is read, got {huge:?}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn logout_ends_the_session_everywhere() {
     let dir = tempfile::tempdir().unwrap();
     let (server, _owner, _owner_events, _) = server_with_owner(dir.path()).await;

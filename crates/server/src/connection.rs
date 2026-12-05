@@ -9,13 +9,18 @@ use campfire_proto::{
     close, read_frame, write_frame,
 };
 use quinn::VarInt;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::handlers::{Payload, Reply};
-use crate::{Broadcast, State, handlers};
+use crate::{Broadcast, FRESH_FRAME_BYTES, MAX_STREAMS, State, address_key, handlers};
 
-/// How long a fresh connection may stay open without logging in.
-const AUTH_DEADLINE: Duration = Duration::from_secs(30);
+/// How long a fresh connection may stay open without logging in. Apps log in
+/// as soon as they connect.
+const AUTH_DEADLINE: Duration = Duration::from_secs(10);
+/// Extra time for a login that is still being checked at the deadline, for
+/// when the server is busy checking passwords.
+const AUTH_GRACE: Duration = Duration::from_secs(20);
 
 enum Phase {
     Fresh,
@@ -32,7 +37,8 @@ pub(crate) struct Conn {
     /// Unique among this server's connections.
     pub id: u64,
     pub connection: quinn::Connection,
-    pub remote: IpAddr,
+    /// Where it comes from, as per-address limits count it.
+    pub address: IpAddr,
     phase: Mutex<Phase>,
 }
 
@@ -70,6 +76,9 @@ impl Conn {
     pub fn finish_auth(self: &Arc<Self>, session_hash: [u8; 32], user: UserId) {
         *self.phase() = Phase::Authed { session_hash, user };
         self.state.live().insert(self.id, Arc::downgrade(self));
+        self.connection
+            .set_max_concurrent_bi_streams(VarInt::from_u32(MAX_STREAMS));
+        self.connection.set_receive_window(VarInt::MAX);
         self.state.came_online(user);
         tokio::spawn(pump_events(
             self.clone(),
@@ -113,13 +122,17 @@ impl Conn {
     fn is_fresh(&self) -> bool {
         matches!(*self.phase(), Phase::Fresh | Phase::Authenticating)
     }
+
+    fn is_authenticating(&self) -> bool {
+        matches!(*self.phase(), Phase::Authenticating)
+    }
 }
 
 pub(crate) async fn serve(state: Arc<State>, connection: quinn::Connection) {
     let conn = Arc::new(Conn {
         id: state.connection_id(),
         state: state.clone(),
-        remote: connection.remote_address().ip().to_canonical(),
+        address: address_key(connection.remote_address().ip()),
         connection: connection.clone(),
         phase: Mutex::new(Phase::Fresh),
     });
@@ -127,6 +140,10 @@ pub(crate) async fn serve(state: Arc<State>, connection: quinn::Connection) {
         let conn = conn.clone();
         tokio::spawn(async move {
             tokio::time::sleep(AUTH_DEADLINE).await;
+            let grace = tokio::time::Instant::now() + AUTH_GRACE;
+            while conn.is_authenticating() && tokio::time::Instant::now() < grace {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
             if conn.is_fresh() {
                 conn.connection
                     .close(VarInt::from_u32(close::AUTH_TIMEOUT), b"log in sooner");
@@ -146,20 +163,32 @@ async fn handle_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) {
-    let reply = match read_request(&conn, &mut recv).await {
-        Ok((request, upload)) => handlers::dispatch(&state, &conn, request, upload).await,
+    let reply = match read_request(&state, &conn, &mut recv).await {
+        Ok((request, upload)) => {
+            // The upload place stays taken until its file has been handled.
+            let (upload, _slot) = upload.unzip();
+            handlers::dispatch(&state, &conn, request, upload).await
+        }
         Err(error) => Reply::from(Response::Error(error)),
     };
     let _ = write_reply(&mut send, reply).await;
 }
 
-/// One request frame, plus the file that follows an upload request.
+/// One request frame, plus the file that follows an upload request and the
+/// member's upload place it holds.
 async fn read_request(
+    state: &State,
     conn: &Conn,
     recv: &mut quinn::RecvStream,
-) -> Result<(Request, Option<Vec<u8>>), ApiError> {
+) -> Result<(Request, Option<(Vec<u8>, OwnedSemaphorePermit)>), ApiError> {
     let malformed = || ApiError::new(ErrorCode::InvalidInput, "malformed request");
-    let request: Request = read_frame(recv, MAX_MESSAGE_BYTES)
+    let user = conn.user();
+    let limit = if user.is_some() {
+        MAX_MESSAGE_BYTES
+    } else {
+        FRESH_FRAME_BYTES
+    };
+    let request: Request = read_frame(recv, limit)
         .await
         .map_err(|_| malformed())?
         .ok_or_else(malformed)?;
@@ -167,18 +196,22 @@ async fn read_request(
         return Ok((request, None));
     };
     // Read nothing big for a connection that has not logged in.
-    if conn.session_hash().is_none() {
+    let Some(user) = user else {
         return Err(ApiError::new(ErrorCode::Unauthenticated, "log in first"));
-    }
+    };
     if *size == 0 || *size > UPLOAD_MAX_BYTES {
         return Err(ApiError::new(
             ErrorCode::InvalidInput,
             "images can be at most 16 MB",
         ));
     }
+    let slot = state
+        .upload_slot(user)
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal, "internal server error"))?;
     let mut body = vec![0u8; *size as usize];
     recv.read_exact(&mut body).await.map_err(|_| malformed())?;
-    Ok((request, Some(body)))
+    Ok((request, Some((body, slot))))
 }
 
 async fn write_reply(send: &mut quinn::SendStream, reply: Reply) -> anyhow::Result<()> {

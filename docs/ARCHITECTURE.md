@@ -157,15 +157,22 @@ Whoever uses the owner link first owns the server.
 ## Limits
 
 Built on Tokio, so an idle connection costs a little memory rather than a
-thread. Explicit limits refuse work beyond them instead of degrading:
+thread. Explicit limits refuse work beyond them instead of degrading. When an
+address already has a connection open, or the server is half full, a new
+connection first has to show it can receive packets at its address (a QUIC
+retry), so forged addresses can't use up anyone's share. The constants are
+at the top of `crates/server/src/lib.rs`.
 
 | Limit | Value |
 | --- | --- |
 | Open connections | 256 |
-| Concurrent requests per connection | 32 |
-| Request or response size | 1 MiB |
+| Open connections from one address (IPv6: one /64 network) | 16 |
+| Concurrent requests per connection | 32; 4 before logging in |
+| Request or response size | 1 MiB; requests 64 KiB before logging in |
+| Data on its way to the server before logging in | 256 KiB |
+| Uploads one member sends at once | 2 |
 | Event frame size | 256 KiB |
-| Time allowed to log in after connecting | 30 s |
+| Time allowed to log in after connecting | 10 s, plus up to 20 s for a login still being checked |
 | Idle timeout (apps send keep-alives every 10 s) | 30 s |
 | Login, register, and resume attempts per IP address | 10 per minute |
 

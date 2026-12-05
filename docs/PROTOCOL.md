@@ -43,7 +43,8 @@ changes freely; after it, incompatible changes bump the ALPN.
 ## Streams
 
 **Requests.** The client opens a bidirectional stream and writes one frame: a
-big-endian `u32` length, then the encoded `Request` (at most 1 MiB). For
+big-endian `u32` length, then the encoded `Request` (at most 1 MiB, or
+64 KiB before logging in). For
 `Upload` it then writes exactly `size` bytes of the file. It finishes its side.
 The server answers with one `Response` frame and, after `Payload { size, .. }`,
 exactly `size` bytes, then finishes.
@@ -305,7 +306,7 @@ Acting on someone always needs a higher role than theirs.
 | 0 `NORMAL` | The client closed the connection |
 | 1 `SERVER_SHUTDOWN` | The server is stopping |
 | 2 `SESSION_ENDED` | The session was logged out or revoked |
-| 3 `AUTH_TIMEOUT` | No login within 30 seconds |
+| 3 `AUTH_TIMEOUT` | No login within 10 seconds |
 | 4 `REMOVED` | A moderator removed this account |
 | 5 `BANNED` | A moderator banned this account |
 | 6 `ACCOUNT_DELETED` | The account was deleted |
@@ -345,7 +346,9 @@ refused.
 | Upload size | 16 MB |
 | Images decoded at once | 2 |
 | Open connections | 256 |
-| Concurrent requests per connection | 32 |
+| Open connections from one address (IPv6: one /64) | 16 |
+| Concurrent requests per connection | 32; 4 before logging in |
+| Uploads one member sends at once | 2 |
 | People in one call | 16 |
 | Media datagram size | 1,200 bytes |
 | Media sent per connection | 600 kB per second |

@@ -62,7 +62,8 @@ end-to-end encrypted. A compromised server, app, or device can read them.
 - At most 10 login, register, or resume attempts per minute per IP address. A
   login reveals that an account was removed or banned only after the right
   password.
-- A connection that does not log in within 30 seconds is closed.
+- A connection that does not log in within 10 seconds is closed; a login
+  still being checked at that point gets up to 20 seconds more.
 
 ### Authorization
 
@@ -83,8 +84,14 @@ end-to-end encrypted. A compromised server, app, or device can read them.
 ### Input and resource limits
 
 - Requests and responses are at most 1 MiB, event frames 256 KiB.
-- At most 256 connections and 32 concurrent requests per connection. Apps
-  cannot open unidirectional streams.
+- At most 256 connections, 16 of them from one address (for IPv6, one /64
+  network), and 32 concurrent requests per connection. Before logging in, a
+  connection may have 4 requests open, of at most 64 KiB each. Once an
+  address has a connection, or the server is half full, new connections must
+  first prove their address with a QUIC retry. Apps cannot open
+  unidirectional streams.
+- Each member can send two uploads at a time; more wait their turn, so
+  nobody can make the server hold many 16 MB files at once.
 - Usernames, channel names, messages, reactions, tags, and searches are
   validated as described in [PROTOCOL.md](PROTOCOL.md#input-rules), by the same
   code in the server and the apps.
