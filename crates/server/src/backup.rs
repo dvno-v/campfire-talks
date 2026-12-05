@@ -237,11 +237,14 @@ pub fn restore(
     Ok(kept)
 }
 
-/// Delete the oldest backups in `folder` so at most `keep` remain.
-pub fn prune(folder: &Path, keep: usize) -> std::io::Result<usize> {
+/// Delete the oldest of the backups in `folder` whose file names `ours`
+/// accepts, so at most `keep` of those remain. Every other file, other
+/// backups included, is left alone. Returns how many were deleted.
+pub fn prune(folder: &Path, keep: usize, ours: impl Fn(&str) -> bool) -> std::io::Result<usize> {
     let mut backups: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(folder)?
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == EXTENSION))
+        .filter(|e| e.file_name().to_str().is_some_and(&ours))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     backups.sort();
@@ -316,7 +319,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
         fs::write(root.path().join("notes.txt"), b"keep").unwrap();
-        assert_eq!(prune(root.path(), 3).unwrap(), 2);
+        assert_eq!(prune(root.path(), 3, |_| true).unwrap(), 2);
         assert!(!root.path().join("0.campfire-backup").exists());
         assert!(root.path().join("4.campfire-backup").exists());
         assert!(root.path().join("notes.txt").exists());

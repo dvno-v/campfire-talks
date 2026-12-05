@@ -105,7 +105,13 @@ fn describe(protocol: Protocol, code: u16) -> String {
 /// computer's network (192.168.1.1 for 192.168.1.20), which is what most
 /// home routers use. A wrong guess only means that nothing answers.
 pub fn default_gateway() -> Option<Ipv4Addr> {
-    routing_table_gateway().or_else(|| guess_gateway(crate::network::lan_ip_towards(None)?))
+    known_gateway().or_else(|| guess_gateway(crate::network::lan_ip_towards(None)?))
+}
+
+/// The default gateway, only when the system says which it is rather than
+/// it being guessed: from the routing table on Linux, `None` elsewhere.
+pub fn known_gateway() -> Option<Ipv4Addr> {
+    routing_table_gateway()
 }
 
 #[cfg(target_os = "linux")]
@@ -203,7 +209,6 @@ enum PcpOutcome {
 }
 
 impl PortMapping {
-    #[cfg(test)]
     pub fn protocol(&self) -> Protocol {
         self.protocol
     }
@@ -244,6 +249,15 @@ impl PortMapping {
                 }),
             },
             Protocol::NatPmp => self.natpmp(self.requested, TRIES).await,
+        }
+    }
+
+    /// Ask the router for its internet address again. A PCP reply carries
+    /// it already; NAT-PMP needs a request of its own.
+    pub async fn refresh_external_ip(&mut self) -> Result<(), Error> {
+        match self.protocol {
+            Protocol::Pcp => Ok(()),
+            Protocol::NatPmp => self.natpmp_external_address().await,
         }
     }
 
