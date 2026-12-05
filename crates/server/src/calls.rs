@@ -26,6 +26,9 @@ const AUDIO_RATE: f64 = 16_000.0;
 /// Bytes per second of one member's media the server passes on, counting
 /// every copy: 50 Mbit/s, a 720p share to a dozen people.
 const FORWARD_RATE: f64 = 6_250_000.0;
+/// Bytes per second of requests for pictures one member may send: a
+/// watcher asking for every lost piece of a 1080p share needs a few kB/s.
+const ASK_RATE: f64 = 32_000.0;
 /// Events per second one person's call requests may cause, and how many at
 /// once: plenty for handing keys around a full call as people come and go,
 /// far below what would make others miss events.
@@ -44,6 +47,8 @@ pub(crate) struct Member {
     audio: Budget,
     /// What may still be passed on from this member, every copy counted.
     forwarded: Budget,
+    /// What this member's requests for pictures may still send.
+    asks: Budget,
 }
 
 struct Call {
@@ -200,6 +205,7 @@ impl Calls {
             watching: None,
             audio: Budget::with_rate(AUDIO_RATE),
             forwarded: Budget::with_rate(FORWARD_RATE),
+            asks: Budget::with_rate(ASK_RATE),
         });
         call.new_round();
         let changed = Self::changed(channel, call);
@@ -355,8 +361,9 @@ impl Calls {
     }
 
     /// Where a datagram from `conn` goes, already stamped with its slot.
-    /// Voice is held to [`AUDIO_RATE`], and everything a member sends to
-    /// [`FORWARD_RATE`] counting each copy; what's over is dropped.
+    /// Voice is held to [`AUDIO_RATE`], requests for pictures to
+    /// [`ASK_RATE`], and everything a member sends to [`FORWARD_RATE`]
+    /// counting each copy; what's over is dropped.
     pub fn route(&self, conn: u64, datagram: &[u8]) -> Option<(Vec<quinn::Connection>, Vec<u8>)> {
         let (kind, _, payload) = media::parse_sent(datagram)?;
         if datagram.len() > MEDIA_MAX_BYTES {
@@ -403,7 +410,12 @@ impl Calls {
             return None;
         }
         let sender = &mut call.members[at];
-        if kind == media::AUDIO && !sender.audio.spend(datagram.len()) {
+        let own = match kind {
+            media::AUDIO => Some(&mut sender.audio),
+            kind if media::is_request(kind) => Some(&mut sender.asks),
+            _ => None,
+        };
+        if own.is_some_and(|budget| !budget.spend(datagram.len())) {
             return None;
         }
         if !sender.forwarded.spend(datagram.len() * targets.len()) {

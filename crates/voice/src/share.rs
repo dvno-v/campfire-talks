@@ -855,7 +855,12 @@ impl Sharing {
                         // they come, so a missing piece goes again at once.
                         let due = started + interval;
                         loop {
+                            // A stream of requests mustn't hold the next
+                            // picture back.
                             let wait = due.saturating_duration_since(Instant::now());
+                            if wait.is_zero() {
+                                break;
+                            }
                             match receiver.recv_timeout(wait) {
                                 Ok(message) => {
                                     if !handle(

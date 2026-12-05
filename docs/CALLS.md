@@ -258,6 +258,7 @@ The server also limits what it accepts and passes on, dropping what's over:
 | --- | --- |
 | Media each connection may send | 1.25 MB/s (10 Mbit/s): room for a 1080p share with its sound |
 | Voice each member may send | 16 kB/s, about four times what speech needs |
+| Requests for pictures each member may send | 32 kB/s, several times what repairing a lossy 1080p share needs |
 | What the server passes on from one member, counting every copy | 6.25 MB/s (50 Mbit/s): a 720p share to about a dozen people |
 | Events each person's call requests may cause (keys, mute, watching, call code) | 128 a second, 512 at once |
 

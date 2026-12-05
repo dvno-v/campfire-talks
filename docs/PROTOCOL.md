@@ -253,7 +253,8 @@ version (1) | kind (1) | slot (u16) | sequence (u32) | payload
 
 The version is 1. Datagrams over 1,200 bytes, of unknown kinds, or from
 connections not in a call are dropped. Each connection may send at most
-1.25 MB of media per second, of which 16 kB of audio, and the server passes
+1.25 MB of media per second, of which 16 kB of audio and 32 kB of requests
+for pictures, and the server passes
 on at most 6.25 MB per second from each member, counting every copy; what's
 over is dropped.
 
