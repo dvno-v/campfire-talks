@@ -36,6 +36,26 @@ component NavEntry inherits Rectangle {
     accessible-label: root.text;
 }
 
+// A choice among several, like a radio button.
+component Choice inherits ListRow {
+    in property <bool> chosen;
+    clickable: true;
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        border-width: 2px;
+        border-color: root.chosen ? Palette.accent : Palette.faint;
+        Rectangle {
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: root.chosen ? Palette.accent : transparent;
+        }
+    }
+}
+
 component PageTitle inherits Text {
     color: Palette.text;
     font-size: Type.title;
@@ -82,6 +102,14 @@ export component AccountSettings inherits Rectangle {
                     selected: AppState.settings-page == "devices";
                     clicked => {
                         AppState.show-settings-page("devices");
+                    }
+                }
+                NavEntry {
+                    text: "Calls";
+                    icon: Icons.mic;
+                    selected: AppState.settings-page == "calls";
+                    clicked => {
+                        AppState.show-settings-page("calls");
                     }
                 }
                 NavEntry {
@@ -137,6 +165,7 @@ export component AccountSettings inherits Rectangle {
                     for page in [
                         { id: "account", label: "Account" },
                         { id: "devices", label: "Devices" },
+                        { id: "calls", label: "Calls" },
                         { id: "notifications", label: "Alerts" },
                         { id: "privacy", label: "Data" },
                     ]: Segment {
@@ -160,14 +189,16 @@ export component AccountSettings inherits Rectangle {
                     }
                 }
             }
-            ScrollView {
+            page1 := ScrollView {
                 vertical-stretch: 1;
                 HorizontalLayout {
                     alignment: start;
                     padding-left: root.narrow ? 16px : 40px;
                     padding-right: 16px;
                     VerticalLayout {
-                        width: min(560px, root.width - (root.narrow ? 32px : 320px));
+                        // Never wider than what's visible, so there's no
+                        // sideways scrolling.
+                        width: min(560px, page1.visible-width - (root.narrow ? 32px : 56px));
                         spacing: 14px;
                         padding-bottom: 32px;
                         alignment: start;
@@ -259,6 +290,105 @@ export component AccountSettings inherits Rectangle {
                                         AppState.revoke-session(session.id);
                                     }
                                 }
+                            }
+                        }
+
+                        if AppState.settings-page == "calls": VerticalLayout {
+                            spacing: 14px;
+                            PageTitle {
+                                text: "Calls";
+                            }
+                            SectionLabel {
+                                text: "MICROPHONE";
+                            }
+                            if !AppState.can-choose-devices: Explainer {
+                                text: "Campfire uses the microphone your system is set to. To use another one, change it in your system's sound settings.";
+                            }
+                            if AppState.can-choose-devices: Choice {
+                                title: "Same as the system";
+                                chosen: AppState.microphone == "";
+                                clicked => {
+                                    AppState.choose-microphone("");
+                                }
+                            }
+                            if AppState.can-choose-devices: VerticalLayout {
+                                for device in AppState.microphones: Choice {
+                                    title: device.name;
+                                    chosen: AppState.microphone == device.id;
+                                    clicked => {
+                                        AppState.choose-microphone(device.id);
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                ActionButton {
+                                    y: (parent.height - self.height) / 2;
+                                    text: AppState.mic-testing ? "Stop the test" : "Test your microphone";
+                                    has-icon: true;
+                                    icon: Icons.mic;
+                                    clicked => {
+                                        AppState.toggle-mic-test();
+                                    }
+                                }
+                                if AppState.mic-testing && AppState.mic-problem == "": VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 6px;
+                                    Rectangle {
+                                        height: 10px;
+                                        border-radius: 5px;
+                                        background: Palette.raised;
+                                        Rectangle {
+                                            x: 0px;
+                                            width: parent.width * min(1.0, AppState.mic-level * 2.5);
+                                            height: parent.height;
+                                            border-radius: 5px;
+                                            background: AppState.mic-level > 0.02 ? Palette.online : Palette.faint;
+                                            animate width { duration: 60ms; }
+                                        }
+                                    }
+                                    Text {
+                                        text: "Say something: the bar should move.";
+                                        color: Palette.muted;
+                                        font-size: Type.small;
+                                    }
+                                }
+                                if !AppState.mic-testing: Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                                if AppState.mic-problem != "": Text {
+                                    text: AppState.mic-problem;
+                                    color: Palette.warning;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            SectionLabel {
+                                text: "SPEAKER OR HEADPHONES";
+                            }
+                            if !AppState.can-choose-devices: Explainer {
+                                text: "Campfire plays calls through the speaker or headphones your system is set to.";
+                            }
+                            if AppState.can-choose-devices: Choice {
+                                title: "Same as the system";
+                                chosen: AppState.speaker == "";
+                                clicked => {
+                                    AppState.choose-speaker("");
+                                }
+                            }
+                            if AppState.can-choose-devices: VerticalLayout {
+                                for device in AppState.speakers: Choice {
+                                    title: device.name;
+                                    chosen: AppState.speaker == device.id;
+                                    clicked => {
+                                        AppState.choose-speaker(device.id);
+                                    }
+                                }
+                            }
+                            Explainer {
+                                text: "Echo cancellation and noise suppression are always on, so you can use speakers without headphones.";
                             }
                         }
 
@@ -459,14 +589,16 @@ export component ServerSettings inherits Rectangle {
                     }
                 }
             }
-            ScrollView {
+            page2 := ScrollView {
                 vertical-stretch: 1;
                 HorizontalLayout {
                     alignment: start;
                     padding-left: root.narrow ? 16px : 40px;
                     padding-right: 16px;
                     VerticalLayout {
-                        width: min(560px, root.width - (root.narrow ? 32px : 320px));
+                        // Never wider than what's visible, so there's no
+                        // sideways scrolling.
+                        width: min(560px, page2.visible-width - (root.narrow ? 32px : 56px));
                         spacing: 14px;
                         padding-bottom: 32px;
                         alignment: start;

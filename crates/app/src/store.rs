@@ -25,6 +25,11 @@ pub struct Prefs {
     pub recent_emoji: Vec<String>,
     #[serde(default)]
     pub skin_tone: i32,
+    /// Chosen call devices, by cpal id; none means the system's default.
+    #[serde(default)]
+    pub microphone: Option<String>,
+    #[serde(default)]
+    pub speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

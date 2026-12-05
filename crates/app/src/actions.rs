@@ -44,6 +44,9 @@ pub fn wire(ui: &AppWindow) {
 
     state.on_join_call(|channel| with(|c| c.join_call(i64::from(channel))));
     state.on_leave_call(|| with(Controller::leave_call));
+    state.on_choose_microphone(|id| with(|c| c.choose_device(true, &id)));
+    state.on_choose_speaker(|id| with(|c| c.choose_device(false, &id)));
+    state.on_toggle_mic_test(|| with(Controller::toggle_mic_test));
     state.on_answer_call(|| with(Controller::answer_call));
     state.on_dismiss_call(|| {
         with(|c| {
@@ -1502,6 +1505,9 @@ impl Controller {
         );
         if page == "devices" {
             self.load_sessions();
+        }
+        if page == "calls" {
+            self.show_call_settings();
         }
     }
 

@@ -12,6 +12,11 @@ export struct ServerItem {
     mentions: int,
 }
 
+export struct DeviceItem {
+    id: string,
+    name: string,
+}
+
 export struct CallPerson {
     slot: int,
     name: string,
@@ -245,6 +250,18 @@ export global AppState {
     callback leave-call();
     callback toggle-call-mute();
     callback toggle-call-deafen();
+    // Call settings.
+    in property <bool> can-choose-devices;
+    in property <[DeviceItem]> microphones;
+    in property <[DeviceItem]> speakers;
+    in property <string> microphone;
+    in property <string> speaker;
+    in property <bool> mic-testing;
+    in property <float> mic-level;
+    in property <string> mic-problem;
+    callback choose-microphone(string);
+    callback choose-speaker(string);
+    callback toggle-mic-test();
     // Someone is calling in a direct conversation.
     in property <string> ringing-name;
     in property <string> ringing-initials;

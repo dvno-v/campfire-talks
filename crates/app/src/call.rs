@@ -308,7 +308,11 @@ impl Controller {
             return;
         };
         let sender = client.clone();
-        let engine = Engine::start(channel, slot, media_key.clone(), move |datagram| {
+        let devices = campfire_voice::engine::Devices {
+            microphone: self.prefs.microphone.clone(),
+            speaker: self.prefs.speaker.clone(),
+        };
+        let engine = Engine::start(channel, slot, media_key.clone(), devices, move |datagram| {
             // Late or dropped audio is better than queued audio.
             let _ = sender.send_media(datagram);
         });
@@ -444,6 +448,83 @@ impl Controller {
         self.select_channel(channel);
         self.join_call(channel);
         self.render();
+    }
+
+    /// The Calls settings page: fill the device lists.
+    pub fn show_call_settings(&mut self) {
+        let ui = self.ui();
+        let state = ui.global::<crate::AppState>();
+        // Linux and Android pick devices in the system's sound settings;
+        // their device lists are full of plugins and duplicates.
+        let choosable = cfg!(any(target_os = "windows", target_os = "macos"));
+        state.set_can_choose_devices(choosable);
+        if choosable {
+            let (microphones, speakers) = campfire_voice::engine::devices();
+            let items = |list: Vec<campfire_voice::engine::DeviceChoice>| {
+                let items: Vec<crate::DeviceItem> = list
+                    .into_iter()
+                    .map(|d| crate::DeviceItem {
+                        id: d.id.into(),
+                        name: d.name.into(),
+                    })
+                    .collect();
+                slint::ModelRc::new(slint::VecModel::from(items))
+            };
+            state.set_microphones(items(microphones));
+            state.set_speakers(items(speakers));
+        }
+        state.set_microphone(self.prefs.microphone.clone().unwrap_or_default().into());
+        state.set_speaker(self.prefs.speaker.clone().unwrap_or_default().into());
+    }
+
+    pub fn choose_device(&mut self, microphone: bool, id: &str) {
+        let id = (!id.is_empty()).then(|| id.to_string());
+        if microphone {
+            self.prefs.microphone = id;
+            // Listen to the new one if testing.
+            if self.mic_test.is_some() {
+                self.mic_test = Some(campfire_voice::engine::MicTest::start(
+                    self.prefs.microphone.clone(),
+                ));
+            }
+        } else {
+            self.prefs.speaker = id;
+        }
+        self.save_prefs();
+        self.show_call_settings();
+        if self.call.is_some() {
+            self.notice("The change takes effect from your next call.");
+        }
+    }
+
+    pub fn toggle_mic_test(&mut self) {
+        self.mic_test = match self.mic_test.take() {
+            Some(_) => None,
+            None => Some(campfire_voice::engine::MicTest::start(
+                self.prefs.microphone.clone(),
+            )),
+        };
+        self.show_mic_level();
+    }
+
+    /// Update the meter, and stop listening once the page is closed.
+    pub fn show_mic_level(&mut self) {
+        let ui = self.ui();
+        let state = ui.global::<crate::AppState>();
+        if self.mic_test.is_some()
+            && (state.get_overlay() != "settings" || state.get_settings_page() != "calls")
+        {
+            self.mic_test = None;
+        }
+        state.set_mic_testing(self.mic_test.is_some());
+        state.set_mic_level(self.mic_test.as_ref().map_or(0.0, |t| t.level()));
+        state.set_mic_problem(
+            self.mic_test
+                .as_ref()
+                .and_then(|t| t.problem())
+                .unwrap_or_default()
+                .into(),
+        );
     }
 
     pub fn leave_call(&mut self) {

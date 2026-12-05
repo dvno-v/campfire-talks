@@ -296,6 +296,8 @@ pub struct Controller {
     /// caller).
     pub ringing: Option<(ServerKey, ChannelId, UserId)>,
     pub ring_timer: Timer,
+    /// Listening to the microphone on the Calls settings page.
+    pub mic_test: Option<campfire_voice::engine::MicTest>,
 }
 
 pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
@@ -342,6 +344,7 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
         joining_call: None,
         ringing: None,
         ring_timer: Timer::default(),
+        mic_test: None,
     };
     let state = ui.global::<AppState>();
     controller.models.install(&state);
@@ -387,9 +390,14 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
         .call_timer
         .start(TimerMode::Repeated, Duration::from_millis(100), || {
             CONTROLLER.with(|cell| {
-                if let Some(controller) = cell.borrow_mut().as_mut()
-                    && controller.call.is_some()
-                {
+                let mut cell = cell.borrow_mut();
+                let Some(controller) = cell.as_mut() else {
+                    return;
+                };
+                if controller.mic_test.is_some() {
+                    controller.show_mic_level();
+                }
+                if controller.call.is_some() {
                     controller.show_screen();
                     controller.render();
                 }

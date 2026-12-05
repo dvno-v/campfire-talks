@@ -83,6 +83,61 @@ pub enum Control {
     Deafened(bool),
 }
 
+/// Which microphone and speaker to use, by cpal device id; `None` is the
+/// system's default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Devices {
+    pub microphone: Option<String>,
+    pub speaker: Option<String>,
+}
+
+/// A device to offer: its id and a name for people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceChoice {
+    pub id: String,
+    pub name: String,
+}
+
+/// The microphones and speakers present, each list without repeated names.
+pub fn devices() -> (Vec<DeviceChoice>, Vec<DeviceChoice>) {
+    let host = cpal::default_host();
+    let list = |devices: Option<Vec<cpal::Device>>| {
+        let mut out: Vec<DeviceChoice> = Vec::new();
+        for device in devices.unwrap_or_default() {
+            let (Ok(id), Ok(description)) = (device.id(), device.description()) else {
+                continue;
+            };
+            let name = description.name().to_string();
+            if !out.iter().any(|d| d.name == name) {
+                out.push(DeviceChoice {
+                    id: id.to_string(),
+                    name,
+                });
+            }
+        }
+        out
+    };
+    (
+        list(host.input_devices().ok().map(Iterator::collect)),
+        list(host.output_devices().ok().map(Iterator::collect)),
+    )
+}
+
+/// The chosen device if it's still there, or the default.
+fn pick(choice: Option<&str>, input: bool) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    choice
+        .and_then(|id| id.parse::<cpal::DeviceId>().ok())
+        .and_then(|id| host.device_by_id(&id))
+        .or_else(|| {
+            if input {
+                host.default_input_device()
+            } else {
+                host.default_output_device()
+            }
+        })
+}
+
 /// A call's audio, running on its own thread.
 pub struct Engine {
     controls: mpsc::Sender<Control>,
@@ -98,6 +153,7 @@ impl Engine {
         channel: ChannelId,
         slot: u16,
         key: MediaKey,
+        devices: Devices,
         send: impl Fn(Vec<u8>) + Send + 'static,
     ) -> Self {
         let (controls, receiver) = mpsc::channel();
@@ -112,7 +168,7 @@ impl Engine {
                     // The echo canceller must stay on one thread, so the core
                     // is made here.
                     let core = Core::new(channel, slot, key);
-                    run(core, receiver, stop, problem, levels, send);
+                    run(core, &devices, receiver, stop, problem, levels, send);
                 })
                 .ok()
         };
@@ -200,10 +256,8 @@ fn output_stream<T: SizedSample + Send + 'static>(
     )
 }
 
-fn open_input(queue: &Queue) -> Result<(cpal::Stream, u32), String> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .ok_or("No microphone found; others can't hear you.")?;
+fn open_input(queue: &Queue, choice: Option<&str>) -> Result<(cpal::Stream, u32), String> {
+    let device = pick(choice, true).ok_or("No microphone found; others can't hear you.")?;
     let supported = device
         .default_input_config()
         .map_err(|error| format!("The microphone can't be used: {error}"))?;
@@ -230,10 +284,9 @@ fn open_input(queue: &Queue) -> Result<(cpal::Stream, u32), String> {
     Ok((stream, rate))
 }
 
-fn open_output(queue: &Queue) -> Result<(cpal::Stream, u32), String> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or("No speaker or headphones found; you can't hear the others.")?;
+fn open_output(queue: &Queue, choice: Option<&str>) -> Result<(cpal::Stream, u32), String> {
+    let device =
+        pick(choice, false).ok_or("No speaker or headphones found; you can't hear the others.")?;
     let supported = device
         .default_output_config()
         .map_err(|error| format!("The speaker can't be used: {error}"))?;
@@ -269,6 +322,7 @@ fn apply(core: &mut Core, control: Control) {
 
 fn run(
     mut core: Core,
+    choice: &Devices,
     controls: mpsc::Receiver<Control>,
     stop: Arc<AtomicBool>,
     problem: Arc<Mutex<Option<String>>>,
@@ -282,14 +336,14 @@ fn run(
     let devices = std::env::var_os("CAMPFIRE_CALL_NO_DEVICES").is_none();
     let input = devices
         .then(|| {
-            open_input(&captured)
+            open_input(&captured, choice.microphone.as_deref())
                 .map_err(|error| problems.push(error))
                 .ok()
         })
         .flatten();
     let output = devices
         .then(|| {
-            open_output(&playback)
+            open_output(&playback, choice.speaker.as_deref())
                 .map_err(|error| problems.push(error))
                 .ok()
         })
@@ -341,6 +395,73 @@ fn run(
     }
     drop(input);
     drop(output);
+}
+
+/// Listening to the microphone to show how loud it is, for checking it
+/// works before a call.
+pub struct MicTest {
+    stop: Arc<AtomicBool>,
+    level: Arc<Mutex<f32>>,
+    problem: Arc<Mutex<Option<String>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl MicTest {
+    pub fn start(microphone: Option<String>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let level = Arc::new(Mutex::new(0.0));
+        let problem = Arc::new(Mutex::new(None));
+        let worker = {
+            let (stop, level, problem) = (stop.clone(), level.clone(), problem.clone());
+            std::thread::Builder::new()
+                .name("campfire-mic-test".into())
+                .spawn(move || {
+                    let captured: Queue = Arc::default();
+                    let input = match open_input(&captured, microphone.as_deref()) {
+                        Ok(input) => input,
+                        Err(error) => {
+                            *lock(&problem) = Some(error);
+                            return;
+                        }
+                    };
+                    let mut shown = 0.0f32;
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50));
+                        let samples: Vec<f32> = lock(&captured).drain(..).collect();
+                        let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                        // Rise at once, fall gently, like a meter.
+                        shown = peak.max(shown * 0.8);
+                        *lock(&level) = shown;
+                    }
+                    drop(input);
+                })
+                .ok()
+        };
+        Self {
+            stop,
+            level,
+            problem,
+            worker,
+        }
+    }
+
+    /// How loud, 0 to 1.
+    pub fn level(&self) -> f32 {
+        *lock(&self.level)
+    }
+
+    pub fn problem(&self) -> Option<String> {
+        lock(&self.problem).clone()
+    }
+}
+
+impl Drop for MicTest {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 #[cfg(test)]
