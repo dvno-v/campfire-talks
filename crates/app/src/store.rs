@@ -7,10 +7,12 @@
 //! private to the app.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use campfire_client::proto::{ServerAddress, decode_fingerprint, encode_fingerprint};
 use serde::{Deserialize, Serialize};
@@ -76,9 +78,15 @@ impl SavedServer {
     }
 }
 
-/// Somewhere safer than a file to keep secrets.
-pub trait Vault {
-    fn get(&self, key: &str) -> Option<String>;
+/// The vault couldn't be read, such as when it's locked.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unreadable;
+
+/// Somewhere safer than a file to keep secrets. Used from a background
+/// thread, as it may wait for the person to unlock it.
+pub trait Vault: Send + Sync {
+    /// The secret under `key`, or `None` if there isn't one.
+    fn get(&self, key: &str) -> Result<Option<String>, Unreadable>;
     fn set(&self, key: &str, secret: &str) -> bool;
     fn delete(&self, key: &str);
 }
@@ -89,11 +97,13 @@ pub struct SystemVault;
 
 #[cfg(not(target_os = "android"))]
 impl Vault for SystemVault {
-    fn get(&self, key: &str) -> Option<String> {
-        keyring::Entry::new("Campfire", key)
-            .ok()?
-            .get_password()
-            .ok()
+    fn get(&self, key: &str) -> Result<Option<String>, Unreadable> {
+        let entry = keyring::Entry::new("Campfire", key).map_err(|_| Unreadable)?;
+        match entry.get_password() {
+            Ok(secret) => Ok(Some(secret)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(Unreadable),
+        }
     }
 
     fn set(&self, key: &str, secret: &str) -> bool {
@@ -109,19 +119,38 @@ impl Vault for SystemVault {
     }
 }
 
+/// What this app knows about the vault's contents.
+#[derive(Default)]
+struct Vaulted {
+    /// What the vault holds, so unchanged tokens aren't written again.
+    tokens: HashMap<String, String>,
+    /// Entries that couldn't be read at startup. Their tokens are most
+    /// likely still there, so they stay marked as in the vault and are
+    /// never deleted for looking empty.
+    unread: HashSet<String>,
+}
+
+/// Work for the thread that writes the servers file.
+enum StoreJob {
+    Save(Vec<SavedServer>, Box<dyn FnOnce(String) + Send>),
+    Flush(mpsc::Sender<()>),
+}
+
 pub struct Store {
     dir: PathBuf,
-    vault: Option<Box<dyn Vault>>,
-    /// What the vault holds, so unchanged tokens aren't written again.
-    vaulted: RefCell<HashMap<String, String>>,
+    vault: Option<Arc<dyn Vault>>,
+    vaulted: Arc<Mutex<Vaulted>>,
+    /// The writer thread, started on the first save.
+    writer: RefCell<Option<mpsc::Sender<StoreJob>>>,
 }
 
 impl Store {
     pub fn new(dir: PathBuf, vault: Option<Box<dyn Vault>>) -> Self {
         Self {
             dir,
-            vault,
-            vaulted: RefCell::new(HashMap::new()),
+            vault: vault.map(Arc::from),
+            vaulted: Arc::default(),
+            writer: RefCell::new(None),
         }
     }
 
@@ -139,15 +168,23 @@ impl Store {
                 eprintln!("ignoring unreadable {FILE}: {error}");
                 Vec::new()
             });
+        let mut vaulted = self.vaulted.lock().unwrap_or_else(|e| e.into_inner());
         for server in &mut servers {
             if server.in_vault {
                 let key = server.vault_key();
-                server.token = self
-                    .vault
-                    .as_ref()
-                    .and_then(|vault| vault.get(&key))
-                    .unwrap_or_default();
-                self.vaulted.borrow_mut().insert(key, server.token.clone());
+                server.token.clear();
+                match self.vault.as_ref().map(|vault| vault.get(&key)) {
+                    Some(Ok(Some(token))) => {
+                        server.token = token.clone();
+                        vaulted.tokens.insert(key, token);
+                    }
+                    // Gone from the vault: logged out.
+                    Some(Ok(None)) => {}
+                    // Locked or missing: log in again for now, but leave it.
+                    Some(Err(Unreadable)) | None => {
+                        vaulted.unread.insert(key);
+                    }
+                }
             }
         }
         servers
@@ -157,46 +194,77 @@ impl Store {
         &self.dir
     }
 
+    /// Save the servers now, waiting on the vault if it's slow.
     pub fn save(&self, servers: &[SavedServer]) -> std::io::Result<()> {
-        let mut on_disk = servers.to_vec();
-        if let Some(vault) = &self.vault {
-            let mut vaulted = self.vaulted.borrow_mut();
-            for server in &mut on_disk {
-                let key = server.vault_key();
-                if server.token.is_empty() {
-                    if vaulted.remove(&key).is_some() {
-                        vault.delete(&key);
-                    }
-                    server.in_vault = false;
-                    continue;
-                }
-                let stored =
-                    vaulted.get(&key) == Some(&server.token) || vault.set(&key, &server.token);
-                server.in_vault = stored;
-                if stored {
-                    vaulted.insert(key, std::mem::take(&mut server.token));
-                }
-            }
-            // Clear the tokens of servers that are gone.
-            let keys: Vec<String> = servers.iter().map(SavedServer::vault_key).collect();
-            let gone: Vec<String> = vaulted
-                .keys()
-                .filter(|key| !keys.contains(key))
-                .cloned()
-                .collect();
-            for key in gone {
-                vaulted.remove(&key);
-                vault.delete(&key);
-            }
-        } else {
-            for server in &mut on_disk {
-                server.in_vault = false;
+        save(&self.dir, self.vault.as_deref(), &self.vaulted, servers)
+    }
+
+    /// Save the servers on a background thread, as the vault may stop to
+    /// ask the person to unlock it. Saves happen in order; `failed` hears
+    /// why one didn't.
+    pub fn save_later(
+        &self,
+        servers: Vec<SavedServer>,
+        failed: impl FnOnce(String) + Send + 'static,
+    ) {
+        let mut job = StoreJob::Save(servers, Box::new(failed));
+        if let Some(writer) = self.writer() {
+            match writer.send(job) {
+                Ok(()) => return,
+                Err(mpsc::SendError(unsent)) => job = unsent,
             }
         }
-        self.write(
-            FILE,
-            &serde_json::to_vec_pretty(&on_disk).map_err(std::io::Error::other)?,
-        )
+        // No thread: save here instead.
+        if let StoreJob::Save(servers, failed) = job
+            && let Err(error) = self.save(&servers)
+        {
+            failed(error.to_string());
+        }
+    }
+
+    /// Wait (briefly) for saves still under way, such as before quitting.
+    pub fn flush(&self) {
+        let Some(writer) = self.writer.borrow().clone() else {
+            return;
+        };
+        let (done, wait) = mpsc::channel();
+        if writer.send(StoreJob::Flush(done)).is_ok() {
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+        }
+    }
+
+    fn writer(&self) -> Option<mpsc::Sender<StoreJob>> {
+        let mut writer = self.writer.borrow_mut();
+        if writer.is_none() {
+            let (sender, jobs) = mpsc::channel::<StoreJob>();
+            let dir = self.dir.clone();
+            let vault = self.vault.clone();
+            let vaulted = self.vaulted.clone();
+            std::thread::Builder::new()
+                .name("campfire-store".into())
+                .spawn(move || {
+                    while let Ok(mut job) = jobs.recv() {
+                        // Only the newest list of servers matters.
+                        while let Ok(newer @ StoreJob::Save(..)) = jobs.try_recv() {
+                            job = newer;
+                        }
+                        match job {
+                            StoreJob::Save(servers, failed) => {
+                                if let Err(error) = save(&dir, vault.as_deref(), &vaulted, &servers)
+                                {
+                                    failed(error.to_string());
+                                }
+                            }
+                            StoreJob::Flush(done) => {
+                                let _ = done.send(());
+                            }
+                        }
+                    }
+                })
+                .ok()?;
+            *writer = Some(sender);
+        }
+        writer.clone()
     }
 
     pub fn load_prefs(&self) -> Prefs {
@@ -213,43 +281,123 @@ impl Store {
         )
     }
 
-    /// Replace a file atomically, readable only by this user.
     fn write(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
-        let temporary = self.dir.join(format!("{name}.tmp"));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(temporary, self.dir.join(name))
+        write(&self.dir, name, bytes)
     }
+}
+
+/// Put tokens in the vault, if there is one, and the rest in the servers
+/// file.
+fn save(
+    dir: &Path,
+    vault: Option<&dyn Vault>,
+    vaulted: &Mutex<Vaulted>,
+    servers: &[SavedServer],
+) -> std::io::Result<()> {
+    let mut on_disk = servers.to_vec();
+    let mut vaulted = vaulted.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(vault) = vault {
+        for server in &mut on_disk {
+            let key = server.vault_key();
+            if server.token.is_empty() {
+                if vaulted.unread.contains(&key) {
+                    server.in_vault = true;
+                    continue;
+                }
+                if vaulted.tokens.remove(&key).is_some() {
+                    vault.delete(&key);
+                }
+                server.in_vault = false;
+                continue;
+            }
+            vaulted.unread.remove(&key);
+            let stored =
+                vaulted.tokens.get(&key) == Some(&server.token) || vault.set(&key, &server.token);
+            server.in_vault = stored;
+            if stored {
+                vaulted
+                    .tokens
+                    .insert(key, std::mem::take(&mut server.token));
+            }
+        }
+        // Clear the tokens of servers that are gone.
+        let keys: HashSet<String> = servers.iter().map(SavedServer::vault_key).collect();
+        let gone: Vec<String> = vaulted
+            .tokens
+            .keys()
+            .chain(&vaulted.unread)
+            .filter(|key| !keys.contains(*key))
+            .cloned()
+            .collect();
+        for key in gone {
+            vaulted.tokens.remove(&key);
+            vaulted.unread.remove(&key);
+            vault.delete(&key);
+        }
+    } else {
+        for server in &mut on_disk {
+            server.in_vault =
+                server.token.is_empty() && vaulted.unread.contains(&server.vault_key());
+        }
+    }
+    write(
+        dir,
+        FILE,
+        &serde_json::to_vec_pretty(&on_disk).map_err(std::io::Error::other)?,
+    )
+}
+
+/// Replace a file atomically, readable only by this user.
+fn write(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let temporary = dir.join(format!("{name}.tmp"));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(temporary, dir.join(name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[derive(Default, Clone)]
-    struct FakeVault(Rc<RefCell<HashMap<String, String>>>);
+    struct FakeVault {
+        secrets: Arc<Mutex<HashMap<String, String>>>,
+        locked: Arc<AtomicBool>,
+    }
+
+    impl FakeVault {
+        fn len(&self) -> usize {
+            self.secrets.lock().unwrap().len()
+        }
+    }
 
     impl Vault for FakeVault {
-        fn get(&self, key: &str) -> Option<String> {
-            self.0.borrow().get(key).cloned()
+        fn get(&self, key: &str) -> Result<Option<String>, Unreadable> {
+            if self.locked.load(Ordering::Relaxed) {
+                return Err(Unreadable);
+            }
+            Ok(self.secrets.lock().unwrap().get(key).cloned())
         }
         fn set(&self, key: &str, secret: &str) -> bool {
-            self.0.borrow_mut().insert(key.into(), secret.into());
+            self.secrets
+                .lock()
+                .unwrap()
+                .insert(key.into(), secret.into());
             true
         }
         fn delete(&self, key: &str) {
-            self.0.borrow_mut().remove(key);
+            self.secrets.lock().unwrap().remove(key);
         }
     }
 
@@ -266,15 +414,51 @@ mod tests {
             !file.contains("secret-token"),
             "the token is not in the file"
         );
-        assert_eq!(vault.0.borrow().len(), 1);
+        assert_eq!(vault.len(), 1);
 
         let reopened = Store::new(dir.clone(), Some(Box::new(vault.clone())));
         assert_eq!(reopened.load()[0].token, "secret-token");
         reopened.save(&[]).unwrap();
-        assert!(
-            vault.0.borrow().is_empty(),
-            "forgetting a server clears its token"
-        );
+        assert_eq!(vault.len(), 0, "forgetting a server clears its token");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_locked_vault_keeps_its_tokens() {
+        let dir = std::env::temp_dir().join(format!("campfire-locked-{}", std::process::id()));
+        let vault = FakeVault::default();
+        let address = ServerAddress::new("127.0.0.1:7443", [9; 32]).unwrap();
+        let saved = SavedServer::new(&address, "ash".into(), "secret-token".into());
+        Store::new(dir.clone(), Some(Box::new(vault.clone())))
+            .save(std::slice::from_ref(&saved))
+            .unwrap();
+
+        // Locked at startup: no token for now, and saving loses nothing.
+        vault.locked.store(true, Ordering::Relaxed);
+        let locked = Store::new(dir.clone(), Some(Box::new(vault.clone())));
+        let loaded = locked.load();
+        assert_eq!(loaded[0].token, "");
+        locked.save(&loaded).unwrap();
+        assert_eq!(vault.len(), 1, "the token stays in the vault");
+
+        // Unlocked next time: logged in as before.
+        vault.locked.store(false, Ordering::Relaxed);
+        let reopened = Store::new(dir.clone(), Some(Box::new(vault.clone())));
+        assert_eq!(reopened.load()[0].token, "secret-token");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saves_in_the_background_in_order() {
+        let dir = std::env::temp_dir().join(format!("campfire-later-{}", std::process::id()));
+        let store = Store::new(dir.clone(), None);
+        let address = ServerAddress::new("127.0.0.1:7443", [9; 32]).unwrap();
+        let first = SavedServer::new(&address, "ash".into(), "one".into());
+        let second = SavedServer::new(&address, "ash".into(), "two".into());
+        store.save_later(vec![first], |_| panic!("saving fails"));
+        store.save_later(vec![second.clone()], |_| panic!("saving fails"));
+        store.flush();
+        assert_eq!(store.load(), vec![second]);
         fs::remove_dir_all(dir).unwrap();
     }
 

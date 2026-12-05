@@ -531,15 +531,20 @@ impl Controller {
         key
     }
 
+    /// Save the list of servers. The system's password store may stop to
+    /// ask for unlocking, so this happens off the UI thread.
     pub fn persist(&self) {
         let saved: Vec<SavedServer> = self
             .servers
             .iter()
             .filter_map(|s| s.saved.clone())
             .collect();
-        if let Err(error) = self.store.save(&saved) {
-            self.notice(format!("Couldn't save your servers: {error}"));
-        }
+        let post = self.post.clone();
+        self.store.save_later(saved, move |error| {
+            post(Box::new(move |c: &mut Controller| {
+                c.notice(format!("Couldn't save your servers: {error}"));
+            }));
+        });
     }
 
     pub fn save_prefs(&self) {
