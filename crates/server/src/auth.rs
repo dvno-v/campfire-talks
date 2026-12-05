@@ -59,6 +59,9 @@ pub fn random_code() -> String {
 }
 
 /// Fixed-window limit on authentication attempts per remote address.
+///
+/// Addresses live only in memory and are forgotten once their window ends:
+/// [`RateLimiter::prune`] runs every window, and every check prunes too.
 pub struct RateLimiter {
     limit: u32,
     window: Duration,
@@ -66,8 +69,6 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
-    const MAX_TRACKED: usize = 10_000;
-
     pub fn new(limit: u32, window: Duration) -> Self {
         Self {
             limit,
@@ -76,21 +77,37 @@ impl RateLimiter {
         }
     }
 
+    pub fn window(&self) -> Duration {
+        self.window
+    }
+
+    fn attempts(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, (Instant, u32)>> {
+        self.attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Forget every address whose window has ended.
+    pub fn prune(&self) {
+        let now = Instant::now();
+        self.attempts()
+            .retain(|_, (start, _)| now.duration_since(*start) < self.window);
+    }
+
     pub fn allow(&self, address: IpAddr) -> bool {
         let now = Instant::now();
-        let mut attempts = self
-            .attempts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if attempts.len() >= Self::MAX_TRACKED {
-            attempts.retain(|_, (start, _)| now.duration_since(*start) < self.window);
-        }
+        let mut attempts = self.attempts();
         let entry = attempts.entry(address).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
             *entry = (now, 0);
         }
         entry.1 += 1;
         entry.1 <= self.limit
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.attempts().len()
     }
 }
 
@@ -114,5 +131,14 @@ mod tests {
         assert!(limiter.allow(a) && limiter.allow(a));
         assert!(!limiter.allow(a));
         assert!(limiter.allow(b));
+    }
+
+    #[test]
+    fn rate_limiter_forgets_addresses_after_the_window() {
+        let limiter = RateLimiter::new(2, Duration::from_millis(20));
+        assert!(limiter.allow("192.0.2.1".parse().unwrap()));
+        std::thread::sleep(Duration::from_millis(30));
+        limiter.prune();
+        assert_eq!(limiter.tracked(), 0);
     }
 }

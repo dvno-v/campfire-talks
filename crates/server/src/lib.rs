@@ -96,7 +96,9 @@ impl ServerHandle {
             b"server shutting down",
         );
         self.endpoint.wait_idle().await;
-        self.accept_task.abort();
+        // Closing the endpoint ends the accept loop, which also stops the
+        // rate-limit pruner.
+        let _ = self.accept_task.await;
     }
 }
 
@@ -150,6 +152,7 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
     let endpoint = quinn::Endpoint::server(quic_config(&identity)?, config.listen)
         .with_context(|| format!("listening on UDP {}", config.listen))?;
     let local_addr = endpoint.local_addr()?;
+    let endpoint_for_accept = endpoint.clone();
     let address = ServerAddress::new(
         authority(&config.advertise_host, local_addr.port()),
         identity.fingerprint,
@@ -162,7 +165,11 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         auth_limiter: auth::RateLimiter::new(AUTH_ATTEMPTS_PER_MINUTE, Duration::from_secs(60)),
         open_connections: AtomicUsize::new(0),
     });
-    let accept_task = tokio::spawn(accept_loop(endpoint.clone(), state));
+    let pruner = tokio::spawn(prune_rate_limits(state.clone()));
+    let accept_task = tokio::spawn(async move {
+        accept_loop(endpoint_for_accept, state).await;
+        pruner.abort();
+    });
     tracing::info!(%local_addr, "campfire server listening");
 
     Ok(ServerHandle {
@@ -176,6 +183,14 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         endpoint,
         accept_task,
     })
+}
+
+async fn prune_rate_limits(state: Arc<State>) {
+    let mut interval = tokio::time::interval(state.auth_limiter.window());
+    loop {
+        interval.tick().await;
+        state.auth_limiter.prune();
+    }
 }
 
 struct ConnectionSlot(Arc<State>);
