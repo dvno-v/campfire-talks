@@ -89,7 +89,7 @@ lower role than their own (see [roles](#roles)).
 
 | Request | Needs | Response |
 | --- | --- | --- |
-| `CreateChannel { name }` | admin | `Channel` |
+| `CreateChannel { name, voice }` | admin | `Channel` |
 | `UpdateChannel { channel, changes }` | admin (text); member of it (direct) | `Channel` |
 | `DeleteChannel { channel }` | admin | `Ok` |
 | `OpenDirect { members }` | member | `Channel` |
@@ -98,6 +98,8 @@ lower role than their own (see [roles](#roles)).
 - `changes` sets any of name, topic, the lowest role allowed to post, and slow
   mode in seconds. Direct conversations only have a name.
 - A server keeps at least one text channel. Deleting one deletes its messages.
+- With `voice`, the channel is a voice channel: it has a call and no
+  messages, so history and posting requests for it are refused.
 - `OpenDirect` returns the existing conversation with exactly those people
   (plus you) or starts one: 2–10 people in all. One-to-one conversations can't
   be left.
@@ -192,6 +194,52 @@ keeps them), and the image storage limit (at least 64 MB).
 - Only animated GIFs go in the library. Tags are 1–8 words; search matches the
   start of tags and lists the most used first.
 
+### Calls
+
+| Request | Needs | Response |
+| --- | --- | --- |
+| `JoinCall { channel, public_key }` | can see a voice channel or direct conversation | `Call { slot, participants }` |
+| `LeaveCall` | in a call | `Ok` |
+| `CallState { muted, deafened, sharing_screen }` | in a call | `Ok` |
+| `ShareKeys { keys }` | in a call | `Ok` |
+| `WatchScreen { slot }` | in a call | `Ok` |
+
+- A connection is in at most one call; joining another leaves the first, and
+  closing the connection leaves too. A call holds at most 16 people. Each
+  member gets a *slot*, a small number naming that device in the call.
+- `public_key` is the device's X25519 key for this call. `ShareKeys` passes
+  each sealed media key (at most 128 bytes) to the one member in its
+  `to_slot`, who receives `KeyShared`. See [CALLS.md](CALLS.md) for what is
+  inside.
+- `WatchScreen { slot: Some(n) }` asks for the screen shared from slot `n`;
+  `None` stops.
+- Everyone who can see the channel receives `CallChanged` with the full list
+  of members whenever it changes, and the snapshot lists the calls going on.
+
+**Media datagrams.** Audio and screen pictures travel as QUIC datagrams on
+the same connection, never on streams. What an app sends:
+
+```text
+version (1) | kind (1) | sequence (u32, big-endian) | payload
+```
+
+The server checks the sender is in a call, adds the sender's slot, and
+forwards:
+
+```text
+version (1) | kind (1) | slot (u16) | sequence (u32) | payload
+```
+
+| Kind | Goes to | Payload |
+| --- | --- | --- |
+| 1 audio | everyone else in the call who isn't deafened | encrypted Opus |
+| 2 video | those watching the sender, while the sender says it is sharing | encrypted screen tile piece |
+| 3 keyframe request | the member in the slot named by the payload | that slot (u16) |
+
+The version is 1. Datagrams over 1,200 bytes, of unknown kinds, or from
+connections not in a call are dropped, and each connection may send at most
+600 kB of media per second.
+
 ## Roles
 
 From highest to lowest: owner, admin, moderator, member.
@@ -218,6 +266,8 @@ Acting on someone always needs a higher role than theirs.
 | `PresenceChanged` | Someone's first connection opened or last one closed |
 | `ReadMarker`, `NotifyChanged` | Your own read position or notification choice, from another device |
 | `ServerUpdated` | Name or settings changed |
+| `CallChanged` | Someone joined or left a call, or muted, deafened, or started or stopped sharing |
+| `KeyShared` | A call member handed you their media key |
 | `GifAdded`, `GifRemoved` | The GIF library changed |
 | `Resync` | Events were dropped; fetch a new snapshot |
 
@@ -275,3 +325,6 @@ These live in `campfire_proto::validate`, shared by the server and the apps.
 | Images decoded at once | 2 |
 | Open connections | 256 |
 | Concurrent requests per connection | 32 |
+| People in one call | 16 |
+| Media datagram size | 1,200 bytes |
+| Media sent per connection | 600 kB per second |

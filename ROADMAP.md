@@ -98,7 +98,8 @@ Status: complete
 
 ## Milestone 5 — Voice and screen sharing
 
-Status: voice done; screen sharing in progress
+Status: done, apart from trying calls on real phones and a review of the
+call encryption
 
 - [x] Voice channels carried over the same QUIC connection, no separate media
       server; calls in direct conversations too
@@ -106,7 +107,9 @@ Status: voice done; screen sharing in progress
       Android, all in Rust (cpal, the WebRTC AEC3 chain via `aec3`, Opus via
       `mousiki`)
 - [ ] Android calls tried on real phones
-- [ ] Screen sharing from desktop; watching shares on desktop and Android
+- [x] Screen sharing from desktop; watching shares on desktop and Android
+      (the desktop's own picker on Wayland; lossless tiles for text, JPEG for
+      photos; 2 Mbit/s at most)
 - [x] End-to-end encrypted media with a written key-distribution design
       ([docs/CALLS.md](docs/CALLS.md)), with a call code to compare out loud
 - [ ] An independent review of the call encryption

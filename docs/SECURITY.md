@@ -139,6 +139,23 @@ end-to-end encrypted. A compromised server, app, or device can read them.
 - A second copy of an app hands invite links to the first over a loopback
   socket guarded by a random secret in an owner-only file.
 
+### Calls and screen sharing
+
+- Call audio and screen pictures are encrypted end to end with keys the
+  server can't open; the design is in [CALLS.md](CALLS.md). Everyone in a
+  call sees the same four-word call code exactly when everyone sees the same
+  set of keys.
+- When someone leaves, the rest switch to new keys, so the one who left can't
+  follow what comes after.
+- The server forwards media only within a call, screen pictures only to those
+  watching, and at most 600 kB/s from each connection.
+- A screen tile that claims a size other than its place in the picture is
+  refused before it is decoded, so another call member can't make a viewer
+  allocate a huge image.
+- Sharing a screen always starts with a click, and on Wayland with the
+  desktop's own picker. On X11, Windows, and macOS there is no picker: the
+  main screen is shared, whatever is on it.
+
 ### Release builds
 
 - Releases are built by GitHub Actions from the tagged commit, without a build
@@ -183,6 +200,11 @@ end-to-end encrypted. A compromised server, app, or device can read them.
 - On Android, session tokens are in app-private storage, not the Android
   Keystore. Without a system password store on desktop, they are in an
   owner-only file.
+- The call encryption has not had an independent review, and a malicious
+  server can listen in by handing out its own keys unless people compare the
+  call code.
+- Watching a screen decodes QOI and JPEG from other call members with the
+  `qoi` and `image` crates, inside the app.
 - Image decoding uses the `image` and `gif` crates. A flaw in a decoder could
   affect the server, which is why decoding is limited as above.
 - Release APKs are signed with the project's key. APKs from CI runs fall back

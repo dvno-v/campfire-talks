@@ -22,7 +22,8 @@ it over QUIC. There is no web server, reverse proxy, or browser involved.
 | `server` | proto, quinn, rustls, rusqlite | Identity, storage, authentication, authorization, event fan-out |
 | `serverd` | server, clap | Command line: flags, printing the owner link, signal handling |
 | `client-core` | proto, quinn, rustls | Connecting with a pinned fingerprint, typed requests, event channel |
-| `app` | client-core, slint, tokio | The chat app: Slint UI, saved servers, one background worker per server |
+| `voice` | proto, aws-lc-rs, cpal, aec3, mousiki, image, qoi | Calls: media encryption, the audio engine, and screen pictures |
+| `app` | client-core, voice, slint, tokio | The chat app: Slint UI, saved servers, one background worker per server, calls, screen capture |
 | `host` | server, slint, igd-next, qrcode | Campfire Host: runs the server in-process, router port mapping (UPnP, PCP, NAT-PMP), invite links and QR codes |
 
 Boundary rules:
@@ -77,8 +78,17 @@ After every reconnect the app refetches the snapshot and the open channel's
 history rather than trying to work out what it missed. Lists are updated row
 by row, so a list keeps its scroll position as messages arrive.
 
-The UI is one `.slint` file with a phone layout below 720px wide: navigation
-and conversation take turns on the screen instead of sitting side by side.
+The UI is a handful of `.slint` files with a phone layout below 720px wide:
+navigation and conversation take turns on the screen instead of sitting side
+by side.
+
+A call adds threads of its own: one owns the microphone and speaker (some
+platforms don't let audio streams move between threads), one rebuilds the
+screen being watched, and, while sharing, one encodes and paces screen
+pictures and one captures them. A Tokio task sorts incoming datagrams among
+them. The UI thread holds the keys, hands them out, and checks on speaking
+levels and new pictures ten times a second. [CALLS.md](CALLS.md) has the
+details.
 
 ## Inside Campfire Host
 
@@ -157,5 +167,6 @@ thread. Explicit limits refuse work beyond them instead of degrading:
 
 For a handful of friends, splitting chat, identity, storage, and media into
 separate network services adds secrets, failure modes, and setup steps without
-improving privacy. Voice will run in the same process, over the same QUIC
-connection, for the same reason.
+improving privacy. Calls run in the same process, over the same QUIC
+connection, for the same reason: the server forwards encrypted datagrams and
+needs no separate media server.
