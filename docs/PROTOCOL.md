@@ -359,4 +359,4 @@ refused.
 | Uploads one member sends at once | 2 |
 | People in one call | 16 |
 | Media datagram size | 1,200 bytes |
-| Media sent per connection | 600 kB per second |
+| Media sent per connection | 1.25 MB per second |
