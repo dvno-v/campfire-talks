@@ -60,6 +60,12 @@ pub fn wire(ui: &AppWindow) {
             c.render();
         })
     });
+    state.on_share_screen(|id| {
+        with(|c| {
+            c.ui().global::<AppState>().set_overlay("".into());
+            c.share_screen(u32::try_from(id).ok());
+        })
+    });
     state.on_watch_screen(|slot| with(|c| c.watch_screen(u16::try_from(slot).ok())));
     state.on_stop_watching(|| with(|c| c.watch_screen(None)));
     state.on_toggle_call_mute(|| {
@@ -303,6 +309,14 @@ pub fn preview(c: &mut Controller, what: &str) {
         "menu" => c.overlay("server-menu"),
         // call:NAME joins the call there; watch:NAME also watches whoever
         // shares. Set CAMPFIRE_CALL_NO_DEVICES to leave the microphone alone.
+        // Join the call in #hangout and open the screen picker, even with
+        // one screen.
+        "share-picker" => {
+            preview(c, "call:hangout");
+            slint::Timer::single_shot(std::time::Duration::from_millis(1500), || {
+                with(Controller::toggle_share_screen)
+            });
+        }
         "call" | "watch" => {
             let found = c
                 .current()

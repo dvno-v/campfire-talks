@@ -153,8 +153,8 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   refused before it is decoded, so another call member can't make a viewer
   allocate a huge image.
 - Sharing a screen always starts with a click, and on Wayland with the
-  desktop's own picker. On X11, Windows, and macOS there is no picker: the
-  main screen is shared, whatever is on it.
+  desktop's own picker. On X11, Windows, and macOS a whole screen is shared,
+  whatever is on it; with several screens Campfire asks which.
 
 ### Release builds
 

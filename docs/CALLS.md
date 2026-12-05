@@ -41,7 +41,7 @@ on a desktop or a phone, can watch.
 
 | Step | What |
 | --- | --- |
-| Picking what to share | On Wayland, the desktop's own picker (the ScreenCast portal), which offers a screen or a window; on X11, Windows, and macOS, the main screen |
+| Picking what to share | On Wayland, the desktop's own picker (the ScreenCast portal), which offers a screen or a window; on X11, Windows, and macOS, Campfire's own picker with a small picture of each screen when there's more than one |
 | Capture | PipeWire on Wayland, `xcap` elsewhere; at most 10 pictures a second, scaled down to fit 1920×1200 |
 | Picture format | 64-pixel tiles. Only tiles that changed are sent, each as one colour, lossless QOI (sharp text and interfaces), or JPEG when that's far smaller (photos) |
 | Loss | Tiles don't depend on each other, so a lost datagram leaves one tile stale. A few unchanged tiles are resent every frame, so the whole screen is sent again about every five seconds |

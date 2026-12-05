@@ -12,6 +12,13 @@ export struct ServerItem {
     mentions: int,
 }
 
+export struct ScreenItem {
+    id: int,
+    name: string,
+    detail: string,
+    preview: image,
+}
+
 export struct DeviceItem {
     id: string,
     name: string,
@@ -279,6 +286,8 @@ export global AppState {
     in property <image> screen-picture;
     in property <bool> screen-waiting;
     callback toggle-share-screen();
+    in property <[ScreenItem]> screen-choices;
+    callback share-screen(int);
     callback watch-screen(int);
     callback stop-watching();
 

@@ -400,3 +400,100 @@ export component IncomingCall inherits Rectangle {
         }
     }
 }
+
+// Which screen to share, when there's more than one and the desktop
+// doesn't ask itself.
+export component ScreenPicker inherits Rectangle {
+    callback close();
+    background: #000000b0;
+    TouchArea {
+        clicked => {
+            root.close();
+        }
+    }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(parent.width - 32px, 720px);
+        height: card.preferred-height;
+        border-radius: 16px;
+        background: Palette.panel;
+        border-width: 1px;
+        border-color: Palette.border;
+        // Clicks on the card stay on the card.
+        TouchArea { }
+        card := VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+            HorizontalLayout {
+                Text {
+                    text: "Share your screen";
+                    color: Palette.text;
+                    font-size: Type.title;
+                    font-weight: 800;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                IconButton {
+                    icon: Icons.close;
+                    tooltip: "Cancel";
+                    clicked => {
+                        root.close();
+                    }
+                }
+            }
+            Text {
+                text: "Pick which screen the others see. Everything on it is shared, so close anything private first.";
+                color: Palette.muted;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                for screen in AppState.screen-choices: Rectangle {
+                    horizontal-stretch: 1;
+                    height: tile.preferred-height;
+                    border-radius: 12px;
+                    background: pick.has-hover ? Palette.hover : Palette.raised;
+                    border-width: 2px;
+                    border-color: pick.has-hover ? Palette.accent : transparent;
+                    tile := VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+                        Rectangle {
+                            height: 120px;
+                            border-radius: 8px;
+                            background: #000000;
+                            clip: true;
+                            Image {
+                                width: parent.width;
+                                height: parent.height;
+                                source: screen.preview;
+                                image-fit: contain;
+                            }
+                        }
+                        Text {
+                            text: screen.name;
+                            color: Palette.text;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: screen.detail;
+                            color: Palette.muted;
+                            font-size: Type.small;
+                            overflow: elide;
+                        }
+                    }
+                    pick := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            AppState.share-screen(screen.id);
+                        }
+                    }
+                    accessible-role: button;
+                    accessible-label: "Share " + screen.name;
+                }
+            }
+        }
+    }
+}

@@ -5,7 +5,7 @@ import { ServerRail, ChannelSidebar, MemberPanel } from "sidebar.slint";
 import { MessageList, Composer } from "messages.slint";
 import { EmojiPicker, GifPicker, SaveGifDialog, ImageViewer, InviteDialog, ConfirmDialog, ProfileCard, NewDirectDialog, SearchPanel, ChannelEditor, ServerMenu } from "overlays.slint";
 import { AccountSettings, ServerSettings } from "settings.slint";
-import { CallView, CallStrip, ScreenViewer, IncomingCall } from "calls.slint";
+import { CallView, CallStrip, ScreenViewer, IncomingCall, ScreenPicker } from "calls.slint";
 
 export { AppState, Palette, Emoji }
 
@@ -297,6 +297,11 @@ export component AppWindow inherits Window {
     }
     if AppState.watching-screen: ScreenViewer {
         narrow: root.narrow;
+    }
+    if AppState.overlay == "share-picker": ScreenPicker {
+        close => {
+            AppState.overlay = "";
+        }
     }
     if AppState.overlay == "image": ImageViewer {
         close => {

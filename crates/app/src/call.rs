@@ -383,7 +383,8 @@ impl Controller {
         }
     }
 
-    /// Start sharing this computer's screen in the call, or stop.
+    /// Start sharing this computer's screen in the call, or stop. With
+    /// several screens and no system picker, ask which one first.
     pub fn toggle_share_screen(&mut self) {
         let Some(call) = self.call.as_mut() else {
             return;
@@ -397,10 +398,73 @@ impl Controller {
         }
         #[cfg(not(target_os = "android"))]
         {
+            if crate::capture::system_picker() {
+                self.share_screen(None);
+                return;
+            }
+            let forced = std::env::var("CAMPFIRE_APP_PREVIEW").is_ok_and(|p| p == "share-picker");
+            self.spawn(async move {
+                let screens = tokio::task::spawn_blocking(crate::capture::screens)
+                    .await
+                    .unwrap_or_default();
+                move |c: &mut Controller| {
+                    if screens.len() <= 1 && !forced {
+                        c.share_screen(None);
+                        return;
+                    }
+                    let items: Vec<crate::ScreenItem> = screens
+                        .into_iter()
+                        .map(|s| crate::ScreenItem {
+                            id: s.id as i32,
+                            name: s.name.into(),
+                            detail: format!(
+                                "{} × {}{}",
+                                s.size.0,
+                                s.size.1,
+                                if s.main { " · main screen" } else { "" }
+                            )
+                            .into(),
+                            preview: s
+                                .preview
+                                .map(|p| {
+                                    slint::Image::from_rgba8(
+                                        slint::SharedPixelBuffer::clone_from_slice(
+                                            p.as_raw(),
+                                            p.width(),
+                                            p.height(),
+                                        ),
+                                    )
+                                })
+                                .unwrap_or_default(),
+                        })
+                        .collect();
+                    let ui = c.ui();
+                    let state = ui.global::<crate::AppState>();
+                    state.set_screen_choices(slint::ModelRc::new(slint::VecModel::from(items)));
+                    state.set_overlay("share-picker".into());
+                }
+            });
+        }
+    }
+
+    /// Start sharing `screen`, or the main one.
+    pub fn share_screen(&mut self, screen: Option<u32>) {
+        #[cfg(target_os = "android")]
+        let _ = screen;
+        #[cfg(not(target_os = "android"))]
+        {
+            let Some(call) = self.call.as_mut() else {
+                return;
+            };
+            if call.sharing || call.share_starting {
+                return;
+            }
             call.share_starting = true;
             let (key, channel) = (call.key, call.channel);
             self.spawn(async move {
-                let started = tokio::task::spawn_blocking(crate::capture::Capture::start).await;
+                let started =
+                    tokio::task::spawn_blocking(move || crate::capture::Capture::start(screen))
+                        .await;
                 move |c: &mut Controller| {
                     let Some(call) = c
                         .call
@@ -421,6 +485,7 @@ impl Controller {
                     c.render();
                 }
             });
+            self.render();
         }
     }
 

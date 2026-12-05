@@ -3,8 +3,8 @@
 //! On Wayland the system's own picker asks which screen or window to share
 //! (the ScreenCast portal) and frames arrive over PipeWire; stopping closes
 //! the portal session, so the desktop's "being shared" indicator goes away.
-//! Elsewhere (X11, Windows, macOS) the main screen is captured a few times a
-//! second.
+//! Elsewhere (X11, Windows, macOS) the person picks a screen in the app when
+//! there's more than one, and it is captured a few times a second.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,16 +37,15 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Start capturing. This may show the system's picker and wait for the
+    /// Start capturing `screen` (from [`screens`]), or the main one. On
+    /// Wayland this shows the system's picker instead and waits for the
     /// person, so call it away from the interface thread.
-    pub fn start() -> Result<Self, Failure> {
+    pub fn start(screen: Option<u32>) -> Result<Self, Failure> {
         #[cfg(target_os = "linux")]
-        if std::env::var_os("WAYLAND_DISPLAY").is_some()
-            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland")
-        {
+        if system_picker() {
             return wayland::start();
         }
-        poll()
+        poll(screen)
     }
 
     /// Takes the newest picture, if there's one since last time.
@@ -62,12 +61,57 @@ impl Drop for Capture {
     }
 }
 
-/// Take pictures of the main screen on a timer.
-fn poll() -> Result<Capture, Failure> {
+/// Whether the desktop asks what to share itself (Wayland's portal).
+pub fn system_picker() -> bool {
+    cfg!(target_os = "linux")
+        && (std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland"))
+}
+
+/// A screen that could be shared, with a small picture of it.
+pub struct ScreenChoice {
+    pub id: u32,
+    pub name: String,
+    pub size: (u32, u32),
+    pub main: bool,
+    pub preview: Option<RgbaImage>,
+}
+
+/// The screens to choose from, main screen first.
+pub fn screens() -> Vec<ScreenChoice> {
+    let mut screens: Vec<ScreenChoice> = xcap::Monitor::all()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|monitor| {
+            let preview = monitor.capture_image().ok().map(|picture| {
+                let height = (picture.height() * 320 / picture.width().max(1)).max(1);
+                image::imageops::thumbnail(&picture, 320, height)
+            });
+            Some(ScreenChoice {
+                id: monitor.id().ok()?,
+                // Numbered below: names like "eDP-1" or "\\.\DISPLAY1"
+                // mean little to most people.
+                name: String::new(),
+                size: (monitor.width().ok()?, monitor.height().ok()?),
+                main: monitor.is_primary().unwrap_or(false),
+                preview,
+            })
+        })
+        .collect();
+    screens.sort_by_key(|s| !s.main);
+    for (index, screen) in screens.iter_mut().enumerate() {
+        screen.name = format!("Screen {}", index + 1);
+    }
+    screens
+}
+
+/// Take pictures of a screen on a timer.
+fn poll(screen: Option<u32>) -> Result<Capture, Failure> {
     let monitors = xcap::Monitor::all().map_err(|e| Failure::Problem(e.to_string()))?;
     let monitor = monitors
         .iter()
-        .find(|m| m.is_primary().unwrap_or(false))
+        .find(|m| screen.is_some() && m.id().ok() == screen)
+        .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
         .or(monitors.first())
         .cloned()
         .ok_or_else(|| Failure::Problem("No screen found to share.".into()))?;
