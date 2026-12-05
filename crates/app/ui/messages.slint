@@ -77,11 +77,14 @@ export component ChannelIntro inherits VerticalLayout {
         font-size: Type.hero;
         font-weight: 800;
         wrap: word-wrap;
+        // A word wider than the view breaks rather than running off it.
+        min-width: 0px;
     }
     Text {
         text: AppState.channel-direct ? "This is the start of your private conversation. Only the people in it can read it." : AppState.channel-topic != "" ? AppState.channel-topic : "This is the start of the channel. Say hi!";
         color: Palette.muted;
         wrap: word-wrap;
+        min-width: 0px;
     }
 }
 
@@ -340,6 +343,9 @@ export component MessageRow inherits VerticalLayout {
                         font-size: 40px;
                     }
                     if root.item.has-body && !root.item.jumbo: Rectangle {
+                        // Long words and links break anywhere rather than
+                        // widen the row past the edge.
+                        min-width: 0px;
                         content := StyledText {
                             width: 100%;
                             text: root.item.body;
