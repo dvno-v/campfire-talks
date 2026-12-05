@@ -32,6 +32,9 @@ const QUALITY: u8 = 70;
 const ROLL_FRAMES: usize = 50;
 /// Pieces of tiles from frames older than this many are given up.
 const KEEP_FRAMES: u32 = 4;
+/// Bytes held for unfinished tiles, at most: a whole screen of the least
+/// compressible tiles is about 10 MB.
+const MAX_HELD: usize = 16 * 1024 * 1024;
 
 /// Scale an RGBA screenshot to fit the size limits, keeping its shape.
 pub fn fit(width: u32, height: u32, rgba: Vec<u8>) -> Option<RgbaImage> {
@@ -331,14 +334,20 @@ fn tile_differs(a: &RgbaImage, b: &RgbaImage, x: u32, y: u32, w: u32, h: u32) ->
     })
 }
 
-/// A tile's pieces so far, by frame and tile position.
-type Partial = HashMap<(u32, u16, u16), Vec<Option<Vec<u8>>>>;
+/// A tile's pieces so far.
+struct Partial {
+    pieces: Vec<Option<Vec<u8>>>,
+    bytes: usize,
+}
 
 /// Rebuilds a shared screen from pieces as they arrive.
 #[derive(Default)]
 pub struct Decoder {
     canvas: Option<RgbaImage>,
-    partial: Partial,
+    /// Unfinished tiles by frame and tile position.
+    partial: HashMap<(u32, u16, u16), Partial>,
+    /// Bytes held in `partial`.
+    held: usize,
     newest: u32,
 }
 
@@ -367,29 +376,42 @@ impl Decoder {
         }
         if frame > self.newest || self.newest - frame > u32::MAX / 2 {
             self.newest = frame;
+            self.drop_tiles(|f| frame.wrapping_sub(f) < KEEP_FRAMES);
         }
-        let newest = self.newest;
-        self.partial
-            .retain(|(f, _, _), _| newest.wrapping_sub(*f) < KEEP_FRAMES);
-        let slots = self
+        if self.newest.wrapping_sub(frame) >= KEEP_FRAMES {
+            return false;
+        }
+        let body = &piece[HEADER..];
+        if self.held + body.len() > MAX_HELD {
+            // A sharer sending pieces of more than a screen's worth of
+            // tiles: give up on older frames' first, then on this piece.
+            self.drop_tiles(|f| f == frame);
+            if self.held + body.len() > MAX_HELD {
+                return false;
+            }
+        }
+        let tile = self
             .partial
             .entry((frame, tx, ty))
-            .or_insert_with(|| vec![None; count]);
-        if slots.len() != count {
+            .or_insert_with(|| Partial {
+                pieces: vec![None; count],
+                bytes: 0,
+            });
+        if tile.pieces.len() != count {
             return false;
         }
-        slots[index] = Some(piece[HEADER..].to_vec());
-        if slots.iter().any(Option::is_none) {
+        if let Some(old) = tile.pieces[index].replace(body.to_vec()) {
+            tile.bytes -= old.len();
+            self.held -= old.len();
+        }
+        tile.bytes += body.len();
+        self.held += body.len();
+        if tile.pieces.iter().any(Option::is_none) {
             return false;
         }
-        let bytes: Vec<u8> = self
-            .partial
-            .remove(&(frame, tx, ty))
-            .expect("just filled")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect();
+        let tile = self.partial.remove(&(frame, tx, ty)).expect("just filled");
+        self.held -= tile.bytes;
+        let bytes: Vec<u8> = tile.pieces.into_iter().flatten().flatten().collect();
         let (x, y) = (u32::from(tx) * TILE, u32::from(ty) * TILE);
         let Some(tile) = decode_tile(format, &bytes, TILE.min(width - x), TILE.min(height - y))
         else {
@@ -405,6 +427,19 @@ impl Decoder {
         };
         image::imageops::replace(canvas, &tile, i64::from(x), i64::from(y));
         true
+    }
+
+    /// Keep only unfinished tiles of frames that `keep`.
+    fn drop_tiles(&mut self, keep: impl Fn(u32) -> bool) {
+        let mut freed = 0;
+        self.partial.retain(|(f, _, _), tile| {
+            let kept = keep(*f);
+            if !kept {
+                freed += tile.bytes;
+            }
+            kept
+        });
+        self.held -= freed;
     }
 
     pub fn picture(&self) -> Option<&RgbaImage> {
@@ -497,6 +532,43 @@ mod tests {
         piece[4..6].copy_from_slice(&9999u16.to_be_bytes());
         assert!(!decoder.push(&piece), "too large");
         assert!(decoder.picture().is_none());
+    }
+
+    #[test]
+    fn unfinished_tiles_cant_fill_memory() {
+        let mut decoder = Decoder::default();
+        // A sharer sending pieces of tiles it never finishes.
+        let mut piece = vec![7u8; HEADER + PIECE];
+        piece[..4].copy_from_slice(&0u32.to_be_bytes());
+        piece[4..6].copy_from_slice(&1920u16.to_be_bytes());
+        piece[6..8].copy_from_slice(&1200u16.to_be_bytes());
+        piece[13] = 255;
+        piece[14] = QOI;
+        'flood: for tx in 0..30u16 {
+            for ty in 0..19u16 {
+                for index in 0..254u8 {
+                    piece[8..10].copy_from_slice(&tx.to_be_bytes());
+                    piece[10..12].copy_from_slice(&ty.to_be_bytes());
+                    piece[12] = index;
+                    decoder.push(&piece);
+                    if decoder.held + PIECE > MAX_HELD {
+                        break 'flood;
+                    }
+                }
+            }
+        }
+        decoder.push(&piece);
+        assert!(decoder.held <= MAX_HELD);
+        assert!(decoder.held + PIECE > MAX_HELD, "it filled up");
+        // A real picture after it still gets through, at the cost of the
+        // unfinished tiles.
+        let mut encoder = Encoder::new();
+        encoder.encode(&screen(1));
+        for piece in encoder.encode(&screen(2)) {
+            decoder.push(&piece);
+        }
+        assert_eq!(decoder.picture().unwrap().dimensions(), (300, 200));
+        assert!(decoder.held < MAX_HELD / 2);
     }
 
     #[test]

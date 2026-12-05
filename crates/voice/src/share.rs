@@ -6,8 +6,8 @@
 //! upload. A share can carry the computer's sound too ([`SoundSharer`]),
 //! which the call's audio engine plays for those watching.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,6 +31,14 @@ const HISTORY: usize = 64;
 const HISTORY_BYTES: usize = 16 * 1024 * 1024;
 /// A piece goes again at most this often, however many viewers ask.
 const RESEND_EVERY: Duration = Duration::from_millis(50);
+/// Viewers' requests waiting for a sharer, at most; more are dropped.
+const REQUESTS_QUEUED: usize = 64;
+/// One viewer may ask for a whole picture at most this often.
+const REFRESH_EVERY: Duration = Duration::from_millis(250);
+/// Forwarded datagrams waiting to be decoded, at most: about a second of
+/// 1080p video. A watcher that falls further behind drops what comes, and
+/// asks for what it then misses, rather than falling behind for good.
+const WATCH_QUEUE: usize = 1024;
 
 /// How a screen is shared, chosen by the sharer for each share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -221,10 +229,11 @@ impl Sharer {
     }
 
     /// The datagrams to send again for a viewer missing some of video
-    /// picture `number`: the pieces listed, or all of them when none are.
-    /// Each goes under a new sequence number. Pieces too old to have kept,
-    /// or sent again just now for someone else, are left out.
-    pub fn resend(&mut self, number: u32, pieces: &[u16]) -> Vec<Vec<u8>> {
+    /// picture `number`: the pieces listed, or all of them when none are,
+    /// but at most `limit`. Each goes under a new sequence number. Pieces
+    /// too old to have kept, or sent again just now for someone else, are
+    /// left out.
+    pub fn resend(&mut self, number: u32, pieces: &[u16], limit: usize) -> Vec<Vec<u8>> {
         let now = Instant::now();
         let Some(sent) = self.history.iter_mut().find(|s| s.number == number) else {
             return Vec::new();
@@ -236,6 +245,9 @@ impl Sharer {
         };
         let mut chosen = Vec::new();
         for index in wanted {
+            if chosen.len() >= limit {
+                break;
+            }
             let Some(resent) = sent.resent.get_mut(index) else {
                 continue;
             };
@@ -408,8 +420,9 @@ impl Viewer {
         }
     }
 
-    pub fn add_key(&mut self, slot: u16, key: MediaKey) {
-        self.keys.add(slot, key);
+    /// Accept a sharer's key; false if refused (see [`Keyring::add`]).
+    pub fn add_key(&mut self, slot: u16, key: MediaKey) -> bool {
+        self.keys.add(slot, key)
     }
 
     pub fn forget(&mut self, slot: u16) {
@@ -448,10 +461,22 @@ impl Viewer {
         let video = kind == media::SCREEN_VIDEO;
         let switched = video != self.is_video;
         self.is_video = video;
+        // The pieces come from someone else's device: a decoder bug that
+        // panics on a malformed one costs the picture so far, not the call.
         let changed = if video {
-            self.video.push(&piece)
+            let decoder = &mut self.video;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder.push(&piece)))
+                .unwrap_or_else(|_| {
+                    self.video = VideoDecoder::default();
+                    false
+                })
         } else {
-            self.tiles.push(&piece)
+            let decoder = &mut self.tiles;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder.push(&piece)))
+                .unwrap_or_else(|_| {
+                    self.tiles = Decoder::default();
+                    false
+                })
         };
         changed || (switched && self.picture().is_some())
     }
@@ -530,15 +555,151 @@ impl Pace {
     }
 }
 
+/// Changes for a running share, from this device.
 pub enum ShareControl {
     SetKey(MediaKey),
-    /// A viewer wants the whole picture.
-    Refresh,
-    /// A viewer is missing pieces of a video picture: its number, and which
-    /// pieces (none: all).
-    Resend(u32, Vec<u16>),
     /// How many are watching; with nobody, nothing is sent.
     Watchers(u16),
+}
+
+/// What a viewer asks of a share, passed on by the server.
+pub enum ViewerRequest {
+    /// The whole picture.
+    Refresh,
+    /// Pieces of a video picture: its number, and which pieces (none: all).
+    Resend(u32, Vec<u16>),
+}
+
+enum Message {
+    Control(ShareControl),
+    /// A request and the slot of the viewer it came from.
+    Request(u16, ViewerRequest),
+}
+
+/// Where to send a running share its controls and viewers' requests.
+#[derive(Clone)]
+pub struct ShareHandle {
+    messages: mpsc::Sender<Message>,
+    /// Requests sent and not yet taken up.
+    queued: Arc<AtomicUsize>,
+}
+
+impl ShareHandle {
+    pub fn control(&self, control: ShareControl) {
+        let _ = self.messages.send(Message::Control(control));
+    }
+
+    /// Pass on a viewer's request, unless too many are waiting already:
+    /// requests come from other people, who mustn't be able to bury the
+    /// share under them.
+    pub fn request(&self, from: u16, request: ViewerRequest) -> bool {
+        if self.queued.fetch_add(1, Ordering::AcqRel) >= REQUESTS_QUEUED {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        if self.messages.send(Message::Request(from, request)).is_err() {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+}
+
+/// A token bucket counting pieces: `rate` a second, at most a second's worth.
+struct Bucket {
+    rate: f64,
+    tokens: f64,
+    last: Instant,
+}
+
+impl Bucket {
+    fn new(rate: f64, now: Instant) -> Self {
+        Self {
+            rate,
+            tokens: rate,
+            last: now,
+        }
+    }
+
+    fn available(&mut self, now: Instant) -> f64 {
+        self.tokens =
+            (self.tokens + now.duration_since(self.last).as_secs_f64() * self.rate).min(self.rate);
+        self.last = now;
+        self.tokens
+    }
+}
+
+/// What one viewer may still ask of a share.
+struct Asker {
+    pieces: Bucket,
+    refreshed: Option<Instant>,
+}
+
+/// How much a share sends again at viewers' request: each viewer gets a
+/// quarter of the share's rate, and all of them together half, so asking
+/// can't crowd out new pictures.
+struct Allowances {
+    /// Pieces a second for one viewer.
+    each: f64,
+    askers: HashMap<u16, Asker>,
+    all: Bucket,
+}
+
+/// Viewers' allowances kept before forgetting those that are full again.
+const ASKERS_KEPT: usize = 32;
+
+impl Allowances {
+    fn new(quality: Quality) -> Self {
+        let each = (f64::from(quality.send_rate()) / crate::video::PIECE as f64 / 4.0).max(1.0);
+        Self {
+            each,
+            askers: HashMap::new(),
+            all: Bucket::new(each * 2.0, Instant::now()),
+        }
+    }
+
+    fn asker(&mut self, from: u16, now: Instant) -> &mut Asker {
+        if self.askers.len() > ASKERS_KEPT {
+            self.askers.retain(|_, asker| {
+                asker.pieces.available(now) < asker.pieces.rate
+                    || asker
+                        .refreshed
+                        .is_some_and(|at| now.duration_since(at) < REFRESH_EVERY)
+            });
+        }
+        let each = self.each;
+        self.askers.entry(from).or_insert_with(|| Asker {
+            pieces: Bucket::new(each, now),
+            refreshed: None,
+        })
+    }
+
+    /// How many pieces `from` may have sent again now.
+    fn pieces(&mut self, from: u16, now: Instant) -> usize {
+        let all = self.all.available(now);
+        let own = self.asker(from, now).pieces.available(now);
+        own.min(all).max(0.0) as usize
+    }
+
+    fn spend(&mut self, from: u16, pieces: usize) {
+        if let Some(asker) = self.askers.get_mut(&from) {
+            asker.pieces.tokens -= pieces as f64;
+        }
+        self.all.tokens -= pieces as f64;
+    }
+
+    /// Whether `from` may have the whole picture sent now.
+    fn refresh(&mut self, from: u16, now: Instant) -> bool {
+        let asker = self.asker(from, now);
+        if asker
+            .refreshed
+            .is_some_and(|at| now.duration_since(at) < REFRESH_EVERY)
+        {
+            return false;
+        }
+        asker.refreshed = Some(now);
+        true
+    }
 }
 
 /// Where a share's sound comes from: each call returns what was captured
@@ -590,7 +751,7 @@ fn sound_thread(
 
 /// A screen share running on its own thread.
 pub struct Sharing {
-    controls: mpsc::Sender<ShareControl>,
+    handle: ShareHandle,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     sound: Option<JoinHandle<()>>,
@@ -606,7 +767,11 @@ impl Sharing {
         sound: Option<(SoundSharer, SoundSource)>,
         send: impl Fn(Vec<u8>) + Send + Sync + 'static,
     ) -> Self {
-        let (controls, receiver) = mpsc::channel();
+        let (messages, receiver) = mpsc::channel();
+        let handle = ShareHandle {
+            messages,
+            queued: Arc::default(),
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let send: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(send);
         let (sound, sound_controls) = match sound {
@@ -620,11 +785,13 @@ impl Sharing {
         };
         let worker = {
             let stop = stop.clone();
+            let queued = handle.queued.clone();
             std::thread::Builder::new()
                 .name("campfire-share".into())
                 .spawn(move || {
                     let interval = sharer.quality().interval();
                     let mut pace = Pace::new(sharer.quality().send_rate());
+                    let mut allowances = Allowances::new(sharer.quality());
                     let mut last: Option<RgbaImage> = None;
                     // Until told otherwise, assume someone is watching.
                     let mut watched = true;
@@ -643,23 +810,36 @@ impl Sharing {
                         }
                         true
                     };
-                    let handle = |control: ShareControl,
+                    let handle = |message: Message,
                                   sharer: &mut Sharer,
                                   watched: &mut bool,
-                                  pace: &mut Pace|
+                                  pace: &mut Pace,
+                                  allowances: &mut Allowances|
                      -> bool {
-                        match control {
-                            ShareControl::SetKey(key) => {
+                        let now = Instant::now();
+                        match message {
+                            Message::Control(ShareControl::SetKey(key)) => {
                                 tell_sound(SoundControl::SetKey(key.clone()));
                                 sharer.set_key(key);
                             }
-                            ShareControl::Refresh => sharer.refresh(),
-                            ShareControl::Resend(number, pieces) => {
-                                if *watched {
-                                    return send_paced(sharer.resend(number, &pieces), pace);
+                            Message::Request(from, request) => {
+                                queued.fetch_sub(1, Ordering::AcqRel);
+                                match request {
+                                    ViewerRequest::Refresh => {
+                                        if allowances.refresh(from, now) {
+                                            sharer.refresh();
+                                        }
+                                    }
+                                    ViewerRequest::Resend(number, pieces) if *watched => {
+                                        let limit = allowances.pieces(from, now);
+                                        let again = sharer.resend(number, &pieces, limit);
+                                        allowances.spend(from, again.len());
+                                        return send_paced(again, pace);
+                                    }
+                                    ViewerRequest::Resend(..) => {}
                                 }
                             }
-                            ShareControl::Watchers(count) => {
+                            Message::Control(ShareControl::Watchers(count)) => {
                                 if count > 0 && !*watched {
                                     sharer.refresh();
                                 }
@@ -677,8 +857,14 @@ impl Sharing {
                         loop {
                             let wait = due.saturating_duration_since(Instant::now());
                             match receiver.recv_timeout(wait) {
-                                Ok(control) => {
-                                    if !handle(control, &mut sharer, &mut watched, &mut pace) {
+                                Ok(message) => {
+                                    if !handle(
+                                        message,
+                                        &mut sharer,
+                                        &mut watched,
+                                        &mut pace,
+                                        &mut allowances,
+                                    ) {
                                         return;
                                     }
                                 }
@@ -716,7 +902,7 @@ impl Sharing {
                 .ok()
         };
         Self {
-            controls,
+            handle,
             stop,
             worker,
             sound,
@@ -724,11 +910,12 @@ impl Sharing {
     }
 
     pub fn control(&self, control: ShareControl) {
-        let _ = self.controls.send(control);
+        self.handle.control(control);
     }
 
-    pub fn controls(&self) -> mpsc::Sender<ShareControl> {
-        self.controls.clone()
+    /// A handle for controls and viewers' requests from other threads.
+    pub fn handle(&self) -> ShareHandle {
+        self.handle.clone()
     }
 }
 
@@ -745,7 +932,6 @@ impl Drop for Sharing {
 }
 
 pub enum WatchControl {
-    Datagram(Vec<u8>),
     AddKey(u16, MediaKey),
     Forget(u16),
     Watch(Option<u16>),
@@ -762,6 +948,7 @@ struct Latest {
 /// Watching screens, decoded on their own thread.
 pub struct Watching {
     controls: mpsc::Sender<WatchControl>,
+    datagrams: mpsc::SyncSender<Vec<u8>>,
     latest: Arc<Mutex<Latest>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -771,6 +958,7 @@ impl Watching {
     /// `ask` sends a keyframe request to the screen being watched.
     pub fn start(channel: ChannelId, ask: impl Fn(Vec<u8>) + Send + 'static) -> Self {
         let (controls, receiver) = mpsc::channel::<WatchControl>();
+        let (datagrams, arriving) = mpsc::sync_channel::<Vec<u8>>(WATCH_QUEUE);
         let latest = Arc::new(Mutex::new(Latest::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = {
@@ -785,28 +973,31 @@ impl Watching {
                     let mut published = Instant::now();
                     let mut ask_now = false;
                     while !stop.load(Ordering::Relaxed) {
-                        let control = match receiver.recv_timeout(Duration::from_millis(20)) {
-                            Ok(control) => Some(control),
-                            Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        while let Ok(control) = receiver.try_recv() {
+                            match control {
+                                WatchControl::AddKey(slot, key) => {
+                                    viewer.add_key(slot, key);
+                                }
+                                WatchControl::Forget(slot) => viewer.forget(slot),
+                                WatchControl::Watch(slot) => {
+                                    viewer.watch(slot);
+                                    watching = slot;
+                                    changed = true;
+                                    // The app asks once the server passes
+                                    // the screen on; ask again if nothing
+                                    // comes.
+                                    asked = Instant::now();
+                                }
+                            }
+                        }
+                        let quiet = match arriving.recv_timeout(Duration::from_millis(20)) {
+                            Ok(datagram) => {
+                                changed |= viewer.receive(&datagram);
+                                false
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => true,
                             Err(mpsc::RecvTimeoutError::Disconnected) => return,
                         };
-                        let quiet = control.is_none();
-                        match control {
-                            Some(WatchControl::Datagram(datagram)) => {
-                                changed |= viewer.receive(&datagram);
-                            }
-                            Some(WatchControl::AddKey(slot, key)) => viewer.add_key(slot, key),
-                            Some(WatchControl::Forget(slot)) => viewer.forget(slot),
-                            Some(WatchControl::Watch(slot)) => {
-                                viewer.watch(slot);
-                                watching = slot;
-                                changed = true;
-                                // The app asks once the server passes the
-                                // screen on; ask again if nothing comes.
-                                asked = Instant::now();
-                            }
-                            None => {}
-                        }
                         // Ask for missing pieces again; failing that, for a
                         // whole picture, and keep asking until one arrives.
                         if quiet {
@@ -847,6 +1038,7 @@ impl Watching {
         };
         Self {
             controls,
+            datagrams,
             latest,
             stop,
             worker,
@@ -857,8 +1049,10 @@ impl Watching {
         let _ = self.controls.send(control);
     }
 
-    pub fn controls(&self) -> mpsc::Sender<WatchControl> {
-        self.controls.clone()
+    /// Where forwarded screen datagrams go. The queue is bounded: send with
+    /// `try_send`, and drop what doesn't fit.
+    pub fn datagrams(&self) -> mpsc::SyncSender<Vec<u8>> {
+        self.datagrams.clone()
     }
 
     /// The picture, if it changed since `seen`, with its number.
@@ -1040,7 +1234,7 @@ mod tests {
 
         let mut sharer = Sharer::new(5, 1, key, Arc::default(), Quality::Text).unwrap();
         for datagram in sharer.frame(&screen(7)) {
-            watching.control(WatchControl::Datagram(forwarded(&datagram, 1)));
+            watching.datagrams().send(forwarded(&datagram, 1)).unwrap();
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         let picture = loop {
@@ -1096,10 +1290,10 @@ mod tests {
         assert_eq!(kind, media::RESEND_REQUEST);
         assert_eq!(&payload[..2], &2u16.to_be_bytes());
         let (number, pieces) = parse_resend_request(payload).unwrap();
-        let again = sharer.resend(number, &pieces);
+        let again = sharer.resend(number, &pieces, usize::MAX);
         assert_eq!(again.len(), lost.len(), "the whole picture");
         assert!(
-            sharer.resend(number, &pieces).is_empty(),
+            sharer.resend(number, &pieces, usize::MAX).is_empty(),
             "not twice at once for viewers asking together"
         );
         let before = viewer.picture().cloned();
@@ -1111,7 +1305,11 @@ mod tests {
 
         // A picture too old to have kept can't be sent again; the viewer
         // then gives up on it and asks for a keyframe (see video.rs).
-        assert!(sharer.resend(number.wrapping_sub(1000), &[]).is_empty());
+        assert!(
+            sharer
+                .resend(number.wrapping_sub(1000), &[], usize::MAX)
+                .is_empty()
+        );
     }
 
     #[test]
