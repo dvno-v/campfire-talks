@@ -36,6 +36,20 @@ pub const PASSWORD_MAX: usize = 1024;
 pub const CHANNEL_NAME_MAX: usize = 32;
 pub const MESSAGE_MAX_CHARS: usize = 4000;
 pub const HISTORY_PAGE_MAX: u16 = 100;
+pub const INVITE_MAX_USES: u32 = 100;
+pub const INVITE_TTL_MIN_SECS: u64 = 5 * 60;
+pub const INVITE_TTL_MAX_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// QUIC application close codes the server uses, so a client can explain why
+/// it was disconnected.
+pub mod close {
+    pub const NORMAL: u32 = 0;
+    pub const SERVER_SHUTDOWN: u32 = 1;
+    /// The session was logged out, possibly from another device.
+    pub const SESSION_ENDED: u32 = 2;
+    /// The connection did not authenticate in time.
+    pub const AUTH_TIMEOUT: u32 = 3;
+}
 
 /// SHA-256 of the server certificate's DER encoding.
 pub type Fingerprint = [u8; 32];
@@ -103,7 +117,9 @@ pub enum Request {
     Login { username: String, password: String },
     /// Re-authenticate a new connection with a session token from earlier.
     Resume { token: String },
-    /// End this session everywhere it is used and close the connection.
+    /// End this session. Every other connection using it is closed with
+    /// [`close::SESSION_ENDED`]; this one stays open but unauthenticated and
+    /// cannot log in again.
     Logout,
     Snapshot,
     CreateChannel { name: String },

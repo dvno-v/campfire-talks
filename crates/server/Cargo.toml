@@ -10,10 +10,10 @@ argon2 = "0.6.0"
 base64 = "0.23.1"
 campfire-proto = { version = "0.1.0", path = "../proto" }
 getrandom = "0.4.3"
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
-rcgen = "0.14.11"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 sha2 = "0.11.3"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
