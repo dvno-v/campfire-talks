@@ -211,8 +211,12 @@ impl CodeCheck {
         if round.trouble {
             return out;
         }
-        // Within a round, nobody comes or goes, and keys stay put.
-        if others != round.view {
+        // Within a round, nobody comes or goes, keys stay put, and each slot
+        // is one device.
+        let mut slots: Vec<u16> = self.latest.iter().map(|p| p.slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        if others != round.view || slots.len() != self.latest.len() {
             round.trouble = true;
             return out;
         }
@@ -458,6 +462,14 @@ mod tests {
         let steps = alice.update_at(&list, now);
         apply(&mut list, 0, &steps);
         list[1].public_key = [6; 32];
+        alice.update_at(&list, now);
+        assert_eq!(alice.status(), CodeStatus::Warning);
+        // Or a second device in someone's slot.
+        let mut list = vec![person(0, 1, 3), person(1, 2, 3)];
+        let mut alice = CodeCheck::new(CHANNEL, 0, [1; 32]);
+        let steps = alice.update_at(&list, now);
+        apply(&mut list, 0, &steps);
+        list.push(person(0, 9, 3));
         alice.update_at(&list, now);
         assert_eq!(alice.status(), CodeStatus::Warning);
     }
