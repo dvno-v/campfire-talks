@@ -36,6 +36,11 @@ const TYPING_SHOWN: Duration = Duration::from_secs(6);
 pub const TYPING_EVERY: Duration = Duration::from_secs(3);
 /// Media keys kept while joining a call, at most.
 const EARLY_KEYS_MAX: usize = campfire_client::proto::VOICE_MAX_PARTICIPANTS * 2;
+/// Decoded pictures kept in memory, in bytes, beyond those on screen.
+const PICTURES_KEPT: usize = 256 * 1024 * 1024;
+
+/// Which picture: the server, the image, and whether it's the preview.
+pub type PictureKey = (ServerKey, MediaId, bool);
 
 thread_local! {
     static CONTROLLER: RefCell<Option<Controller>> = const { RefCell::new(None) };
@@ -80,6 +85,9 @@ pub struct Server {
     /// Where the "new" line goes: the last message read when the channel was
     /// opened.
     pub marker: HashMap<ChannelId, MessageId>,
+    /// Counts connections (and resyncs), so answers to requests made on an
+    /// earlier one can be told apart.
+    pub generation: u64,
 }
 
 impl Server {
@@ -162,7 +170,13 @@ pub enum DraftState {
     Failed,
 }
 
+/// An image added to the message being written.
 pub struct DraftPicture {
+    /// Tells this draft apart when its upload finishes.
+    pub id: u64,
+    /// The conversation it was added in; uploads belong to one server.
+    pub key: ServerKey,
+    pub channel: ChannelId,
     pub name: String,
     pub preview: Image,
     pub state: DraftState,
@@ -174,6 +188,21 @@ pub enum MediaState {
     Still(Image),
     Animated(Rc<Vec<(Image, Duration)>>),
     Failed,
+}
+
+impl MediaState {
+    /// Roughly how much memory the pixels take.
+    pub fn bytes(&self) -> usize {
+        let size = |image: &Image| {
+            let size = image.size();
+            size.width as usize * size.height as usize * 4
+        };
+        match self {
+            MediaState::Still(image) => size(image),
+            MediaState::Animated(frames) => frames.iter().map(|(image, _)| size(image)).sum(),
+            MediaState::Loading | MediaState::Failed => 0,
+        }
+    }
 }
 
 /// A GIF playing in the open conversation.
@@ -278,10 +307,11 @@ pub struct Controller {
     pub replying: Option<MessageId>,
     pub editing: Option<MessageId>,
     pub drafts: Vec<DraftPicture>,
+    pub next_draft: u64,
     pub draft_texts: HashMap<(ServerKey, ChannelId), String>,
     pub last_typing: Option<Instant>,
     // Pictures.
-    pub media: HashMap<(ServerKey, MediaId, bool), MediaState>,
+    pub media: media::Cache<PictureKey, MediaState>,
     pub rows: HashMap<MessageId, Row>,
     pub shown: Vec<(MessageId, u64)>,
     pub rows_for: Option<(ServerKey, ChannelId)>,
@@ -336,9 +366,10 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
         replying: None,
         editing: None,
         drafts: Vec::new(),
+        next_draft: 1,
         draft_texts: HashMap::new(),
         last_typing: None,
-        media: HashMap::new(),
+        media: media::Cache::new(PICTURES_KEPT),
         rows: HashMap::new(),
         shown: Vec::new(),
         rows_for: None,
@@ -527,6 +558,7 @@ impl Controller {
             logged_out,
             typing: HashMap::new(),
             marker: HashMap::new(),
+            generation: 0,
         });
         key
     }
@@ -654,6 +686,7 @@ impl Controller {
             _ => false,
         };
         // Anything could have happened while disconnected: start over.
+        server.generation += 1;
         server.messages.clear();
         server.complete.clear();
         server.loading.clear();
@@ -674,6 +707,11 @@ impl Controller {
         if is_current {
             self.rows.clear();
         }
+        // Pictures that failed or were loading over the old connection get
+        // another try.
+        self.media.retain(|(server, ..), state| {
+            *server != key || !matches!(state, MediaState::Failed | MediaState::Loading)
+        });
         if let Some(channel) = channel {
             self.open_marker(key, channel);
             self.request_history(key, channel, None);
@@ -1133,14 +1171,17 @@ impl Controller {
         if let Some(state) = self.media.get(&cache) {
             return state.clone();
         }
-        let Some(client) = self.server(key).and_then(|s| s.client.clone()) else {
+        let Some((client, generation)) = self
+            .server(key)
+            .and_then(|s| Some((s.client.clone()?, s.generation)))
+        else {
             return MediaState::Loading;
         };
-        self.media.insert(cache, MediaState::Loading);
+        self.media.insert(cache, MediaState::Loading, 0);
         let id = attachment.id;
         self.spawn(async move {
             let decoded = match client.download(id, thumbnail).await {
-                Ok(bytes) => tokio::task::spawn_blocking(move || {
+                Ok(bytes) => media::in_background(move || {
                     if thumbnail {
                         media::decode_still(&bytes, None).map(Decoded::Still)
                     } else {
@@ -1148,7 +1189,6 @@ impl Controller {
                     }
                 })
                 .await
-                .ok()
                 .flatten(),
                 Err(_) => None,
             };
@@ -1163,15 +1203,31 @@ impl Controller {
                     )),
                     None => MediaState::Failed,
                 };
-                c.media.insert(cache, state);
+                c.store_picture(cache, generation, state);
             }
         });
         MediaState::Loading
     }
 
+    /// Keep a downloaded picture. A failure on an older connection says
+    /// nothing about the current one, which may be fetching it again.
+    fn store_picture(&mut self, cache: PictureKey, generation: u64, state: MediaState) {
+        let current = self
+            .server(cache.0)
+            .is_some_and(|server| server.generation == generation);
+        if matches!(state, MediaState::Failed) && !current {
+            return;
+        }
+        let bytes = state.bytes();
+        self.media.insert(cache, state, bytes);
+    }
+
     pub fn load_gif_thumbnails(&mut self) {
         let Some(key) = self.current else { return };
-        let Some(client) = self.server(key).and_then(|s| s.client.clone()) else {
+        let Some((client, generation)) = self
+            .server(key)
+            .and_then(|s| Some((s.client.clone()?, s.generation)))
+        else {
             return;
         };
         let wanted: Vec<Attachment> = self.gifs.iter().map(|gif| gif.media.clone()).collect();
@@ -1180,25 +1236,22 @@ impl Controller {
             if self.media.contains_key(&cache) {
                 continue;
             }
-            self.media.insert(cache, MediaState::Loading);
+            self.media.insert(cache, MediaState::Loading, 0);
             let client = client.clone();
             self.spawn(async move {
                 let pixels = match client.download(attachment.id, true).await {
                     Ok(bytes) => {
-                        tokio::task::spawn_blocking(move || media::decode_still(&bytes, Some(240)))
+                        media::in_background(move || media::decode_still(&bytes, Some(240)))
                             .await
-                            .ok()
                             .flatten()
                     }
                     Err(_) => None,
                 };
                 move |c: &mut Controller| {
-                    c.media.insert(
-                        cache,
-                        pixels.map_or(MediaState::Failed, |pixels| {
-                            MediaState::Still(Image::from_rgba8(pixels))
-                        }),
-                    );
+                    let state = pixels.map_or(MediaState::Failed, |pixels| {
+                        MediaState::Still(Image::from_rgba8(pixels))
+                    });
+                    c.store_picture(cache, generation, state);
                 }
             });
         }

@@ -170,6 +170,8 @@ impl Controller {
     pub fn render(&mut self) {
         let ui = self.ui();
         let state = ui.global::<AppState>();
+        // Pictures this pass draws stay in memory.
+        self.media.next_pass();
 
         let servers: Vec<ServerItem> = self
             .servers

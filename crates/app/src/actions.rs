@@ -766,9 +766,11 @@ impl Controller {
             self.notice("Wait a moment: images are still uploading.");
             return;
         }
+        let here = self.current;
         let attachments: Vec<i64> = self
             .drafts
             .iter()
+            .filter(|d| Some(d.key) == here && d.channel == channel)
             .filter_map(|d| match &d.state {
                 DraftState::Ready(attachment) => Some(attachment.id),
                 _ => None,
@@ -817,16 +819,22 @@ impl Controller {
         if for_library {
             self.overlay("");
         }
+        let key = self.current;
         self.spawn(async move {
             let picked = platform::pick_image(for_library).await;
             move |c: &mut Controller| {
-                if let Some(picked) = picked {
-                    c.upload(client, picked.name, picked.bytes, for_library);
+                let Some(picked) = picked else { return };
+                // The upload goes to the server the picker was opened for.
+                if c.current != key {
+                    c.notice("The image wasn't added: you switched servers.");
+                    return;
                 }
+                c.upload(client, picked.name, picked.bytes, for_library);
             }
         });
     }
 
+    /// Paste an image from the clipboard, if it holds one.
     fn paste_image(&mut self) -> bool {
         let Some((width, height, rgba)) = platform::paste_image() else {
             return false;
@@ -834,27 +842,55 @@ impl Controller {
         let Some(client) = self.client() else {
             return false;
         };
-        let Some(png) = media::encode_png(width, height, rgba) else {
-            return false;
-        };
-        self.upload(client, "pasted image.png".into(), png, false);
-        self.render();
+        self.spawn(async move {
+            let png = media::in_background(move || media::encode_png(width, height, rgba))
+                .await
+                .flatten();
+            move |c: &mut Controller| match png {
+                Some(png) => c.upload(client, "pasted image.png".into(), png, false),
+                None => c.notice("Couldn't paste that image."),
+            }
+        });
         true
     }
 
+    /// Make a preview of a picked image, then upload it.
     fn upload(&mut self, client: Arc<Client>, name: String, bytes: Vec<u8>, for_library: bool) {
         if bytes.len() as u64 > campfire_client::proto::UPLOAD_MAX_BYTES {
             self.notice("That file is too big; images can be at most 16 MB.");
             return;
         }
-        let preview = media::decode_still(&bytes, Some(160));
-        let Some(preview) = preview else {
-            self.notice(
-                "That doesn't look like an image Campfire can share (PNG, JPEG, GIF, or WebP).",
-            );
-            return;
-        };
-        let preview = Image::from_rgba8(preview);
+        let Some(key) = self.current else { return };
+        self.spawn(async move {
+            let decoded = media::in_background(move || {
+                let preview = media::decode_still(&bytes, Some(160));
+                (bytes, preview)
+            })
+            .await;
+            move |c: &mut Controller| {
+                let Some((bytes, Some(preview))) = decoded else {
+                    c.notice(
+                        "That doesn't look like an image Campfire can share (PNG, JPEG, GIF, or WebP).",
+                    );
+                    return;
+                };
+                if c.current != Some(key) {
+                    c.notice("The image wasn't added: you switched servers.");
+                    return;
+                }
+                c.start_upload(client, name, bytes, Image::from_rgba8(preview), for_library);
+            }
+        });
+    }
+
+    fn start_upload(
+        &mut self,
+        client: Arc<Client>,
+        name: String,
+        bytes: Vec<u8>,
+        preview: Image,
+        for_library: bool,
+    ) {
         if for_library {
             let ui = self.ui();
             let state = ui.global::<AppState>();
@@ -882,8 +918,16 @@ impl Controller {
             });
             return;
         }
-        let slot = self.drafts.len();
+        let (Some(key), Some(channel)) = (self.current, self.current().and_then(|s| s.channel))
+        else {
+            return;
+        };
+        let id = self.next_draft;
+        self.next_draft += 1;
         self.drafts.push(DraftPicture {
+            id,
+            key,
+            channel,
             name: name.clone(),
             preview,
             state: DraftState::Uploading,
@@ -891,7 +935,8 @@ impl Controller {
         self.spawn(async move {
             let result = client.upload(&name, &bytes).await;
             move |c: &mut Controller| {
-                let Some(draft) = c.drafts.get_mut(slot) else {
+                // Removed, sent, or left behind in another conversation.
+                let Some(draft) = c.drafts.iter_mut().find(|d| d.id == id) else {
                     return;
                 };
                 match result {
@@ -1023,15 +1068,20 @@ impl Controller {
         state.set_viewer_image(preview);
         state.set_overlay("image".into());
         self.viewing = Some((key, attachment.clone()));
+        let id = attachment.id;
         call!(
             self,
-            |client| client.download(attachment.id, false),
-            |c, result| {
-                if let Ok(bytes) = result
-                    && let Some(pixels) = media::decode_still(&bytes, Some(4096))
+            |client| async move {
+                let bytes = client.download(id, false).await.ok()?;
+                media::in_background(move || media::decode_still(&bytes, Some(4096)))
+                    .await
+                    .flatten()
+            },
+            |c, pixels| {
+                if let Some(pixels) = pixels
                     && c.viewing
                         .as_ref()
-                        .is_some_and(|(_, a)| a.id == attachment.id)
+                        .is_some_and(|(viewed, a)| *viewed == key && a.id == id)
                 {
                     c.ui()
                         .global::<AppState>()
