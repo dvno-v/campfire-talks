@@ -144,9 +144,14 @@ fn poll(screen: Option<u32>) -> Result<Capture, Failure> {
                         let _ = ready.send(Ok(()));
                     }
                     Err(e) => {
-                        let _ = ready.send(Err(Failure::Problem(format!(
-                            "The screen can't be captured: {e}"
-                        ))));
+                        let problem = if cfg!(target_os = "macos") {
+                            "Allow Campfire under System Settings → Privacy & Security → \
+                             Screen Recording, then try again."
+                                .to_string()
+                        } else {
+                            format!("The screen can't be captured: {e}")
+                        };
+                        let _ = ready.send(Err(Failure::Problem(problem)));
                         return;
                     }
                 }
