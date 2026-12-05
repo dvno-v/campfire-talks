@@ -73,8 +73,17 @@ impl Conn {
     ///
     /// Presence is announced before subscribing: the connection's own snapshot
     /// already lists it as online, so it gets no event about itself.
-    pub fn finish_auth(self: &Arc<Self>, session_hash: [u8; 32], user: UserId) {
-        *self.phase() = Phase::Authed { session_hash, user };
+    ///
+    /// Returns false, changing nothing, if the connection ended while the
+    /// login was being checked.
+    pub fn finish_auth(self: &Arc<Self>, session_hash: [u8; 32], user: UserId) -> bool {
+        {
+            let mut phase = self.phase();
+            if !matches!(*phase, Phase::Authenticating) {
+                return false;
+            }
+            *phase = Phase::Authed { session_hash, user };
+        }
         self.state.live().insert(self.id, Arc::downgrade(self));
         self.connection
             .set_max_concurrent_bi_streams(VarInt::from_u32(MAX_STREAMS));
@@ -86,6 +95,7 @@ impl Conn {
             session_hash,
         ));
         tokio::spawn(forward_media(self.clone()));
+        true
     }
 
     pub fn session_hash(&self) -> Option<[u8; 32]> {

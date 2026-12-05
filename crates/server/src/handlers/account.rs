@@ -34,7 +34,9 @@ pub(super) async fn authenticate(
     match attempt.await {
         Ok((token, user)) => {
             let hash = auth::digest(&token);
-            conn.finish_auth(hash, user.id);
+            if !conn.finish_auth(hash, user.id) {
+                return Err(fail(ErrorCode::Unauthenticated, "the connection closed"));
+            }
             // A removal, ban, or logout between saving the session and the
             // line above could not find this connection to close it.
             let current = state
