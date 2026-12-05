@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -32,11 +32,51 @@ pub use campfire_proto as proto;
 pub const DEFAULT_PORT: u16 = 7443;
 const DATABASE_FILE: &str = "campfire.db";
 const MAX_CONNECTIONS: usize = 256;
+/// Open connections from one address, logged in or not; IPv6 addresses count
+/// by their /64 network. Room for a household, or friends sharing a phone
+/// carrier's address, without letting one address take every place.
+const MAX_CONNECTIONS_PER_ADDRESS: usize = 16;
+/// Requests a logged-in connection may have open at once.
+const MAX_STREAMS: u32 = 32;
+/// Requests a connection may have open at once before it logs in.
+const FRESH_STREAMS: u32 = 4;
+/// Largest request before logging in. Login requests are small.
+const FRESH_FRAME_BYTES: usize = 64 * 1024;
+/// Bytes a connection that hasn't logged in may have on their way to the
+/// server, across all its requests.
+const FRESH_RECEIVE_WINDOW: u32 = 256 * 1024;
+/// Uploads one member may be sending at once. Each file is held in memory
+/// until its image has been processed.
+const UPLOADS_PER_MEMBER: usize = 2;
 const EVENT_BUFFER: usize = 1024;
+/// Password logins and registrations per address (IPv6: /64) per minute.
 const AUTH_ATTEMPTS_PER_MINUTE: u32 = 10;
+/// Reconnections with a saved session per address per minute. Session tokens
+/// are 256-bit random values, so this limit is about load, not guessing, and
+/// leaves room for many devices behind one address coming back at once.
+const RESUMES_PER_MINUTE: u32 = 120;
+/// Password checks for one member's account (changing the password or
+/// deleting the account) in [`PASSWORD_CHECK_WINDOW`], so a stolen session
+/// can't be used to guess the password.
+const PASSWORD_CHECKS_PER_WINDOW: u32 = 5;
+const PASSWORD_CHECK_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Passwords hashed or checked at the same time; each takes 19 MiB and a CPU
+/// core for a moment.
+const PASSWORD_JOBS: usize = 2;
 /// Messages one member may send in [`MESSAGE_WINDOW`], across all channels.
 const MESSAGES_PER_WINDOW: u32 = 20;
 const MESSAGE_WINDOW: Duration = Duration::from_secs(10);
+/// Edits, and changes to conversations and the GIF library, one member may
+/// make in [`MESSAGE_WINDOW`]. Each sends an event through the shared event
+/// channel, so without a limit one member could flood it and make every app
+/// start over with a fresh snapshot.
+const EDITS_PER_WINDOW: u32 = 20;
+/// Reactions one member may add or remove in [`MESSAGE_WINDOW`].
+const REACTIONS_PER_WINDOW: u32 = 30;
+/// Read positions and notification choices one member's other devices hear
+/// about in [`MESSAGE_WINDOW`]. Beyond that they are still saved, just not
+/// announced until the next snapshot.
+const READ_MARKERS_PER_WINDOW: u32 = 30;
 /// Images decoded at the same time; each can briefly use a lot of memory.
 const MEDIA_JOBS: usize = 2;
 const MEDIA_DIR: &str = "media";
@@ -90,22 +130,37 @@ pub(crate) enum SessionTarget {
     },
 }
 
-pub(crate) enum Broadcast {
-    Event { event: Event, audience: Audience },
-    EndSessions { target: SessionTarget, code: u32 },
+/// One event and who receives it.
+pub(crate) struct Broadcast {
+    pub event: Event,
+    pub audience: Audience,
 }
 
 pub(crate) struct State {
     pub db: db::Db,
     pub hub: broadcast::Sender<Arc<Broadcast>>,
     pub auth_limiter: auth::RateLimiter<IpAddr>,
+    pub resume_limiter: auth::RateLimiter<IpAddr>,
+    pub password_limiter: auth::RateLimiter<UserId>,
+    pub password_jobs: tokio::sync::Semaphore,
     pub message_limiter: auth::RateLimiter<UserId>,
     pub typing_limiter: auth::RateLimiter<UserId>,
+    pub edit_limiter: auth::RateLimiter<UserId>,
+    pub reaction_limiter: auth::RateLimiter<UserId>,
+    pub read_limiter: auth::RateLimiter<UserId>,
     pub media_dir: PathBuf,
     pub media_jobs: tokio::sync::Semaphore,
     pub calls: calls::Calls,
     next_connection: AtomicU64,
     open_connections: AtomicUsize,
+    /// Open connections per address, from [`address_key`].
+    per_address: Mutex<HashMap<IpAddr, usize>>,
+    /// Each member's upload places, see [`UPLOADS_PER_MEMBER`].
+    upload_slots: Mutex<HashMap<UserId, Arc<tokio::sync::Semaphore>>>,
+    /// Logged-in connections by id, so ending a session closes them directly
+    /// instead of relying on their event streams, which a stalled app might
+    /// never read.
+    live: Mutex<HashMap<u64, Weak<connection::Conn>>>,
     /// Logged-in connection count per member. Memory only, never stored.
     presence: Mutex<HashMap<UserId, usize>>,
 }
@@ -118,9 +173,7 @@ impl State {
 
     pub fn publish_to(&self, audience: Audience, event: Event) {
         // An error only means nobody is connected.
-        let _ = self
-            .hub
-            .send(Arc::new(Broadcast::Event { event, audience }));
+        let _ = self.hub.send(Arc::new(Broadcast { event, audience }));
     }
 
     /// Send an event to everyone who can read `channel`.
@@ -152,10 +205,51 @@ impl State {
         self.next_connection.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Wait for one of the member's upload places; dropping the permit frees
+    /// it.
+    pub async fn upload_slot(
+        &self,
+        user: UserId,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        let slots = self
+            .upload_slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(user)
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(UPLOADS_PER_MEMBER)))
+            .clone();
+        slots.acquire_owned().await
+    }
+
+    pub fn live(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Weak<connection::Conn>>> {
+        self.live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Close every connection logged in with an ended session, taking each
+    /// out of its call. This doesn't depend on the connection reading its
+    /// events, so an app that stalls or stops reading can't stay connected.
     pub fn end_sessions(&self, target: SessionTarget, code: u32) {
-        let _ = self
-            .hub
-            .send(Arc::new(Broadcast::EndSessions { target, code }));
+        let live: Vec<Arc<connection::Conn>> =
+            self.live().values().filter_map(Weak::upgrade).collect();
+        for conn in live {
+            let Some((session, user)) = conn.login() else {
+                continue;
+            };
+            let ends = match &target {
+                SessionTarget::One(hash) => *hash == session,
+                SessionTarget::User {
+                    user: ended,
+                    except,
+                } => *ended == user && *except != Some(session),
+            };
+            if ends {
+                conn.end();
+                conn.connection
+                    .close(VarInt::from_u32(code), b"session ended");
+            }
+        }
     }
 
     pub fn media_path(&self, id: campfire_proto::MediaId, thumbnail: bool) -> PathBuf {
@@ -166,12 +260,23 @@ impl State {
         })
     }
 
-    /// Remove media files whose rows are gone. A missing file is fine.
-    pub fn remove_media_files(&self, ids: &[campfire_proto::MediaId]) {
-        for id in ids {
-            for thumbnail in [false, true] {
-                let _ = std::fs::remove_file(self.media_path(*id, thumbnail));
+    /// Remove media files whose rows are gone, on the blocking thread pool.
+    /// A missing file is fine.
+    pub async fn remove_media_files(&self, ids: Vec<campfire_proto::MediaId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let paths: Vec<PathBuf> = ids
+            .iter()
+            .flat_map(|id| [self.media_path(*id, false), self.media_path(*id, true)])
+            .collect();
+        let removing = tokio::task::spawn_blocking(move || {
+            for path in paths {
+                let _ = std::fs::remove_file(path);
             }
+        });
+        if removing.await.is_err() {
+            tracing::error!("removing image files failed");
         }
     }
 
@@ -413,7 +518,9 @@ fn quic_config(identity: &identity::Identity) -> anyhow::Result<quinn::ServerCon
     ));
     let mut transport = quinn::TransportConfig::default();
     transport
-        .max_concurrent_bidi_streams(VarInt::from_u32(32))
+        // Raised to MAX_STREAMS, with no overall receive window, on login.
+        .max_concurrent_bidi_streams(VarInt::from_u32(FRESH_STREAMS))
+        .receive_window(VarInt::from_u32(FRESH_RECEIVE_WINDOW))
         // Only the server opens unidirectional streams.
         .max_concurrent_uni_streams(VarInt::from_u32(0))
         .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
@@ -447,13 +554,22 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         db,
         hub: broadcast::channel(EVENT_BUFFER).0,
         auth_limiter: auth::RateLimiter::new(AUTH_ATTEMPTS_PER_MINUTE, Duration::from_secs(60)),
+        resume_limiter: auth::RateLimiter::new(RESUMES_PER_MINUTE, Duration::from_secs(60)),
+        password_limiter: auth::RateLimiter::new(PASSWORD_CHECKS_PER_WINDOW, PASSWORD_CHECK_WINDOW),
+        password_jobs: tokio::sync::Semaphore::new(PASSWORD_JOBS),
         message_limiter: auth::RateLimiter::new(MESSAGES_PER_WINDOW, MESSAGE_WINDOW),
         typing_limiter: auth::RateLimiter::new(MESSAGES_PER_WINDOW, MESSAGE_WINDOW),
+        edit_limiter: auth::RateLimiter::new(EDITS_PER_WINDOW, MESSAGE_WINDOW),
+        reaction_limiter: auth::RateLimiter::new(REACTIONS_PER_WINDOW, MESSAGE_WINDOW),
+        read_limiter: auth::RateLimiter::new(READ_MARKERS_PER_WINDOW, MESSAGE_WINDOW),
         media_dir,
         media_jobs: tokio::sync::Semaphore::new(MEDIA_JOBS),
         calls: calls::Calls::default(),
         next_connection: AtomicU64::new(1),
         open_connections: AtomicUsize::new(0),
+        per_address: Mutex::new(HashMap::new()),
+        upload_slots: Mutex::new(HashMap::new()),
+        live: Mutex::new(HashMap::new()),
         presence: Mutex::new(HashMap::new()),
     });
     let housekeeping = tokio::spawn(housekeeping(state.clone()));
@@ -486,34 +602,107 @@ async fn housekeeping(state: Arc<State>) {
     loop {
         interval.tick().await;
         state.auth_limiter.prune();
+        state.resume_limiter.prune();
+        state.password_limiter.prune();
         state.message_limiter.prune();
         state.typing_limiter.prune();
+        state.edit_limiter.prune();
+        state.reaction_limiter.prune();
+        state.read_limiter.prune();
+        // A member's upload places are forgotten once nothing holds or
+        // waits for one.
+        state
+            .upload_slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, slots| Arc::strong_count(slots) > 1);
         if let Err(error) = state.db.call(|db| db::delete_expired(db, now())).await {
             tracing::error!("deleting expired sessions and invites failed: {error}");
         }
         match state.db.call(|db| db::purge(db, now())).await {
-            Ok(deleted) => state.remove_media_files(&deleted),
+            Ok(deleted) => state.remove_media_files(deleted).await,
             Err(error) => tracing::error!("applying retention failed: {error}"),
         }
     }
 }
 
-struct ConnectionSlot(Arc<State>);
+/// The address that per-address limits count against: an IPv4 address as
+/// it is, an IPv6 address by its /64 network, since a home or a phone is
+/// usually given a whole /64 and can use any address in it.
+pub(crate) fn address_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) & !u128::from(u64::MAX))),
+        ip => ip,
+    }
+}
+
+/// A connection's place among [`MAX_CONNECTIONS`] and its address's
+/// [`MAX_CONNECTIONS_PER_ADDRESS`], given back when dropped.
+struct ConnectionSlot {
+    state: Arc<State>,
+    address: IpAddr,
+}
+
+impl ConnectionSlot {
+    fn claim(state: &Arc<State>, address: IpAddr) -> Option<Self> {
+        let mut per_address = state
+            .per_address
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = per_address.get(&address).copied().unwrap_or(0);
+        if count >= MAX_CONNECTIONS_PER_ADDRESS
+            || state.open_connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS
+        {
+            return None;
+        }
+        per_address.insert(address, count + 1);
+        state.open_connections.fetch_add(1, Ordering::Relaxed);
+        Some(Self {
+            state: state.clone(),
+            address,
+        })
+    }
+}
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
-        self.0.open_connections.fetch_sub(1, Ordering::Relaxed);
+        let mut per_address = self
+            .state
+            .per_address
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = per_address.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                per_address.remove(&self.address);
+            }
+        }
+        self.state.open_connections.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 async fn accept_loop(endpoint: quinn::Endpoint, state: Arc<State>) {
     while let Some(incoming) = endpoint.accept().await {
-        if state.open_connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
-            state.open_connections.fetch_sub(1, Ordering::Relaxed);
-            incoming.refuse();
+        let address = address_key(incoming.remote_address().ip());
+        // Once an address already has a connection, or the server is half
+        // full, a newcomer first proves it receives packets at its address
+        // (a QUIC retry), so forged addresses can't use up anyone's places.
+        let busy = state
+            .per_address
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&address)
+            || state.open_connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS / 2;
+        if busy && !incoming.remote_address_validated() && incoming.may_retry() {
+            if let Err(error) = incoming.retry() {
+                error.into_incoming().refuse();
+            }
             continue;
         }
-        let slot = ConnectionSlot(state.clone());
+        let Some(slot) = ConnectionSlot::claim(&state, address) else {
+            incoming.refuse();
+            continue;
+        };
         let state = state.clone();
         tokio::spawn(async move {
             let _slot = slot;
@@ -522,5 +711,20 @@ async fn accept_loop(endpoint: quinn::Endpoint, state: Arc<State>) {
                 Err(error) => tracing::debug!("handshake failed: {error}"),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_count_by_ipv4_address_or_ipv6_network() {
+        let key = |ip: &str| address_key(ip.parse().unwrap());
+        assert_eq!(key("192.0.2.7"), key("192.0.2.7"));
+        assert_ne!(key("192.0.2.7"), key("192.0.2.8"));
+        assert_eq!(key("2001:db8:1:2:aaaa::1"), key("2001:db8:1:2:bbbb::9"));
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+        assert_eq!(key("::ffff:192.0.2.7"), key("192.0.2.7"));
     }
 }

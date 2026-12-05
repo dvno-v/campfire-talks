@@ -96,35 +96,74 @@ details.
 The manager links the server library and runs it in its own process; there is
 no second program to install or supervise. One background task owns the
 running server and the router mapping, and the UI sends it commands (start,
-stop, new invite, change the advertised address).
+stop, new invite, change the advertised address). Backups run in a task of
+their own. The backup passphrase lives in the system's password store, which
+may wait for someone to unlock it, so it is only ever read off the UI thread
+and outside the hosting loop: the server starts, renews its mapping, and stops
+while the store waits.
 
 To choose the address in invite links, it asks the router over UPnP for its WAN
-address and to forward the UDP port to this computer. If nothing answers UPnP,
-or the router refuses, it asks the default gateway again with PCP (RFC 6887)
-and then NAT-PMP (RFC 6886). Both are one small UDP request to port 5351,
-written by hand in `natpmp.rs`. A router that only speaks NAT-PMP answers the
-PCP request with "unsupported version"; one that ignores PCP gets the NAT-PMP
-request after three tries (250 ms, 500 ms, 1 s). On Linux the gateway comes
-from the default route in `/proc/net/route`; on other systems it is guessed as
-the .1 address of this computer's network.
+address and to forward the UDP port to this computer. Any device on the network
+can answer a UPnP search, so where the system names the default gateway, only
+that address counts; if another device answers first, the gateway is asked
+directly. If nothing answers UPnP, or the router refuses, it asks the default
+gateway again with PCP (RFC 6887) and then NAT-PMP (RFC 6886). Both are one
+small UDP request to port 5351, written by hand in `natpmp.rs`. A router that
+only speaks NAT-PMP answers the PCP request with "unsupported version"; one
+that ignores PCP gets the NAT-PMP request after three tries (250 ms, 500 ms,
+1 s). On Linux the gateway comes from the default route in `/proc/net/route`;
+on other systems it is guessed as the .1 address of this computer's network,
+and UPnP answers are not filtered.
 
-Whichever protocol answers, a WAN address in a private or shared range (such as
-100.64.0.0/10) means carrier-grade NAT, so no mapping can help and the app says
-so. PCP and NAT-PMP may grant a different external port than the one asked for;
-invite links carry the server's own port, so the app removes such a mapping and
-reports the port as refused. The mapping is leased for an hour, renewed every
-half hour (or at half the lease, if the router grants less) with the protocol
-that created it, and removed when the server stops. `CAMPFIRE_HOST_NO_UPNP=1`
-switches off all three protocols. Nothing outside the local network is
-contacted to find the public address.
+The router's WAN address decides what invite links carry:
+
+| WAN address | Meaning | Invite links carry |
+| --- | --- | --- |
+| Public | The port is open to everyone | The WAN address |
+| 100.64.0.0/10 | Carrier-grade NAT: no mapping can help | The LAN address |
+| 10/8, 172.16/12, 192.168/16 | Another router or modem in front; the port must be forwarded there too | The LAN address |
+| None, or nothing usable | Not reachable from outside as far as the app can tell | The LAN address |
+
+An address the person enters replaces the LAN address. PCP and NAT-PMP may
+grant a different external port than the one asked for; invite links carry the
+server's own port, so the app removes such a mapping and reports the port as
+refused. The mapping is leased for an hour, renewed every half hour (or at half
+the lease, if the router grants less) with the protocol that created it, and
+removed when the server stops. Each renewal reads the WAN address again, so a
+new address from the provider reaches new invite links. A router that only
+accepts UPnP mappings without an expiry gets one, recorded in `host.json`, and
+removed on the next start if the app did not stop cleanly.
+`CAMPFIRE_HOST_NO_UPNP=1` switches off all three protocols. Nothing outside the
+local network is contacted to find the public address.
+
+Daily backups are named `<server>-automatic-<date>-<time>.campfire-backup`.
+Only files with that name, for that server, are ever deleted, the oldest first,
+keeping seven; backups made by hand or downloaded from a VPS are never deleted.
+
+For a server on a VPS, Campfire Host keeps one SSH connection open while it
+runs and drives the machine with shell scripts sent on standard input, as root
+or through `sudo -k -S`, so the password never appears in a command line and
+cached sudo credentials are never relied on. The first connection to an
+address shows the server's SSH key fingerprint and logs in only once the
+person confirms it; the key is then pinned in `vps-known-hosts.json`, and a
+different key later is refused until the server is forgotten and set up again.
+The server runs as a systemd service with a dynamic user. A VPS backup is
+written under `/var/tmp` there, streamed into a `.partial` file here, and
+renamed only once the command reported success and the file starts like an
+age file.
 
 ## Events
 
 The server fans events out through one in-memory broadcast channel. Each
 logged-in connection has a task forwarding events to its event stream. A
 connection that falls more than 1,024 events behind receives `Resync` instead
-of the events it missed, and the app refetches state. Logout travels on the
-same channel, so every connection using the ended session closes.
+of the events it missed, and the app refetches state.
+
+Ending sessions doesn't use that channel. The server keeps a list of
+logged-in connections, and logging out, revoking a session, changing the
+password, removing or banning someone, and deleting an account close the
+affected connections directly and take them out of their calls, whether or
+not they are reading their events.
 
 ## Storage
 
@@ -140,6 +179,9 @@ data directory (0700)
 └── server-key.der  (0600)
 ```
 
+The modes apply on Linux and macOS; on Windows the files get the
+permissions of the folder they are in.
+
 A housekeeping task runs every minute: it deletes expired sessions and spent or
 expired invites, and forgets rate-limited addresses whose window has passed.
 
@@ -152,17 +194,27 @@ Whoever uses the owner link first owns the server.
 ## Limits
 
 Built on Tokio, so an idle connection costs a little memory rather than a
-thread. Explicit limits refuse work beyond them instead of degrading:
+thread. Explicit limits refuse work beyond them instead of degrading. When an
+address already has a connection open, or the server is half full, a new
+connection first has to show it can receive packets at its address (a QUIC
+retry), so forged addresses can't use up anyone's share. The constants are
+at the top of `crates/server/src/lib.rs`.
 
 | Limit | Value |
 | --- | --- |
 | Open connections | 256 |
-| Concurrent requests per connection | 32 |
-| Request or response size | 1 MiB |
+| Open connections from one address (IPv6: one /64 network) | 16 |
+| Concurrent requests per connection | 32; 4 before logging in |
+| Request or response size | 1 MiB; requests 64 KiB before logging in |
+| Data on its way to the server before logging in | 256 KiB |
+| Uploads one member sends at once | 2 |
 | Event frame size | 256 KiB |
-| Time allowed to log in after connecting | 30 s |
+| Time allowed to log in after connecting | 10 s, plus up to 20 s for a login still being checked |
 | Idle timeout (apps send keep-alives every 10 s) | 30 s |
-| Login, register, and resume attempts per IP address | 10 per minute |
+| Password logins and registrations per address (IPv6: one /64) | 10 per minute |
+| Reconnections with a saved session per address | 120 per minute |
+| Password checks for one account while logged in | 5 per 10 minutes |
+| Passwords hashed or checked at once | 2 |
 
 ## Why not microservices
 

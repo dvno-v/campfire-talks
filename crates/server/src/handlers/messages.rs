@@ -1,13 +1,55 @@
 //! Reading, sending, editing, deleting, reacting, read markers, and search.
 
-use campfire_proto::{
-    ChannelId, ErrorCode, Event, HISTORY_PAGE_MAX, MAX_ATTACHMENTS, MAX_REACTIONS_PER_MESSAGE,
-    MediaId, Message, MessageId, Response, Role, SEARCH_PAGE, User, validate,
-};
-use rusqlite::{OptionalExtension, params};
+use std::collections::HashSet;
 
-use super::{Outcome, fail, with_messages};
+use campfire_proto::{
+    Channel, ChannelId, ErrorCode, Event, HISTORY_PAGE_MAX, MAX_ATTACHMENTS, MAX_MESSAGE_BYTES,
+    MAX_REACTIONS_PER_MESSAGE, MediaId, Message, MessageId, Response, Role, SEARCH_PAGE, User,
+    UserId, validate,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use super::{Failure, Outcome, fail, pace, with_messages};
 use crate::{Audience, State, db, now};
+
+/// Most a page of messages may take once encoded, leaving room for the
+/// response around it under [`MAX_MESSAGE_BYTES`]. Pages stop early rather
+/// than grow past it, so long messages with many reactions can't make a
+/// channel impossible to load.
+const PAGE_BUDGET_BYTES: usize = 900 * 1024;
+const _: () = assert!(PAGE_BUDGET_BYTES < MAX_MESSAGE_BYTES);
+
+/// Keep the newest messages of a page (newest first) that fit in
+/// [`PAGE_BUDGET_BYTES`]. The first always stays, so a page is empty only
+/// when there is nothing more; one message is far smaller than the budget.
+fn fit_page(mut messages: Vec<Message>) -> Outcome<Vec<Message>> {
+    let mut total = 0;
+    for (index, message) in messages.iter().enumerate() {
+        total += campfire_proto::encode(message)
+            .map_err(|error| Failure::Internal(error.into()))?
+            .len();
+        if total > PAGE_BUDGET_BYTES && index > 0 {
+            messages.truncate(index);
+            break;
+        }
+    }
+    Ok(messages)
+}
+
+/// A message `reader` may see, with its channel. A message in a channel they
+/// can't read looks exactly like one that doesn't exist.
+fn readable_message(
+    db: &Connection,
+    message: MessageId,
+    reader: UserId,
+) -> Outcome<(Message, Channel)> {
+    let missing = || fail(ErrorCode::NotFound, "no such message");
+    let message = db::message(db, message)?.ok_or_else(missing)?;
+    match db::channel(db, message.channel)? {
+        Some(channel) if db::can_read(&channel, reader) => Ok((message, channel)),
+        _ => Err(missing()),
+    }
+}
 
 pub(super) async fn history(
     state: &State,
@@ -29,7 +71,7 @@ pub(super) async fn history(
             )?)
         })
         .await?;
-    Ok(Response::Messages(messages))
+    Ok(Response::Messages(fit_page(messages)?))
 }
 
 pub(super) async fn send(
@@ -40,7 +82,8 @@ pub(super) async fn send(
     reply_to: Option<MessageId>,
     mut attachments: Vec<MediaId>,
 ) -> Outcome {
-    attachments.dedup();
+    let mut seen = HashSet::new();
+    attachments.retain(|media| seen.insert(*media));
     if attachments.len() > MAX_ATTACHMENTS {
         return Err(fail(
             ErrorCode::InvalidInput,
@@ -150,12 +193,11 @@ pub(super) async fn send(
 }
 
 pub(super) async fn edit(state: &State, user: User, message: MessageId, body: String) -> Outcome {
+    pace(&state.edit_limiter, user.id)?;
     let (channel, message) = state
         .db
         .call(move |db| -> Outcome<_> {
-            let existing = db::message(db, message)?
-                .ok_or_else(|| fail(ErrorCode::NotFound, "no such message"))?;
-            let channel = with_messages(db, existing.channel, user.id)?;
+            let (existing, channel) = readable_message(db, message, user.id)?;
             if existing.author != Some(user.id) {
                 return Err(fail(
                     ErrorCode::Forbidden,
@@ -181,9 +223,7 @@ pub(super) async fn delete(state: &State, user: User, message: MessageId) -> Out
     let (channel, removed) = state
         .db
         .call(move |db| -> Outcome<_> {
-            let existing = db::message(db, message)?
-                .ok_or_else(|| fail(ErrorCode::NotFound, "no such message"))?;
-            let channel = with_messages(db, existing.channel, user.id)?;
+            let (existing, channel) = readable_message(db, message, user.id)?;
             if existing.author != Some(user.id) {
                 let author_role = match existing.author {
                     Some(author) => db::user(db, author)?.map_or(Role::Member, |a| a.role),
@@ -201,7 +241,7 @@ pub(super) async fn delete(state: &State, user: User, message: MessageId) -> Out
             Ok((channel, removed))
         })
         .await?;
-    state.remove_media_files(&removed);
+    state.remove_media_files(removed).await;
     state.publish_in(
         &channel,
         Event::MessageDeleted {
@@ -220,19 +260,24 @@ pub(super) async fn react(
     add: bool,
 ) -> Outcome {
     validate::reaction(&emoji)?;
+    pace(&state.reaction_limiter, user.id)?;
     let stored = emoji.clone();
     let changed = state
         .db
         .call(move |db| -> Outcome<_> {
-            let channel_id: ChannelId = db
+            let channel_id: Option<ChannelId> = db
                 .query_row(
                     "SELECT channel_id FROM messages WHERE id = ?1",
                     [message],
                     |row| row.get(0),
                 )
-                .optional()?
+                .optional()?;
+            let channel = channel_id
+                .map(|id| db::channel(db, id))
+                .transpose()?
+                .flatten()
+                .filter(|channel| db::can_read(channel, user.id))
                 .ok_or_else(|| fail(ErrorCode::NotFound, "no such message"))?;
-            let channel = with_messages(db, channel_id, user.id)?;
             let changed = if add {
                 let present: bool = db.query_row(
                     "SELECT EXISTS (SELECT 1 FROM reactions WHERE message_id = ?1 AND emoji = ?2)",
@@ -329,10 +374,12 @@ pub(super) async fn mark_read(
             )?)
         })
         .await?;
-    state.publish_to(
-        Audience::Users(vec![user.id]),
-        Event::ReadMarker { channel, last_read },
-    );
+    if state.read_limiter.allow(user.id) {
+        state.publish_to(
+            Audience::Users(vec![user.id]),
+            Event::ReadMarker { channel, last_read },
+        );
+    }
     Ok(Response::Ok)
 }
 
@@ -375,12 +422,41 @@ pub(super) async fn search(
             )?)
         })
         .await?;
-    Ok(Response::Messages(messages))
+    Ok(Response::Messages(fit_page(messages)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(id: MessageId, body: String) -> Message {
+        Message {
+            id,
+            channel: 1,
+            author: Some(1),
+            body,
+            created_at: 0,
+            edited_at: None,
+            reply: None,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pages_stop_before_the_response_limit() {
+        // The longest message allowed, in four-byte characters.
+        let long = "😀".repeat(campfire_proto::MESSAGE_MAX_CHARS);
+        let page: Vec<Message> = (0..100).rev().map(|id| message(id, long.clone())).collect();
+        let fitted = fit_page(page).ok().unwrap();
+        assert!(fitted.len() < 100 && !fitted.is_empty());
+        assert_eq!(fitted[0].id, 99, "the newest stay");
+        let response = Response::Messages(fitted);
+        assert!(campfire_proto::encode(&response).unwrap().len() < MAX_MESSAGE_BYTES);
+
+        let short: Vec<Message> = (0..100).map(|id| message(id, "hi".into())).collect();
+        assert_eq!(fit_page(short).ok().unwrap().len(), 100);
+    }
 
     #[test]
     fn search_words_are_quoted() {

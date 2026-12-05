@@ -30,10 +30,19 @@ pub fn fingerprint(cert: &[u8]) -> Fingerprint {
 pub fn load_or_create(dir: &Path) -> anyhow::Result<Identity> {
     let cert_path = dir.join(CERT_FILE);
     let key_path = dir.join(KEY_FILE);
-    let (cert, key) = if cert_path.exists() || key_path.exists() {
+    // The certificate is saved last, so having it means the key was saved
+    // too. A key alone is left from a first start that was cut short; nobody
+    // can have pinned that identity yet, so a new one is made.
+    let (cert, key) = if cert_path.exists() {
         let cert =
             fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
-        let key = fs::read(&key_path).with_context(|| format!("reading {}", key_path.display()))?;
+        let key = fs::read(&key_path).with_context(|| {
+            format!(
+                "reading {}; without it the server can't prove who it is. Restore it from a \
+                 backup: a new identity would mean inviting everyone again",
+                key_path.display()
+            )
+        })?;
         (cert, key)
     } else {
         let generated = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()])
@@ -51,18 +60,73 @@ pub fn load_or_create(dir: &Path) -> anyhow::Result<Identity> {
     })
 }
 
+/// Write a file readable only by its owner (on Unix), all at once: it is
+/// written beside its place and then renamed, so a crash never leaves half a
+/// file.
 fn write_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    let partial = path.with_extension("partial");
     let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
+        .open(&partial)
+        .with_context(|| format!("creating {}", partial.display()))?;
     file.write_all(contents)?;
     file.sync_all()?;
+    drop(file);
+    fs::rename(&partial, path).with_context(|| format!("saving {}", path.display()))?;
+    // Make the rename itself durable before anything relies on it.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_is_kept_across_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = load_or_create(dir.path()).unwrap();
+        let again = load_or_create(dir.path()).unwrap();
+        assert_eq!(first.fingerprint, again.fingerprint);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in [CERT_FILE, KEY_FILE] {
+                let mode = fs::metadata(dir.path().join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_start_cut_short_starts_over() {
+        let dir = tempfile::tempdir().unwrap();
+        // The key was saved, the certificate never was.
+        fs::write(dir.path().join(KEY_FILE), b"half").unwrap();
+        fs::write(dir.path().join("server-cert.partial"), b"half").unwrap();
+        let identity = load_or_create(dir.path()).unwrap();
+        let cert = fs::read(dir.path().join(CERT_FILE)).unwrap();
+        assert_eq!(fingerprint(&cert), identity.fingerprint);
+        assert_ne!(fs::read(dir.path().join(KEY_FILE)).unwrap(), b"half");
+    }
+
+    #[test]
+    fn a_missing_key_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        load_or_create(dir.path()).unwrap();
+        fs::remove_file(dir.path().join(KEY_FILE)).unwrap();
+        assert!(load_or_create(dir.path()).is_err());
+    }
 }

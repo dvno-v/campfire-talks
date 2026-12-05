@@ -6,7 +6,7 @@ use campfire_proto::{
 };
 use rusqlite::params;
 
-use super::{Outcome, fail, is_unique_violation, readable};
+use super::{Outcome, fail, is_unique_violation, pace, readable};
 use crate::{Audience, State, db, now};
 
 fn require_admin(user: &User) -> Outcome<()> {
@@ -54,52 +54,36 @@ pub(super) async fn update(
     channel: ChannelId,
     changes: ChannelChanges,
 ) -> Outcome {
+    pace(&state.edit_limiter, user.id)?;
     let channel = state
         .db
         .call(move |db| -> Outcome<Channel> {
             let channel = readable(db, channel, user.id)?;
-            match channel.kind {
+            // Check every change before making any, so a request with one bad
+            // field changes nothing.
+            let name = match channel.kind {
                 ChannelKind::Text | ChannelKind::Voice => {
                     require_admin(&user)?;
-                    if let Some(name) = &changes.name {
-                        let name = validate::channel_name(name)?;
-                        db.execute(
-                            "UPDATE channels SET name = ?2 WHERE id = ?1",
-                            params![channel.id, name],
-                        )
-                        .map_err(name_taken)?;
+                    if changes.post_role == Some(Role::Owner) && user.role != Role::Owner {
+                        return Err(fail(
+                            ErrorCode::Forbidden,
+                            "only the owner can keep everyone else from posting",
+                        ));
                     }
-                    if let Some(topic) = &changes.topic {
-                        let topic = validate::topic(topic)?;
-                        db.execute(
-                            "UPDATE channels SET topic = ?2 WHERE id = ?1",
-                            params![channel.id, topic],
-                        )?;
+                    if changes
+                        .slow_mode_secs
+                        .is_some_and(|seconds| seconds > SLOW_MODE_MAX_SECS)
+                    {
+                        return Err(fail(
+                            ErrorCode::InvalidInput,
+                            "slow mode can be at most six hours",
+                        ));
                     }
-                    if let Some(role) = changes.post_role {
-                        if role == Role::Owner && user.role != Role::Owner {
-                            return Err(fail(
-                                ErrorCode::Forbidden,
-                                "only the owner can keep everyone else from posting",
-                            ));
-                        }
-                        db.execute(
-                            "UPDATE channels SET post_role = ?2 WHERE id = ?1",
-                            params![channel.id, db::role_name(role)],
-                        )?;
-                    }
-                    if let Some(seconds) = changes.slow_mode_secs {
-                        if seconds > SLOW_MODE_MAX_SECS {
-                            return Err(fail(
-                                ErrorCode::InvalidInput,
-                                "slow mode can be at most six hours",
-                            ));
-                        }
-                        db.execute(
-                            "UPDATE channels SET slow_mode_secs = ?2 WHERE id = ?1",
-                            params![channel.id, seconds],
-                        )?;
-                    }
+                    changes
+                        .name
+                        .as_deref()
+                        .map(validate::channel_name)
+                        .transpose()?
                 }
                 ChannelKind::Direct => {
                     if changes.post_role.is_some()
@@ -111,16 +95,45 @@ pub(super) async fn update(
                             "direct conversations only have a name",
                         ));
                     }
-                    if let Some(name) = &changes.name {
-                        let name = validate::group_name(name)?;
-                        db.execute(
-                            "UPDATE channels SET name = ?2 WHERE id = ?1",
-                            params![channel.id, name],
-                        )?;
-                    }
+                    changes
+                        .name
+                        .as_deref()
+                        .map(validate::group_name)
+                        .transpose()?
                 }
+            };
+            let topic = changes.topic.as_deref().map(validate::topic).transpose()?;
+
+            let transaction = db.transaction()?;
+            if let Some(name) = name {
+                transaction
+                    .execute(
+                        "UPDATE channels SET name = ?2 WHERE id = ?1",
+                        params![channel.id, name],
+                    )
+                    .map_err(name_taken)?;
             }
-            Ok(db::channel(db, channel.id)?.expect("still exists"))
+            if let Some(topic) = topic {
+                transaction.execute(
+                    "UPDATE channels SET topic = ?2 WHERE id = ?1",
+                    params![channel.id, topic],
+                )?;
+            }
+            if let Some(role) = changes.post_role {
+                transaction.execute(
+                    "UPDATE channels SET post_role = ?2 WHERE id = ?1",
+                    params![channel.id, db::role_name(role)],
+                )?;
+            }
+            if let Some(seconds) = changes.slow_mode_secs {
+                transaction.execute(
+                    "UPDATE channels SET slow_mode_secs = ?2 WHERE id = ?1",
+                    params![channel.id, seconds],
+                )?;
+            }
+            let updated = db::channel(&transaction, channel.id)?.expect("still exists");
+            transaction.commit()?;
+            Ok(updated)
         })
         .await?;
     state.publish_in(&channel, Event::ChannelUpdated(channel.clone()));
@@ -162,7 +175,7 @@ pub(super) async fn delete(state: &State, user: User, channel: ChannelId) -> Out
             Ok(removed)
         })
         .await?;
-    state.remove_media_files(&removed);
+    state.remove_media_files(removed).await;
     // Anyone in a call there is dropped from it.
     state.calls.end(channel);
     state.publish(Event::ChannelDeleted(channel));
@@ -170,6 +183,7 @@ pub(super) async fn delete(state: &State, user: User, channel: ChannelId) -> Out
 }
 
 pub(super) async fn open_direct(state: &State, user: User, members: Vec<UserId>) -> Outcome {
+    pace(&state.edit_limiter, user.id)?;
     let mut wanted: Vec<UserId> = members
         .into_iter()
         .chain(std::iter::once(user.id))
@@ -221,6 +235,7 @@ pub(super) async fn open_direct(state: &State, user: User, members: Vec<UserId>)
 }
 
 pub(super) async fn leave_direct(state: &State, user: User, channel: ChannelId) -> Outcome {
+    pace(&state.edit_limiter, user.id)?;
     let channel = state
         .db
         .call(move |db| -> Outcome<Channel> {

@@ -68,8 +68,24 @@ pub fn listen(dir: &Path, show: impl Fn() + Send + 'static) -> std::io::Result<(
 
 /// Starting Campfire Host when the person logs in, in the background.
 pub mod autostart {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    use std::path::Path;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use std::path::PathBuf;
+
+    #[cfg(target_os = "windows")]
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+    /// Where the login entry points.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Entry {
+        /// No entry, or one switched off elsewhere.
+        Missing,
+        /// This copy of Campfire Host.
+        Here,
+        /// Another copy, such as the folder an earlier version was in.
+        Elsewhere,
+    }
 
     /// `reg`, without the console window a windowed app would otherwise
     /// flash up for it.
@@ -83,7 +99,7 @@ pub mod autostart {
     }
 
     #[cfg(target_os = "linux")]
-    fn entry() -> Option<PathBuf> {
+    fn entry_file() -> Option<PathBuf> {
         Some(
             dirs::config_dir()?
                 .join("autostart")
@@ -92,7 +108,7 @@ pub mod autostart {
     }
 
     #[cfg(target_os = "macos")]
-    fn entry() -> Option<PathBuf> {
+    fn entry_file() -> Option<PathBuf> {
         Some(
             dirs::home_dir()?
                 .join("Library/LaunchAgents")
@@ -100,26 +116,132 @@ pub mod autostart {
         )
     }
 
-    pub fn enabled() -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// The Exec line of a desktop entry starting `exe`. The path is quoted
+    /// as the Desktop Entry spec says: backslash escapes inside the quotes,
+    /// each backslash doubled again for the file's own escaping, and `%`
+    /// doubled so it isn't read as a field code.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn desktop_exec(exe: &str) -> String {
+        let mut quoted = String::from("\"");
+        for c in exe.chars() {
+            match c {
+                '"' | '`' | '$' => {
+                    quoted.push_str(r"\\");
+                    quoted.push(c);
+                }
+                '\\' => quoted.push_str(r"\\\\"),
+                '%' => quoted.push_str("%%"),
+                c => quoted.push(c),
+            }
+        }
+        quoted.push('"');
+        format!("Exec={quoted} --hidden")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn desktop_entry(exe: &Path) -> String {
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Campfire Host\nComment=Keeps your Campfire server running\n{}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            desktop_exec(&exe.to_string_lossy())
+        )
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn xml_escape(text: &str) -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn launch_agent(exe: &Path) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>dev.campfire.host</string>\n<key>ProgramArguments</key><array><string>{}</string><string>--hidden</string></array>\n<key>RunAtLoad</key><true/>\n</dict></plist>\n",
+            xml_escape(&exe.to_string_lossy())
+        )
+    }
+
+    /// The registry value: the path in quotes, since it may have spaces.
+    #[cfg(target_os = "windows")]
+    fn run_value(exe: &Path) -> String {
+        format!("\"{}\" --hidden", exe.display())
+    }
+
+    fn entry() -> Entry {
+        let Ok(exe) = std::env::current_exe() else {
+            return Entry::Missing;
+        };
+        #[cfg(target_os = "linux")]
         {
-            entry().is_some_and(|path| path.exists())
+            let Some(text) = entry_file().and_then(|path| std::fs::read_to_string(path).ok())
+            else {
+                return Entry::Missing;
+            };
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            if lines
+                .iter()
+                .any(|line| matches!(*line, "Hidden=true" | "X-GNOME-Autostart-enabled=false"))
+            {
+                return Entry::Missing;
+            }
+            let wanted = desktop_exec(&exe.to_string_lossy());
+            if lines.contains(&wanted.as_str()) {
+                Entry::Here
+            } else {
+                Entry::Elsewhere
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match entry_file().and_then(|path| std::fs::read_to_string(path).ok()) {
+                None => Entry::Missing,
+                Some(text) if text == launch_agent(&exe) => Entry::Here,
+                Some(_) => Entry::Elsewhere,
+            }
         }
         #[cfg(target_os = "windows")]
         {
-            reg()
-                .args([
-                    "query",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "Campfire Host",
-                ])
+            let Ok(output) = reg()
+                .args(["query", RUN_KEY, "/v", "Campfire Host"])
                 .output()
-                .is_ok_and(|output| output.status.success())
+            else {
+                return Entry::Missing;
+            };
+            if !output.status.success() {
+                return Entry::Missing;
+            }
+            let shown = String::from_utf8_lossy(&output.stdout);
+            let wanted = run_value(&exe);
+            // reg prints in the console's code page, so a path with other
+            // than plain ASCII letters can't be compared reliably.
+            if shown.contains(&wanted) || !wanted.is_ascii() {
+                Entry::Here
+            } else {
+                Entry::Elsewhere
+            }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
-            false
+            let _ = exe;
+            Entry::Missing
+        }
+    }
+
+    /// On when the login entry starts this copy of Campfire Host.
+    pub fn enabled() -> bool {
+        entry() == Entry::Here
+    }
+
+    /// Point a login entry left by another copy, such as the previous
+    /// version's folder, at this one.
+    pub fn refresh() {
+        if entry() == Entry::Elsewhere {
+            match set(true) {
+                Ok(()) => tracing::info!("start on login now starts this copy"),
+                Err(error) => tracing::warn!("couldn't update start on login: {error}"),
+            }
         }
     }
 
@@ -127,54 +249,41 @@ pub mod autostart {
         let exe = std::env::current_exe()?;
         #[cfg(target_os = "linux")]
         {
-            let path = entry().ok_or_else(|| std::io::Error::other("no config folder"))?;
+            let path = entry_file().ok_or_else(|| std::io::Error::other("no config folder"))?;
             if on {
                 std::fs::create_dir_all(path.parent().expect("has a parent"))?;
-                std::fs::write(
-                    &path,
-                    format!(
-                        "[Desktop Entry]\nType=Application\nName=Campfire Host\nComment=Keeps your Campfire server running\nExec=\"{}\" --hidden\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
-                        exe.display()
-                    ),
-                )?;
+                std::fs::write(&path, desktop_entry(&exe))?;
             } else if path.exists() {
                 std::fs::remove_file(path)?;
             }
         }
         #[cfg(target_os = "macos")]
         {
-            let path = entry().ok_or_else(|| std::io::Error::other("no home folder"))?;
+            let path = entry_file().ok_or_else(|| std::io::Error::other("no home folder"))?;
             if on {
                 std::fs::create_dir_all(path.parent().expect("has a parent"))?;
-                std::fs::write(
-                    &path,
-                    format!(
-                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>dev.campfire.host</string>\n<key>ProgramArguments</key><array><string>{}</string><string>--hidden</string></array>\n<key>RunAtLoad</key><true/>\n</dict></plist>\n",
-                        exe.display()
-                    ),
-                )?;
+                std::fs::write(&path, launch_agent(&exe))?;
             } else if path.exists() {
                 std::fs::remove_file(path)?;
             }
         }
         #[cfg(target_os = "windows")]
         {
-            let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
             let status = if on {
                 reg()
                     .args([
                         "add",
-                        key,
+                        RUN_KEY,
                         "/v",
                         "Campfire Host",
                         "/d",
-                        &format!("\"{}\" --hidden", exe.display()),
+                        &run_value(&exe),
                         "/f",
                     ])
                     .status()?
             } else {
                 reg()
-                    .args(["delete", key, "/v", "Campfire Host", "/f"])
+                    .args(["delete", RUN_KEY, "/v", "Campfire Host", "/f"])
                     .status()?
             };
             if !status.success() && on {
@@ -183,6 +292,31 @@ pub mod autostart {
         }
         let _ = (on, exe);
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn desktop_entries_quote_odd_paths() {
+            assert_eq!(
+                desktop_exec("/home/ash/My Apps/campfire-host"),
+                r#"Exec="/home/ash/My Apps/campfire-host" --hidden"#
+            );
+            assert_eq!(
+                desktop_exec(r#"/opt/100% "fun"/$x\campfire-host"#),
+                r#"Exec="/opt/100%% \\"fun\\"/\\$x\\\\campfire-host" --hidden"#
+            );
+        }
+
+        #[test]
+        fn launch_agents_escape_xml() {
+            assert_eq!(
+                xml_escape("/Users/ash/Tom & Jerry's <apps>"),
+                "/Users/ash/Tom &amp; Jerry&apos;s &lt;apps&gt;"
+            );
+        }
     }
 }
 

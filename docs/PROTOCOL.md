@@ -43,7 +43,8 @@ changes freely; after it, incompatible changes bump the ALPN.
 ## Streams
 
 **Requests.** The client opens a bidirectional stream and writes one frame: a
-big-endian `u32` length, then the encoded `Request` (at most 1 MiB). For
+big-endian `u32` length, then the encoded `Request` (at most 1 MiB, or
+64 KiB before logging in). For
 `Upload` it then writes exactly `size` bytes of the file. It finishes its side.
 The server answers with one `Response` frame and, after `Payload { size, .. }`,
 exactly `size` bytes, then finishes.
@@ -118,13 +119,16 @@ lower role than their own (see [roles](#roles)).
 | `Search { query, channel, before }` | member | `Messages` |
 
 - `History` returns up to `limit` messages (1–100), newest first, older than
-  `before` when set.
+  `before` when set. A page stops early rather than pass 900 KiB, so it can
+  hold fewer than `limit` messages while older ones remain: ask again with
+  `before` set to the oldest one received. Only an empty page means there is
+  nothing older. Search pages work the same way.
 - `attachments` are uploads you made in the last hour that aren't attached
   yet, or images in the GIF library.
 - Slow mode applies to members; moderators and above are exempt.
 - `MarkRead` only moves the marker forward.
 - `Search` matches every word, or the start of a word, in channels you can
-  read; 50 results per page, newest first.
+  read; at most 50 results per page, newest first.
 
 ### Members and invites
 
@@ -138,6 +142,8 @@ lower role than their own (see [roles](#roles)).
 | `RevokeInvite { id }` | admin | `Ok` |
 
 - Only the owner can make someone else owner; they become an admin.
+- A role below admin can't invite, so moving an admin down deletes the
+  invites they made.
 - Removing or banning ends the person's sessions (closed with `REMOVED` or
   `BANNED`), resets their role to member, and deletes invites they made. Their
   messages stay.
@@ -161,8 +167,10 @@ lower role than their own (see [roles](#roles)).
   only, or nothing); with a channel it overrides the default, or clears the
   override when `mode` is empty.
 - `DeleteAccount` erases the account with its messages, reactions, uploads,
-  and the GIFs it added. If it owns the server, ownership passes to the member
-  `DeletionPlan` names: the highest role, then the longest there.
+  and the GIFs it added. Images other people uploaded stay wherever else they
+  are used. A direct conversation left with one person ends, with its call.
+  If it owns the server, ownership passes to the member `DeletionPlan` names:
+  the highest role, then the longest there.
 
 ### Server
 
@@ -180,7 +188,7 @@ keeps them), and the image storage limit (at least 64 MB).
 | `Upload { name, size }` + bytes | member | `Attachment` |
 | `Download { media, thumbnail }` | can see it | `Payload` + bytes |
 | `SearchGifs { query }` | member | `Gifs` |
-| `AddGif { media, tags }` | can see it | `Gif` |
+| `AddGif { media, tags }` | your upload, or posted in a text channel | `Gif` |
 | `RemoveGif { id }` | whoever added it, or moderator | `Ok` |
 
 - Uploads are PNG, JPEG, GIF, or WebP, at most 16 MB. The server decodes and
@@ -188,6 +196,10 @@ keeps them), and the image storage limit (at least 64 MB).
   applies the photo's rotation, shrinks anything over 4096 pixels, and makes a
   480-pixel preview. GIF frames are rewritten without loss; comments and other
   extras are dropped.
+- Still images can have at most 50 megapixels. GIFs can be at most 2048
+  pixels a side with 1,000 frames, every frame inside the GIF's size, and
+  width × height × frames (counting at most 300, the frames apps keep) at
+  most 16,777,216, so an app holds one in at most 64 MiB.
 - Uploads refused when the server's image storage is full get `StorageFull`.
 - You can see an image you uploaded, one in the GIF library, or one attached
   to a message in a channel you can read.
@@ -302,7 +314,7 @@ Acting on someone always needs a higher role than theirs.
 | `NotFound` | No such thing, or not one you can see |
 | `InvalidInput` | Breaks an [input rule](#input-rules) |
 | `Conflict` | Name taken, or already done |
-| `RateLimited` | Too fast: logins, messages, or slow mode |
+| `RateLimited` | Too fast: logins, messages, edits, reactions, or slow mode |
 | `StorageFull` | The server's image storage is full |
 | `Internal` | The server failed; details are in its log only |
 
@@ -313,7 +325,7 @@ Acting on someone always needs a higher role than theirs.
 | 0 `NORMAL` | The client closed the connection |
 | 1 `SERVER_SHUTDOWN` | The server is stopping |
 | 2 `SESSION_ENDED` | The session was logged out or revoked |
-| 3 `AUTH_TIMEOUT` | No login within 30 seconds |
+| 3 `AUTH_TIMEOUT` | No login within 10 seconds |
 | 4 `REMOVED` | A moderator removed this account |
 | 5 `BANNED` | A moderator banned this account |
 | 6 `ACCOUNT_DELETED` | The account was deleted |
@@ -327,25 +339,41 @@ These live in `campfire_proto::validate`, shared by the server and the apps.
 | Username | 2–32 characters of `A-Z a-z 0-9 _ - .`, unique ignoring case |
 | Password | 12–1024 characters |
 | Channel name | 1–32 characters of `a-z 0-9 - _` after lowercasing and joining words with `-` |
-| Topic | One line, at most 200 characters |
-| Group or server name | One line, at most 40 characters |
-| Message | At most 4000 characters, no control characters except newline and tab; may be empty only with attachments; at most 10 attachments |
+| Topic | One line, at most 200 characters, no invisible characters |
+| Group or server name | One line, at most 40 characters, no invisible characters |
+| Message | At most 4000 characters, no control characters except newline and tab, no direction overrides or isolates; may be empty only with attachments; at most 10 attachments |
 | Reaction | One emoji from the shared list; at most 20 different reactions per message |
 | GIF tags | 1–8 words of letters, digits, and `-`, up to 24 characters each |
 | Search | 1–100 characters |
+
+Invisible characters are direction overrides, isolates, and marks,
+zero-width spaces, line and paragraph separators, blank-looking fillers, and
+similar formatting codes; `validate::is_invisible` lists them. The joiners and
+variation selectors that emoji are built from are allowed.
+Device labels and upload names have such characters removed rather than
+refused.
 
 ## Limits
 
 | Limit | Value |
 | --- | --- |
-| Logins, registrations, and resumes per IP address | 10 per minute |
+| Logins and registrations per address (IPv6: one /64) | 10 per minute |
+| Resumes per address | 120 per minute |
+| Password checks (`ChangePassword`, `DeleteAccount`) per account | 5 per 10 minutes |
 | Messages per member, across channels | 20 per 10 seconds |
+| Edits, and changes to conversations or the GIF library, per member | 20 per 10 seconds |
+| Reactions per member | 30 per 10 seconds |
+| Messages in one `History` or `Search` page | up to 900 KiB encoded |
 | Upload size | 16 MB |
+| Still image size | 50 megapixels |
+| Animation width × height × frames (at most 300 counted) | 16,777,216 |
 | Images decoded at once | 2 |
 | Open connections | 256 |
-| Concurrent requests per connection | 32 |
+| Open connections from one address (IPv6: one /64) | 16 |
+| Concurrent requests per connection | 32; 4 before logging in |
+| Uploads one member sends at once | 2 |
 | People in one call | 16 |
 | Media datagram size | 1,200 bytes |
-| Media sent per connection | 1.25 MB per second, of which 16 kB of audio |
+| Media sent per connection | 1.25 MB per second, of which 16 kB of audio and 32 kB of requests for pictures |
 | Media passed on from one call member, every copy counted | 6.25 MB per second |
 | Events caused by one person's call requests | 128 per second, 512 at once |

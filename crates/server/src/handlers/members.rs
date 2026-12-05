@@ -50,6 +50,10 @@ pub(super) async fn set_role(state: &State, actor: User, target: UserId, role: R
                 "UPDATE users SET role = ?2 WHERE id = ?1",
                 params![target, db::role_name(role)],
             )?;
+            // Someone who may no longer invite loses the invites they made.
+            if !role.can_invite() {
+                transaction.execute("DELETE FROM invites WHERE created_by = ?1", [target])?;
+            }
             let mut changed = vec![active_member(&transaction, target)?];
             if role == Role::Owner {
                 changed.push(active_member(&transaction, actor.id)?);

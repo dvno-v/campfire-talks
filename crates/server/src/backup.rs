@@ -18,6 +18,12 @@ use crate::{DATABASE_FILE, MEDIA_DIR, create_private_dir, identity, now};
 const MANIFEST: &str = "campfire-backup.json";
 const FORMAT: u32 = 1;
 pub const EXTENSION: &str = "campfire-backup";
+/// Start of the private working folders, inside the data directory, that
+/// hold the plain copy of the database while a backup is made.
+const WORK_PREFIX: &str = ".backup-";
+/// A working folder this old is left over from a backup that never
+/// finished, such as one interrupted by a crash.
+const STALE_WORK: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// How much room a server's data takes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -64,10 +70,22 @@ pub fn create(data_dir: &Path, out: &Path, passphrase: &str) -> anyhow::Result<u
     if !database.exists() {
         bail!("there is no server in {}", data_dir.display());
     }
-    let scratch = tempfile::Builder::new()
-        .prefix("campfire-backup")
-        .tempdir_in(out.parent().unwrap_or(Path::new(".")))
-        .context("making a working folder next to the backup")?;
+    remove_stale_work(data_dir);
+    // The plain copy of the database stays inside the private data
+    // directory, never beside the backup, which may be a synced folder.
+    let mut scratch = tempfile::Builder::new();
+    scratch.prefix(WORK_PREFIX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        scratch.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let scratch = scratch.tempdir_in(data_dir).with_context(|| {
+        format!(
+            "making a working folder in {}; backing up needs to be able to write there",
+            data_dir.display()
+        )
+    })?;
     let snapshot = scratch.path().join(DATABASE_FILE);
     {
         let connection = rusqlite::Connection::open(&database)?;
@@ -124,6 +142,27 @@ pub fn create(data_dir: &Path, out: &Path, passphrase: &str) -> anyhow::Result<u
     Ok(fs::metadata(out)?.len())
 }
 
+/// Delete working folders that backups interrupted long ago left behind.
+fn remove_stale_work(data_dir: &Path) {
+    let Ok(entries) = fs::read_dir(data_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let ours = entry.file_name().to_string_lossy().starts_with(WORK_PREFIX);
+        let stale = entry.metadata().is_ok_and(|meta| {
+            meta.is_dir()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age > STALE_WORK)
+        });
+        if ours && stale {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// What a backup says about itself, read without restoring it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupInfo {
@@ -141,12 +180,40 @@ fn open(backup: &Path, passphrase: &str) -> anyhow::Result<tar::Archive<impl Rea
     Ok(tar::Archive::new(reader))
 }
 
+/// Unpack only plain files and folders, all inside `into`. Campfire never
+/// puts links or devices in a backup, so one that has them was made by
+/// something else and could write outside the data directory.
+fn unpack_entries(archive: &mut tar::Archive<impl Read>, into: &Path) -> anyhow::Result<()> {
+    let foreign = || {
+        anyhow::anyhow!(
+            "that backup holds more than files and folders, so it wasn't made by Campfire"
+        )
+    };
+    // Folders come last, as `Archive::unpack` does them, so their
+    // permissions can't stop their files from being written.
+    let mut folders = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            folders.push(entry);
+        } else if !kind.is_file() || !entry.unpack_in(into)? {
+            return Err(foreign());
+        }
+    }
+    for mut folder in folders {
+        if !folder.unpack_in(into)? {
+            return Err(foreign());
+        }
+    }
+    Ok(())
+}
+
 /// Unpack and check a backup into `into`, which must not exist yet.
 fn unpack(backup: &Path, passphrase: &str, into: &Path) -> anyhow::Result<BackupInfo> {
     create_private_dir(into)?;
     let mut archive = open(backup, passphrase)?;
-    // `unpack` refuses entries that would land outside `into`.
-    archive.unpack(into).context("unpacking the backup")?;
+    unpack_entries(&mut archive, into).context("unpacking the backup")?;
     let manifest: serde_json::Value = serde_json::from_slice(
         &fs::read(into.join(MANIFEST)).context("the backup has no description")?,
     )?;
@@ -237,11 +304,14 @@ pub fn restore(
     Ok(kept)
 }
 
-/// Delete the oldest backups in `folder` so at most `keep` remain.
-pub fn prune(folder: &Path, keep: usize) -> std::io::Result<usize> {
+/// Delete the oldest of the backups in `folder` whose file names `ours`
+/// accepts, so at most `keep` of those remain. Every other file, other
+/// backups included, is left alone. Returns how many were deleted.
+pub fn prune(folder: &Path, keep: usize, ours: impl Fn(&str) -> bool) -> std::io::Result<usize> {
     let mut backups: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(folder)?
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == EXTENSION))
+        .filter(|e| e.file_name().to_str().is_some_and(&ours))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     backups.sort();
@@ -309,6 +379,81 @@ mod tests {
     }
 
     #[test]
+    fn the_plain_database_copy_stays_in_the_data_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("server");
+        server(&data);
+        let stale = data.join(format!("{WORK_PREFIX}crashed"));
+        fs::create_dir(&stale).unwrap();
+        let old = std::time::SystemTime::now() - 2 * STALE_WORK;
+        fs::File::open(&stale).unwrap().set_modified(old).unwrap();
+        let synced = root.path().join("Documents");
+        fs::create_dir(&synced).unwrap();
+        create(&data, &synced.join("a.campfire-backup"), "correct horse").unwrap();
+        let beside: Vec<_> = fs::read_dir(&synced).unwrap().flatten().collect();
+        assert_eq!(beside.len(), 1, "only the encrypted backup");
+        let leftovers = fs::read_dir(&data)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(WORK_PREFIX))
+            .count();
+        assert_eq!(
+            leftovers, 0,
+            "its own working folder and the stale one are gone"
+        );
+    }
+
+    /// An encrypted archive built by hand, as someone else's tool might.
+    fn seal(path: &Path, build: impl FnOnce(&mut tar::Builder<&mut Vec<u8>>)) {
+        let mut archive = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut archive);
+            build(&mut builder);
+            builder.finish().unwrap();
+        }
+        let encryptor =
+            age::Encryptor::with_user_passphrase(SecretString::from("correct horse".to_owned()));
+        let mut sealed = Vec::new();
+        let mut writer = encryptor.wrap_output(&mut sealed).unwrap();
+        writer.write_all(&archive).unwrap();
+        writer.finish().unwrap();
+        fs::write(path, sealed).unwrap();
+    }
+
+    #[test]
+    fn restore_refuses_links() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("server");
+        server(&data);
+        let out = root.path().join("linked.campfire-backup");
+        seal(&out, |builder| {
+            let manifest = br#"{"format": 1}"#;
+            let mut header = tar::Header::new_gnu();
+            header.set_size(manifest.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, MANIFEST, &manifest[..])
+                .unwrap();
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_size(0);
+            builder
+                .append_link(&mut link, identity::KEY_FILE, "../../somewhere-else")
+                .unwrap();
+        });
+        let error = restore(&out, "correct horse", &data).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("files and folders"),
+            "{error:#}"
+        );
+        assert!(
+            data.join(DATABASE_FILE).exists(),
+            "the server is left alone"
+        );
+    }
+
+    #[test]
     fn old_backups_are_pruned() {
         let root = tempfile::tempdir().unwrap();
         for index in 0..5 {
@@ -316,7 +461,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
         fs::write(root.path().join("notes.txt"), b"keep").unwrap();
-        assert_eq!(prune(root.path(), 3).unwrap(), 2);
+        assert_eq!(prune(root.path(), 3, |_| true).unwrap(), 2);
         assert!(!root.path().join("0.campfire-backup").exists());
         assert!(root.path().join("4.campfire-backup").exists());
         assert!(root.path().join("notes.txt").exists());
