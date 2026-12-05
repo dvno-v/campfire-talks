@@ -277,6 +277,39 @@ macro_rules! call {
 }
 
 impl Controller {
+    /// An invite link opened from outside the app, or "show" to come to the
+    /// front.
+    pub fn open_link(&mut self, link: &str) {
+        let ui = self.ui();
+        if ui.window().is_minimized() {
+            ui.window().set_minimized(false);
+        }
+        if link == "show" {
+            return;
+        }
+        let Ok(invite) = link.trim().parse::<InviteLink>() else {
+            self.notice("That invite link doesn't look right.");
+            return;
+        };
+        let known = self
+            .servers
+            .iter()
+            .find(|s| s.address == invite.server && s.saved.is_some())
+            .map(|s| (s.key, s.name()));
+        if let Some((key, name)) = known {
+            self.select_server(key);
+            ui.global::<AppState>().set_screen("chat".into());
+            self.notice(format!("You're already in {name}."));
+            return;
+        }
+        let state = ui.global::<AppState>();
+        state.set_join_link(invite.to_string().into());
+        state.set_login_mode(false);
+        state.set_join_error(SharedString::new());
+        state.set_can_cancel_join(!self.servers.is_empty());
+        state.set_screen("join".into());
+    }
+
     fn overlay(&self, name: &str) {
         self.ui().global::<AppState>().set_overlay(name.into());
     }

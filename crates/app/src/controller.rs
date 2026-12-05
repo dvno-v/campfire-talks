@@ -327,7 +327,18 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
     let state = ui.global::<AppState>();
     controller.models.install(&state);
     state.set_app_version(env!("CARGO_PKG_VERSION").into());
-    state.set_data_folder(controller.store.dir().display().to_string().into());
+    state.set_data_folder(
+        format!(
+            "This app keeps your list of servers in {}{}",
+            controller.store.dir().display(),
+            if controller.store.uses_vault() {
+                ", and your logins in this computer's password store."
+            } else {
+                ", including your logins."
+            }
+        )
+        .into(),
+    );
     state.set_skin_tone(controller.prefs.skin_tone);
     ui.global::<crate::Emoji>()
         .set_family(platform::emoji_family().into());

@@ -17,6 +17,7 @@ path = "src/main.rs"
 campfire-client = { version = "0.1.0", path = "../client-core" }
 chrono = "0.4.45"
 emojis = "0.9.1"
+getrandom = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 qrcode = { version = "0.15", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -30,6 +31,7 @@ slint-build = "1.19.1"
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 dirs = "7.0.0"
+keyring = "4.2.0"
 notify-rust = "4.19.0"
 open = "5.4.5"
 rfd = "0.18.0"

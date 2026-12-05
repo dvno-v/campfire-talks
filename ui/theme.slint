@@ -277,6 +277,9 @@ export component Field inherits Rectangle {
         }
         Rectangle {
             horizontal-stretch: 1;
+            // Take the room the field has, however long the text.
+            min-width: 0px;
+            preferred-width: 0px;
             clip: true;
             if root.text == "": Text {
                 width: 100%;

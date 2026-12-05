@@ -354,7 +354,7 @@ export component AccountSettings inherits Rectangle {
                                 text: "Campfire " + AppState.app-version + ". A chat app for friends, on a server one of you runs. No ads, no tracking, no third parties.";
                             }
                             Explainer {
-                                text: "This app keeps your saved servers in " + AppState.data-folder;
+                                text: AppState.data-folder;
                             }
                         }
                     }

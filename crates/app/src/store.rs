@@ -1,9 +1,13 @@
 //! Servers this device has joined, saved between runs.
 //!
-//! The file holds session tokens, so it is written with owner-only
-//! permissions on Unix. On Android the app's internal storage is already
+//! Session tokens go to the system's credential store (Keychain, Windows
+//! Credential Manager, or the Secret Service on Linux) when there is one.
+//! Otherwise they stay in the servers file, which is written with
+//! owner-only permissions on Unix; on Android the app's internal storage is
 //! private to the app.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -30,6 +34,9 @@ pub struct SavedServer {
     pub name: String,
     pub username: String,
     pub token: String,
+    /// The token lives in the system credential store, not in this file.
+    #[serde(default)]
+    pub in_vault: bool,
 }
 
 impl SavedServer {
@@ -40,7 +47,12 @@ impl SavedServer {
             name: String::new(),
             username,
             token,
+            in_vault: false,
         }
+    }
+
+    fn vault_key(&self) -> String {
+        format!("{}@{}#{}", self.username, self.authority, self.fingerprint)
     }
 
     pub fn address(&self) -> Option<ServerAddress> {
@@ -49,23 +61,81 @@ impl SavedServer {
     }
 }
 
+/// Somewhere safer than a file to keep secrets.
+pub trait Vault {
+    fn get(&self, key: &str) -> Option<String>;
+    fn set(&self, key: &str, secret: &str) -> bool;
+    fn delete(&self, key: &str);
+}
+
+/// The platform's credential store.
+#[cfg(not(target_os = "android"))]
+pub struct SystemVault;
+
+#[cfg(not(target_os = "android"))]
+impl Vault for SystemVault {
+    fn get(&self, key: &str) -> Option<String> {
+        keyring::Entry::new("Campfire", key)
+            .ok()?
+            .get_password()
+            .ok()
+    }
+
+    fn set(&self, key: &str, secret: &str) -> bool {
+        keyring::Entry::new("Campfire", key)
+            .and_then(|entry| entry.set_password(secret))
+            .is_ok()
+    }
+
+    fn delete(&self, key: &str) {
+        if let Ok(entry) = keyring::Entry::new("Campfire", key) {
+            let _ = entry.delete_credential();
+        }
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
+    vault: Option<Box<dyn Vault>>,
+    /// What the vault holds, so unchanged tokens aren't written again.
+    vaulted: RefCell<HashMap<String, String>>,
 }
 
 impl Store {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+    pub fn new(dir: PathBuf, vault: Option<Box<dyn Vault>>) -> Self {
+        Self {
+            dir,
+            vault,
+            vaulted: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Where tokens are kept, for the About page.
+    pub fn uses_vault(&self) -> bool {
+        self.vault.is_some()
     }
 
     pub fn load(&self) -> Vec<SavedServer> {
         let Ok(bytes) = fs::read(self.dir.join(FILE)) else {
             return Vec::new();
         };
-        serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-            eprintln!("ignoring unreadable {FILE}: {error}");
-            Vec::new()
-        })
+        let mut servers: Vec<SavedServer> =
+            serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                eprintln!("ignoring unreadable {FILE}: {error}");
+                Vec::new()
+            });
+        for server in &mut servers {
+            if server.in_vault {
+                let key = server.vault_key();
+                server.token = self
+                    .vault
+                    .as_ref()
+                    .and_then(|vault| vault.get(&key))
+                    .unwrap_or_default();
+                self.vaulted.borrow_mut().insert(key, server.token.clone());
+            }
+        }
+        servers
     }
 
     pub fn dir(&self) -> &std::path::Path {
@@ -73,9 +143,44 @@ impl Store {
     }
 
     pub fn save(&self, servers: &[SavedServer]) -> std::io::Result<()> {
+        let mut on_disk = servers.to_vec();
+        if let Some(vault) = &self.vault {
+            let mut vaulted = self.vaulted.borrow_mut();
+            for server in &mut on_disk {
+                let key = server.vault_key();
+                if server.token.is_empty() {
+                    if vaulted.remove(&key).is_some() {
+                        vault.delete(&key);
+                    }
+                    server.in_vault = false;
+                    continue;
+                }
+                let stored =
+                    vaulted.get(&key) == Some(&server.token) || vault.set(&key, &server.token);
+                server.in_vault = stored;
+                if stored {
+                    vaulted.insert(key, std::mem::take(&mut server.token));
+                }
+            }
+            // Clear the tokens of servers that are gone.
+            let keys: Vec<String> = servers.iter().map(SavedServer::vault_key).collect();
+            let gone: Vec<String> = vaulted
+                .keys()
+                .filter(|key| !keys.contains(key))
+                .cloned()
+                .collect();
+            for key in gone {
+                vaulted.remove(&key);
+                vault.delete(&key);
+            }
+        } else {
+            for server in &mut on_disk {
+                server.in_vault = false;
+            }
+        }
         self.write(
             FILE,
-            &serde_json::to_vec_pretty(servers).map_err(std::io::Error::other)?,
+            &serde_json::to_vec_pretty(&on_disk).map_err(std::io::Error::other)?,
         )
     }
 
@@ -115,10 +220,53 @@ impl Store {
 mod tests {
     use super::*;
 
+    use std::rc::Rc;
+
+    #[derive(Default, Clone)]
+    struct FakeVault(Rc<RefCell<HashMap<String, String>>>);
+
+    impl Vault for FakeVault {
+        fn get(&self, key: &str) -> Option<String> {
+            self.0.borrow().get(key).cloned()
+        }
+        fn set(&self, key: &str, secret: &str) -> bool {
+            self.0.borrow_mut().insert(key.into(), secret.into());
+            true
+        }
+        fn delete(&self, key: &str) {
+            self.0.borrow_mut().remove(key);
+        }
+    }
+
+    #[test]
+    fn tokens_go_to_the_vault_when_there_is_one() {
+        let dir = std::env::temp_dir().join(format!("campfire-vault-{}", std::process::id()));
+        let vault = FakeVault::default();
+        let store = Store::new(dir.clone(), Some(Box::new(vault.clone())));
+        let address = ServerAddress::new("127.0.0.1:7443", [9; 32]).unwrap();
+        let saved = SavedServer::new(&address, "ash".into(), "secret-token".into());
+        store.save(std::slice::from_ref(&saved)).unwrap();
+        let file = fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(
+            !file.contains("secret-token"),
+            "the token is not in the file"
+        );
+        assert_eq!(vault.0.borrow().len(), 1);
+
+        let reopened = Store::new(dir.clone(), Some(Box::new(vault.clone())));
+        assert_eq!(reopened.load()[0].token, "secret-token");
+        reopened.save(&[]).unwrap();
+        assert!(
+            vault.0.borrow().is_empty(),
+            "forgetting a server clears its token"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn saves_and_loads_servers() {
         let dir = std::env::temp_dir().join(format!("campfire-store-{}", std::process::id()));
-        let store = Store::new(dir.clone());
+        let store = Store::new(dir.clone(), None);
         assert!(store.load().is_empty());
         let address = ServerAddress::new("127.0.0.1:7443", [9; 32]).unwrap();
         let saved = SavedServer::new(&address, "ash".into(), "token".into());

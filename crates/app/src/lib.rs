@@ -4,6 +4,8 @@
 mod actions;
 mod controller;
 mod emoji;
+#[cfg(not(target_os = "android"))]
+mod links;
 mod media;
 mod platform;
 mod render;
@@ -16,8 +18,8 @@ use std::time::Duration;
 
 slint::include_modules!();
 
-/// Run the app, keeping saved servers in `data_dir`.
-pub fn run(data_dir: PathBuf) -> Result<(), slint::PlatformError> {
+/// Run the app, keeping saved servers in `data_dir`, opening `link` if given.
+pub fn run(store: store::Store, link: Option<String>) -> Result<(), slint::PlatformError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("campfire-net")
@@ -26,22 +28,49 @@ pub fn run(data_dir: PathBuf) -> Result<(), slint::PlatformError> {
         .map_err(|error| slint::PlatformError::Other(error.to_string()))?;
     let ui = AppWindow::new()?;
     ui.set_touch_screen(cfg!(target_os = "android"));
-    controller::install(&ui, runtime.handle().clone(), store::Store::new(data_dir));
+    controller::install(&ui, runtime.handle().clone(), store);
+    if let Some(link) = link {
+        controller::with(|c| c.open_link(&link));
+    }
     ui.run()?;
     drop(ui);
     runtime.shutdown_timeout(Duration::from_secs(1));
     Ok(())
 }
 
-/// Desktop entry point. `CAMPFIRE_APP_DIR` overrides where data is kept, which
-/// lets two copies of the app run side by side as different people.
+/// Desktop entry point.
+///
+/// `CAMPFIRE_APP_DIR` overrides where data is kept, which lets two copies of
+/// the app run side by side as different people. Such copies keep tokens in
+/// that folder rather than the system credential store, and don't register
+/// as the handler for invite links.
 #[cfg(not(target_os = "android"))]
 pub fn run_desktop() -> Result<(), slint::PlatformError> {
-    let data_dir = std::env::var_os("CAMPFIRE_APP_DIR")
-        .map(PathBuf::from)
+    let custom = std::env::var_os("CAMPFIRE_APP_DIR").map(PathBuf::from);
+    let data_dir = custom
+        .clone()
         .or_else(|| dirs::data_dir().map(|dir| dir.join("campfire")))
         .unwrap_or_else(|| PathBuf::from("campfire-app-data"));
-    run(data_dir)
+    let link = links::from_args();
+    // Already running: hand over the link (or just come to the front).
+    if links::forward(&data_dir, link.as_deref().unwrap_or("show")) {
+        return Ok(());
+    }
+    let vault: Option<Box<dyn store::Vault>> = if custom.is_some() {
+        None
+    } else {
+        links::register_scheme();
+        Some(Box::new(store::SystemVault))
+    };
+    let listening = links::listen(&data_dir, |message| {
+        let _ = slint::invoke_from_event_loop(move || {
+            controller::with(|c| c.open_link(&message));
+        });
+    });
+    if let Err(error) = listening {
+        eprintln!("can't listen for invite links: {error}");
+    }
+    run(store::Store::new(data_dir, vault), link)
 }
 
 #[cfg(target_os = "android")]
@@ -51,7 +80,7 @@ fn android_main(app: slint::android::AndroidApp) {
         .internal_data_path()
         .unwrap_or_else(|| PathBuf::from("."));
     slint::android::init(app).expect("Slint's Android backend starts");
-    if let Err(error) = run(data_dir) {
+    if let Err(error) = run(store::Store::new(data_dir, None), None) {
         eprintln!("Campfire stopped: {error}");
     }
 }
