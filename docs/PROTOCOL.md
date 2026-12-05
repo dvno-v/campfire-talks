@@ -6,7 +6,7 @@ when the two disagree, the code wins and this page is a bug.
 ## Transport
 
 - QUIC on one UDP port (7443 by default), TLS 1.3 only.
-- ALPN `campfire/2`. The number changes whenever the protocol changes
+- ALPN `campfire/3`. The number changes whenever the protocol changes
   incompatibly, so an old app and a new server fail at the handshake rather
   than misreading each other.
 - TLS server name `campfire`. It carries no meaning: trust comes from the pinned
@@ -203,18 +203,30 @@ keeps them), and the image storage limit (at least 64 MB).
 | `CallState { muted, deafened, sharing_screen }` | in a call | `Ok` |
 | `ShareKeys { keys }` | in a call | `Ok` |
 | `WatchScreen { slot }` | in a call | `Ok` |
+| `CallCode { round, step }` | in a call | `Ok` |
 
 - A connection is in at most one call; joining another leaves the first, and
-  closing the connection leaves too. A call holds at most 16 people. Each
-  member gets a *slot*, a small number naming that device in the call.
+  closing the connection leaves too, as does leaving the group conversation
+  the call is in. A call holds at most 16 people. Each member gets a *slot*,
+  a small number naming that device in the call.
 - `public_key` is the device's X25519 key for this call. `ShareKeys` passes
   each sealed media key (at most 128 bytes) to the one member in its
   `to_slot`, who receives `KeyShared`. See [CALLS.md](CALLS.md) for what is
   inside.
 - `WatchScreen { slot: Some(n) }` asks for the screen shared from slot `n`;
   `None` stops.
+- Each member in the list (`VoiceParticipant`) carries the call code's
+  `round`, the same for everyone and new whenever someone joins or leaves,
+  and the member's `commitment` and `reveal` for that round once sent.
+  `CallCode` sends them: `step` is `Commit(hash)` and then `Reveal(value)`.
+  A step for another round is ignored; a different commitment or value for
+  the same round, or a value before a commitment, is refused (`Conflict`).
+  [CALLS.md](CALLS.md) has the exchange.
 - Everyone who can see the channel receives `CallChanged` with the full list
   of members whenever it changes, and the snapshot lists the calls going on.
+- Each person's call requests may cause at most 128 events a second, 512 at
+  once (a `ShareKeys` counts one per key); beyond that they're refused with
+  `RateLimited`.
 
 **Media datagrams.** Audio and screen pictures travel as QUIC datagrams on
 the same connection, never on streams. What an app sends:
@@ -234,14 +246,16 @@ version (1) | kind (1) | slot (u16) | sequence (u32) | payload
 | --- | --- | --- |
 | 1 audio | everyone else in the call who isn't deafened | encrypted Opus |
 | 2 video | those watching the sender, while the sender says it is sharing | encrypted screen tile piece ("sharp text") |
-| 3 keyframe request | the member in the slot named by the payload | that slot (u16) |
+| 3 keyframe request | the member in the slot named by the payload, if the sender is watching that member's screen | that slot (u16) |
 | 4 screen video | those watching the sender, while the sender says it is sharing | encrypted piece of an H.264 picture |
 | 5 screen sound | those watching the sender, while the sender says it is sharing | encrypted stereo Opus |
-| 6 resend request | the member in the slot named by the payload | that slot (u16), a picture number (u32), and up to 256 piece numbers (u16 each); no piece numbers means the whole picture |
+| 6 resend request | the member in the slot named by the payload, if the sender is watching that member's screen | that slot (u16), a picture number (u32), and up to 256 piece numbers (u16 each); no piece numbers means the whole picture |
 
 The version is 1. Datagrams over 1,200 bytes, of unknown kinds, or from
-connections not in a call are dropped, and each connection may send at most
-1.25 MB of media per second.
+connections not in a call are dropped. Each connection may send at most
+1.25 MB of media per second, of which 16 kB of audio, and the server passes
+on at most 6.25 MB per second from each member, counting every copy; what's
+over is dropped.
 
 ## Roles
 
@@ -269,7 +283,7 @@ Acting on someone always needs a higher role than theirs.
 | `PresenceChanged` | Someone's first connection opened or last one closed |
 | `ReadMarker`, `NotifyChanged` | Your own read position or notification choice, from another device |
 | `ServerUpdated` | Name or settings changed |
-| `CallChanged` | Someone joined or left a call, or muted, deafened, or started or stopped sharing |
+| `CallChanged` | Someone joined or left a call, muted, deafened, started or stopped sharing, or sent a call-code step |
 | `KeyShared` | A call member handed you their media key |
 | `ScreenWatchers` | While you share your screen: how many are watching |
 | `GifAdded`, `GifRemoved` | The GIF library changed |
@@ -331,4 +345,6 @@ These live in `campfire_proto::validate`, shared by the server and the apps.
 | Concurrent requests per connection | 32 |
 | People in one call | 16 |
 | Media datagram size | 1,200 bytes |
-| Media sent per connection | 600 kB per second |
+| Media sent per connection | 1.25 MB per second, of which 16 kB of audio |
+| Media passed on from one call member, every copy counted | 6.25 MB per second |
+| Events caused by one person's call requests | 128 per second, 512 at once |

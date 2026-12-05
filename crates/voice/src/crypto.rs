@@ -5,8 +5,9 @@
 //! its media key to every other member with a key derived from their X25519
 //! agreement, and the server only relays the sealed result. Media is
 //! encrypted with ChaCha20-Poly1305 under the sender's media key, with the
-//! datagram header as associated data. When someone leaves, everyone makes
-//! a new media key, so the leaver can't follow what comes after.
+//! datagram header as associated data. When someone joins or leaves,
+//! everyone makes a new media key, so a newcomer can't read what came before
+//! and a leaver can't follow what comes after.
 
 use std::time::{Duration, Instant};
 
@@ -61,7 +62,7 @@ impl MediaKey {
         })
     }
 
-    /// The next key, for after someone leaves.
+    /// The next key, for after someone joins or leaves.
     pub fn next(&self) -> Result<Self, CryptoError> {
         Self::random(self.epoch.wrapping_add(1))
     }
