@@ -225,6 +225,7 @@ async fn authed_request(
         } => calls::set_state(state, conn, muted, deafened, sharing_screen)?,
         R::ShareKeys { keys } => calls::share_keys(state, conn, keys)?,
         R::WatchScreen { slot } => calls::watch(state, conn, slot)?,
+        R::CallCode { round, step } => calls::code(state, conn, round, step)?,
         R::SearchGifs { query } => media::search_gifs(state, query).await?,
         R::AddGif { media, tags } => media::add_gif(state, user, media, tags).await?,
         R::RemoveGif { id } => media::remove_gif(state, user, id).await?,

@@ -247,5 +247,6 @@ pub(super) async fn leave_direct(state: &State, user: User, channel: ChannelId) 
         Audience::Users(vec![user.id]),
         Event::ChannelDeleted(channel.id),
     );
+    super::calls::left_channel(state, &channel, user.id);
     Ok(Response::Ok)
 }

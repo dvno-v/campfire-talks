@@ -1,6 +1,7 @@
-//! Calls in Campfire: end-to-end media encryption and the audio engine,
-//! shared by the desktop and Android apps.
+//! Calls in Campfire: end-to-end media encryption, the call code, and the
+//! audio engine, shared by the desktop and Android apps.
 
+pub mod code;
 pub mod core;
 pub mod crypto;
 pub mod engine;
