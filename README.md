@@ -201,9 +201,9 @@ cargo fmt --all
 | `ui/` | The design system shared by both apps: colours, the Inter font, Lucide icons, controls |
 
 On Linux the chat app needs a few development packages to build: fontconfig
-and ALSA, plus PipeWire, libclang, GBM, XCB, and Wayland for screen sharing
-(`libfontconfig-dev libasound2-dev libpipewire-0.3-dev libclang-dev
-libgbm-dev libxcb1-dev libwayland-dev` on Debian and Ubuntu). Building the
+and ALSA, plus PipeWire, libclang, GBM, EGL, XCB, and Wayland for screen
+sharing (`libfontconfig-dev libasound2-dev libpipewire-0.3-dev libclang-dev
+libgbm-dev libegl-dev libxcb1-dev libwayland-dev` on Debian and Ubuntu). Building the
 Android APK needs the Android SDK and NDK, a JDK, and `cargo install
 cargo-apk2`; see the `android` job in `.github/workflows/rust.yml`.
 
