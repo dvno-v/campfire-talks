@@ -116,7 +116,9 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   decode at once.
 - Total image storage has a ceiling the owner sets (2 GB by default).
 - Deleting a message, a channel, or an account deletes its image files at
-  once; unsent uploads are deleted after an hour.
+  once, as does a direct conversation that ends because an account was
+  deleted. Images still used elsewhere, such as GIF library entries others
+  added, stay. Unsent uploads are deleted after an hour.
 
 ### Backups
 

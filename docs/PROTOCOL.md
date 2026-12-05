@@ -166,8 +166,10 @@ lower role than their own (see [roles](#roles)).
   only, or nothing); with a channel it overrides the default, or clears the
   override when `mode` is empty.
 - `DeleteAccount` erases the account with its messages, reactions, uploads,
-  and the GIFs it added. If it owns the server, ownership passes to the member
-  `DeletionPlan` names: the highest role, then the longest there.
+  and the GIFs it added. Images other people uploaded stay wherever else they
+  are used. A direct conversation left with one person ends, with its call.
+  If it owns the server, ownership passes to the member `DeletionPlan` names:
+  the highest role, then the longest there.
 
 ### Server
 

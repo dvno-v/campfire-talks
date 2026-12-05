@@ -867,6 +867,80 @@ async fn account_controls() {
 }
 
 #[tokio::test]
+async fn deleting_an_account_leaves_other_peoples_images_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, mut owner_events, _) = server_with_owner(dir.path()).await;
+    let (birch, _birch_events, _) = join(&server, "birch").await;
+    let (cedar, _cedar_events, cedar_session) = join(&server, "cedar").await;
+    let general = general(&owner).await;
+    let file = |id: i64| dir.path().join("media").join(id.to_string());
+
+    // Birch's GIF goes in the library and gets used by everyone.
+    let dance = birch.upload("dance.gif", &gif()).await.unwrap();
+    let gif = birch.add_gif(dance.id, vec!["dance".into()]).await.unwrap();
+    let from_birch = birch
+        .send_message(general, "look", None, vec![dance.id])
+        .await
+        .unwrap();
+    let from_owner = owner
+        .send_message(general, "ha", None, vec![dance.id])
+        .await
+        .unwrap();
+    cedar
+        .send_message(general, "me too", None, vec![dance.id])
+        .await
+        .unwrap();
+    // Cedar's own picture, and a call in a conversation with the owner.
+    let photo = cedar.upload("cedar.png", &png()).await.unwrap();
+    cedar
+        .send_message(general, "", None, vec![photo.id])
+        .await
+        .unwrap();
+    let owner_id = owner.snapshot().await.unwrap().me.id;
+    let direct = cedar.open_direct(vec![owner_id]).await.unwrap();
+    let shared = owner.upload("for-cedar.png", &png()).await.unwrap();
+    owner
+        .send_message(direct.id, "", None, vec![shared.id])
+        .await
+        .unwrap();
+    owner.join_call(direct.id, [1; 32]).await.unwrap();
+    cedar.join_call(direct.id, [2; 32]).await.unwrap();
+
+    cedar.delete_account(PASSWORD).await.unwrap();
+    wait_for(&mut owner_events, |event| match event {
+        Event::MemberDeleted(id) if id == cedar_session.user.id => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // The GIF is still in the library and on everyone else's messages.
+    let library = owner.search_gifs("dance").await.unwrap();
+    assert_eq!(
+        library.iter().map(|g| g.id).collect::<Vec<_>>(),
+        vec![gif.id]
+    );
+    let history = owner.history(general, None, 10).await.unwrap();
+    for sent in [&from_birch, &from_owner] {
+        let kept = history.iter().find(|m| m.id == sent.id).unwrap();
+        assert_eq!(kept.attachments, vec![dance.clone()]);
+    }
+    assert!(owner.download(dance.id, false).await.is_ok());
+    assert!(file(dance.id).exists());
+    // Cedar's own picture is gone, and so is the emptied conversation with
+    // its images and its call.
+    assert_eq!(
+        api_code(owner.download(photo.id, false).await),
+        ErrorCode::NotFound
+    );
+    assert!(!file(photo.id).exists());
+    assert!(!file(shared.id).exists());
+    let snapshot = owner.snapshot().await.unwrap();
+    assert!(!snapshot.channels.iter().any(|c| c.id == direct.id));
+    assert!(snapshot.calls.is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn data_and_identity_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let (server, owner, _events, _) = server_with_owner(dir.path()).await;

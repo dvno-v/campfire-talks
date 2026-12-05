@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use campfire_proto::{
-    ChannelId, DeletionPlan, ErrorCode, Event, MediaId, MemberStatus, NotifyMode, PASSWORD_MAX,
-    Response, Role, SessionInfo, User, UserId, close, validate,
+    ChannelId, DeletionPlan, ErrorCode, Event, GifId, MediaId, MemberStatus, NotifyMode,
+    PASSWORD_MAX, Response, Role, SessionInfo, User, UserId, close, validate,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -572,7 +572,9 @@ pub(super) async fn deletion_plan(state: &State, user: User) -> Outcome {
 }
 
 /// Erase the account and what it published: messages, reactions, uploads,
-/// and GIFs it added. Ownership passes to the plan's successor.
+/// and GIFs it added. Ownership passes to the plan's successor. Other
+/// people's images stay wherever else they are used, and the GIF library
+/// keeps what others added.
 pub(super) async fn delete(state: &State, conn: &Conn, user: User, password: String) -> Outcome {
     check_password(state, user.id, password).await?;
     let (successor, removed_media, removed_gifs, emptied) = state
@@ -587,55 +589,66 @@ pub(super) async fn delete(state: &State, conn: &Conn, user: User, password: Str
             if let Some(next) = successor {
                 transaction.execute("UPDATE users SET role = 'owner' WHERE id = ?1", [next])?;
             }
-            let media: Vec<MediaId> = transaction
-                .prepare(
-                    "SELECT id FROM media WHERE uploader_id = ?1
-                     UNION SELECT a.media_id FROM attachments a
-                     JOIN messages m ON m.id = a.message_id WHERE m.author_id = ?1",
-                )?
+            // Their own uploads are erased everywhere, library included;
+            // anything else only loses their messages and library entries,
+            // and is deleted below only if nothing else uses it.
+            const OWN_MEDIA: &str = "SELECT id FROM media WHERE uploader_id = ?1";
+            let gifs: Vec<(GifId, MediaId)> = transaction
+                .prepare(&format!(
+                    "SELECT id, media_id FROM gifs WHERE added_by = ?1 OR media_id IN ({OWN_MEDIA})"
+                ))?
+                .query_map([user.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut candidates: Vec<MediaId> = transaction
+                .prepare(OWN_MEDIA)?
                 .query_map([user.id], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
-            let mut gifs: Vec<i64> = transaction
-                .prepare("SELECT id FROM gifs WHERE added_by = ?1")?
-                .query_map([user.id], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            for id in &media {
-                let gif: Option<i64> = transaction
-                    .query_row("SELECT id FROM gifs WHERE media_id = ?1", [id], |row| {
-                        row.get(0)
-                    })
-                    .optional()?;
-                if let Some(gif) = gif.filter(|gif| !gifs.contains(gif)) {
-                    gifs.push(gif);
-                }
-            }
-            for id in &gifs {
-                transaction.execute("DELETE FROM gifs WHERE id = ?1", [id])?;
-            }
-            for id in &media {
-                transaction.execute("DELETE FROM attachments WHERE media_id = ?1", [id])?;
-            }
+            candidates.extend(gifs.iter().map(|(_, media)| *media));
+            candidates.extend(db::attached_media(
+                &transaction,
+                "SELECT id FROM messages WHERE author_id = ?1",
+                [user.id],
+            )?);
+            transaction.execute(
+                &format!("DELETE FROM gifs WHERE added_by = ?1 OR media_id IN ({OWN_MEDIA})"),
+                [user.id],
+            )?;
+            transaction.execute(
+                &format!("DELETE FROM attachments WHERE media_id IN ({OWN_MEDIA})"),
+                [user.id],
+            )?;
             transaction.execute("DELETE FROM messages WHERE author_id = ?1", [user.id])?;
-            let removed = crate::db::delete_unreferenced_media(&transaction, &media)?;
+
+            // A conversation with one person left in it is over, along with
+            // its messages and images.
             let direct: Vec<ChannelId> = transaction
                 .prepare("SELECT channel_id FROM channel_members WHERE user_id = ?1")?
                 .query_map([user.id], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
-            transaction.execute("DELETE FROM users WHERE id = ?1", [user.id])?;
-            // A conversation with one person left in it is over.
             let mut emptied = Vec::new();
             for channel in direct {
-                let left: i64 = transaction.query_row(
-                    "SELECT count(*) FROM channel_members WHERE channel_id = ?1",
-                    [channel],
-                    |row| row.get(0),
-                )?;
-                if left < 2 {
+                let others: Vec<UserId> = transaction
+                    .prepare(
+                        "SELECT user_id FROM channel_members WHERE channel_id = ?1 AND user_id != ?2",
+                    )?
+                    .query_map(params![channel, user.id], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                if others.len() < 2 {
+                    candidates.extend(db::attached_media(
+                        &transaction,
+                        "SELECT id FROM messages WHERE channel_id = ?1",
+                        [channel],
+                    )?);
                     transaction.execute("DELETE FROM channels WHERE id = ?1", [channel])?;
-                    emptied.push(channel);
+                    emptied.push((channel, others));
                 }
             }
+            transaction.execute("DELETE FROM users WHERE id = ?1", [user.id])?;
+            candidates.sort_unstable();
+            candidates.dedup();
+            let removed = db::delete_unreferenced_media(&transaction, &candidates)?;
             transaction.commit()?;
+            let gifs: Vec<GifId> = gifs.into_iter().map(|(gif, _)| gif).collect();
             Ok((successor, removed, gifs, emptied))
         })
         .await?;
@@ -652,8 +665,10 @@ pub(super) async fn delete(state: &State, conn: &Conn, user: User, password: Str
     for gif in removed_gifs {
         state.publish(Event::GifRemoved(gif));
     }
-    for channel in emptied {
-        state.publish(Event::ChannelDeleted(channel));
+    for (channel, others) in emptied {
+        // Anyone still in a call there is dropped from it.
+        state.calls.end(channel);
+        state.publish_to(Audience::Users(others), Event::ChannelDeleted(channel));
     }
     state.publish(Event::MemberDeleted(user.id));
     if let Some(next) = successor
