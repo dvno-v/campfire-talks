@@ -240,6 +240,24 @@ async fn friends_join_and_chat() {
         .await
         .unwrap();
     assert_eq!(changed.topic, "Fridays at eight");
+    // One bad change refuses the whole request.
+    assert_eq!(
+        api_code(
+            owner
+                .update_channel(
+                    channel.id,
+                    ChannelChanges {
+                        name: Some("renamed".into()),
+                        slow_mode_secs: Some(7 * 60 * 60),
+                        ..Default::default()
+                    },
+                )
+                .await
+        ),
+        ErrorCode::InvalidInput
+    );
+    let unchanged = owner.snapshot().await.unwrap().channels;
+    assert!(unchanged.iter().any(|c| c.name == "game-night"));
     assert_eq!(
         api_code(
             friend
