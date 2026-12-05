@@ -15,4 +15,7 @@ tracing = "0.1.44"
 
 [dev-dependencies]
 campfire-server = { path = "../server" }
+gif = "0.14.2"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde_json = "1.0.154"
 tempfile = "3.27.0"

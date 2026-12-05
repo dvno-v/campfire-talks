@@ -1,7 +1,7 @@
 //! Passwords, session tokens, invite codes, and the login rate limiter.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::hash::Hash;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -58,17 +58,18 @@ pub fn random_code() -> String {
     URL_SAFE_NO_PAD.encode(random_bytes::<15>())
 }
 
-/// Fixed-window limit on authentication attempts per remote address.
+/// Fixed-window limit on attempts per key: logins per remote address, or
+/// messages per member.
 ///
-/// Addresses live only in memory and are forgotten once their window ends:
-/// [`RateLimiter::prune`] runs every window, and every check prunes too.
-pub struct RateLimiter {
+/// Keys live only in memory and are forgotten once their window ends:
+/// [`RateLimiter::prune`] runs every minute.
+pub struct RateLimiter<K> {
     limit: u32,
     window: Duration,
-    attempts: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    attempts: Mutex<HashMap<K, (Instant, u32)>>,
 }
 
-impl RateLimiter {
+impl<K: Hash + Eq> RateLimiter<K> {
     pub fn new(limit: u32, window: Duration) -> Self {
         Self {
             limit,
@@ -77,23 +78,23 @@ impl RateLimiter {
         }
     }
 
-    fn attempts(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, (Instant, u32)>> {
+    fn attempts(&self) -> std::sync::MutexGuard<'_, HashMap<K, (Instant, u32)>> {
         self.attempts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Forget every address whose window has ended.
+    /// Forget every key whose window has ended.
     pub fn prune(&self) {
         let now = Instant::now();
         self.attempts()
             .retain(|_, (start, _)| now.duration_since(*start) < self.window);
     }
 
-    pub fn allow(&self, address: IpAddr) -> bool {
+    pub fn allow(&self, key: K) -> bool {
         let now = Instant::now();
         let mut attempts = self.attempts();
-        let entry = attempts.entry(address).or_insert((now, 0));
+        let entry = attempts.entry(key).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
             *entry = (now, 0);
         }
@@ -110,6 +111,7 @@ impl RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
     #[test]
     fn passwords_verify_only_against_their_own_hash() {
@@ -132,7 +134,7 @@ mod tests {
     #[test]
     fn rate_limiter_forgets_addresses_after_the_window() {
         let limiter = RateLimiter::new(2, Duration::from_millis(20));
-        assert!(limiter.allow("192.0.2.1".parse().unwrap()));
+        assert!(limiter.allow("192.0.2.1".parse::<IpAddr>().unwrap()));
         std::thread::sleep(Duration::from_millis(30));
         limiter.prune();
         assert_eq!(limiter.tracked(), 0);

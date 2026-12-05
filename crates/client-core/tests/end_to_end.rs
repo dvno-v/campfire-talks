@@ -2,11 +2,15 @@
 
 use std::time::Duration;
 
-use campfire_client::proto::{ApiError, ErrorCode, Event, InviteLink, Role, close};
-use campfire_client::{Client, ClientError, Events};
+use campfire_client::proto::{
+    ApiError, ChannelChanges, ChannelKind, ErrorCode, Event, InviteLink, MediaKind, MemberStatus,
+    Message, NotifyMode, Role, ServerChanges, close,
+};
+use campfire_client::{Client, ClientError, Events, Session};
 use campfire_server::{Config, ServerHandle};
 
 const PASSWORD: &str = "a long enough password";
+const DEVICE: &str = "test device";
 
 async fn start(dir: &std::path::Path) -> ServerHandle {
     campfire_server::start(Config {
@@ -26,6 +30,29 @@ async fn next_event(events: &mut Events) -> Event {
         .expect("event stream open")
 }
 
+/// The next event that isn't about presence or typing.
+async fn next_change(events: &mut Events) -> Event {
+    loop {
+        match next_event(events).await {
+            Event::PresenceChanged { .. } | Event::Typing { .. } => {}
+            other => return other,
+        }
+    }
+}
+
+async fn no_event(events: &mut Events) {
+    let quiet = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match events.recv().await {
+                Some(Event::PresenceChanged { .. }) => {}
+                other => return other,
+            }
+        }
+    })
+    .await;
+    assert!(quiet.is_err(), "expected no event, got {quiet:?}");
+}
+
 fn api_code(result: Result<impl std::fmt::Debug, ClientError>) -> ErrorCode {
     match result {
         Err(ClientError::Api(ApiError { code, .. })) => code,
@@ -42,11 +69,62 @@ async fn server_with_owner(dir: &std::path::Path) -> (ServerHandle, Client, Even
         .expect("fresh server has an owner invite");
     let (owner, owner_events) = Client::connect(&owner_invite.server).await.unwrap();
     let session = owner
-        .register(&owner_invite, "ash", PASSWORD)
+        .register(&owner_invite, "ash", PASSWORD, DEVICE)
         .await
         .unwrap();
     assert_eq!(session.user.role, Role::Owner);
     (server, owner, owner_events, owner_invite)
+}
+
+async fn join(server: &ServerHandle, name: &str) -> (Client, Events, Session) {
+    let invite = server
+        .create_invite(1, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let (client, events) = Client::connect(&invite.server).await.unwrap();
+    let session = client
+        .register(&invite, name, PASSWORD, DEVICE)
+        .await
+        .unwrap();
+    (client, events, session)
+}
+
+async fn general(client: &Client) -> i64 {
+    client
+        .snapshot()
+        .await
+        .unwrap()
+        .channels
+        .iter()
+        .find(|c| c.name == "general")
+        .unwrap()
+        .id
+}
+
+fn png() -> Vec<u8> {
+    let image = image::RgbImage::from_pixel(640, 480, image::Rgb([240, 138, 60]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+fn gif() -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = gif::Encoder::new(&mut out, 8, 8, &[0, 0, 0, 255, 255, 255]).unwrap();
+        encoder.set_repeat(gif::Repeat::Infinite).unwrap();
+        for index in 0..4u8 {
+            let frame = gif::Frame {
+                width: 8,
+                height: 8,
+                delay: 10,
+                buffer: vec![index % 2; 64].into(),
+                ..Default::default()
+            };
+            encoder.write_frame(&frame).unwrap();
+        }
+    }
+    out
 }
 
 #[tokio::test]
@@ -57,7 +135,11 @@ async fn friends_join_and_chat() {
     // The owner invite is single-use.
     let (stranger, _) = Client::connect(&owner_invite.server).await.unwrap();
     assert_eq!(
-        api_code(stranger.register(&owner_invite, "mallory", PASSWORD).await),
+        api_code(
+            stranger
+                .register(&owner_invite, "mallory", PASSWORD, DEVICE)
+                .await
+        ),
         ErrorCode::InvalidCredentials
     );
 
@@ -70,7 +152,10 @@ async fn friends_join_and_chat() {
         .parse()
         .expect("link survives sharing as text");
     let (friend, mut friend_events) = Client::connect(&invite.server).await.unwrap();
-    let joined = friend.register(&invite, "birch", PASSWORD).await.unwrap();
+    let joined = friend
+        .register(&invite, "birch", PASSWORD, DEVICE)
+        .await
+        .unwrap();
     assert_eq!(joined.user.role, Role::Member);
     assert_eq!(
         next_event(&mut owner_events).await,
@@ -85,26 +170,21 @@ async fn friends_join_and_chat() {
     );
 
     let snapshot = friend.snapshot().await.unwrap();
-    assert_eq!(snapshot.server_name, "Test Fire");
+    assert_eq!(snapshot.server.name, "Test Fire");
     assert_eq!(snapshot.me, joined.user);
     assert_eq!(snapshot.members.len(), 2);
-    let general = snapshot
-        .channels
-        .iter()
-        .find(|c| c.name == "general")
-        .unwrap()
-        .id;
+    let general = general(&friend).await;
 
     let sent = friend
-        .send_message(general, "hello campfire")
+        .send_message(general, "hello campfire", None, vec![])
         .await
         .unwrap();
     assert_eq!(
-        next_event(&mut owner_events).await,
+        next_change(&mut owner_events).await,
         Event::MessageCreated(sent.clone())
     );
     assert_eq!(
-        next_event(&mut friend_events).await,
+        next_change(&mut friend_events).await,
         Event::MessageCreated(sent.clone())
     );
     assert_eq!(
@@ -124,7 +204,7 @@ async fn friends_join_and_chat() {
         ErrorCode::Forbidden
     );
     assert_eq!(
-        api_code(friend.send_message(general, "   ").await),
+        api_code(friend.send_message(general, "   ", None, vec![]).await),
         ErrorCode::InvalidInput
     );
     assert_eq!(
@@ -135,14 +215,433 @@ async fn friends_join_and_chat() {
     let channel = owner.create_channel("  Game Night ").await.unwrap();
     assert_eq!(channel.name, "game-night");
     assert_eq!(
-        next_event(&mut friend_events).await,
-        Event::ChannelCreated(channel)
+        next_change(&mut friend_events).await,
+        Event::ChannelUpdated(channel.clone())
     );
     assert_eq!(
         api_code(owner.create_channel("game-night").await),
         ErrorCode::Conflict
     );
 
+    // Channel rules: an announcements channel and slow mode.
+    let changed = owner
+        .update_channel(
+            channel.id,
+            ChannelChanges {
+                topic: Some("Fridays at eight".into()),
+                post_role: Some(Role::Moderator),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.topic, "Fridays at eight");
+    assert_eq!(
+        api_code(
+            friend
+                .send_message(channel.id, "can I?", None, vec![])
+                .await
+        ),
+        ErrorCode::Forbidden
+    );
+    owner
+        .update_channel(
+            channel.id,
+            ChannelChanges {
+                post_role: Some(Role::Member),
+                slow_mode_secs: Some(60),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    friend
+        .send_message(channel.id, "first", None, vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        api_code(
+            friend
+                .send_message(channel.id, "second", None, vec![])
+                .await
+        ),
+        ErrorCode::RateLimited
+    );
+    owner
+        .send_message(channel.id, "admins are exempt", None, vec![])
+        .await
+        .unwrap();
+    owner
+        .send_message(channel.id, "from slow mode", None, vec![])
+        .await
+        .unwrap();
+
+    owner.delete_channel(channel.id).await.unwrap();
+    assert_eq!(
+        api_code(owner.delete_channel(general).await),
+        ErrorCode::InvalidInput,
+        "the last channel stays"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn messages_can_be_edited_replied_to_reacted_and_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, _owner_events, _) = server_with_owner(dir.path()).await;
+    let (birch, mut birch_events, birch_session) = join(&server, "birch").await;
+    let (cedar, _cedar_events, _) = join(&server, "cedar").await;
+    let general = general(&owner).await;
+
+    let question = birch
+        .send_message(general, "pizza tonight?", None, vec![])
+        .await
+        .unwrap();
+    let answer = cedar
+        .send_message(general, "yes, @birch!", Some(question.id), vec![])
+        .await
+        .unwrap();
+    let reply = answer.reply.clone().expect("reply preview");
+    assert_eq!(
+        (reply.id, reply.author, reply.excerpt.as_str()),
+        (question.id, Some(birch_session.user.id), "pizza tonight?")
+    );
+
+    // Mentions and unread counts.
+    let state = |snapshot: &campfire_client::proto::Snapshot| {
+        snapshot
+            .states
+            .iter()
+            .find(|s| s.channel == general)
+            .cloned()
+            .unwrap()
+    };
+    let before = state(&birch.snapshot().await.unwrap());
+    assert_eq!((before.unread, before.mentions), (1, 1));
+    birch.mark_read(general, answer.id).await.unwrap();
+    let after = state(&birch.snapshot().await.unwrap());
+    assert_eq!((after.unread, after.last_read), (0, answer.id));
+
+    // Reactions.
+    cedar.react(question.id, "👍", true).await.unwrap();
+    owner.react(question.id, "👍", true).await.unwrap();
+    assert_eq!(
+        api_code(owner.react(question.id, "nope", true).await),
+        ErrorCode::InvalidInput
+    );
+    let reacted = &birch.history(general, None, 10).await.unwrap()[1];
+    assert_eq!(reacted.reactions.len(), 1);
+    assert_eq!(reacted.reactions[0].users.len(), 2);
+    cedar.react(question.id, "👍", false).await.unwrap();
+
+    // Only the author edits; moderators delete messages of lower roles.
+    assert_eq!(
+        api_code(cedar.edit_message(question.id, "hijacked").await),
+        ErrorCode::Forbidden
+    );
+    let edited = birch
+        .edit_message(question.id, "pizza tonight at 8?")
+        .await
+        .unwrap();
+    assert!(edited.edited_at.is_some());
+    assert_eq!(
+        api_code(cedar.delete_message(question.id).await),
+        ErrorCode::Forbidden
+    );
+    owner
+        .set_role(birch_session.user.id, Role::Moderator)
+        .await
+        .unwrap();
+    birch.delete_message(answer.id).await.unwrap();
+    loop {
+        if let Event::MessageDeleted { message, .. } = next_change(&mut birch_events).await {
+            assert_eq!(message, answer.id);
+            break;
+        }
+    }
+    let owner_note = owner
+        .send_message(general, "owner's words", None, vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        api_code(birch.delete_message(owner_note.id).await),
+        ErrorCode::Forbidden,
+        "moderators can't delete the owner's messages"
+    );
+
+    // Search finds words and word starts, newest first.
+    let found = cedar.search("pizz", None, None).await.unwrap();
+    assert_eq!(
+        found.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![question.id]
+    );
+    assert!(
+        cedar
+            .search("hijacked", None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_conversations_stay_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, mut owner_events, _) = server_with_owner(dir.path()).await;
+    let (birch, mut birch_events, birch_session) = join(&server, "birch").await;
+    let (cedar, mut cedar_events, cedar_session) = join(&server, "cedar").await;
+    let owner_id = owner.snapshot().await.unwrap().me.id;
+    // Let the join and presence events settle.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while cedar_events.try_recv().is_ok() {}
+    while owner_events.try_recv().is_ok() {}
+    while birch_events.try_recv().is_ok() {}
+
+    let direct = owner
+        .open_direct(vec![birch_session.user.id])
+        .await
+        .unwrap();
+    assert_eq!(direct.kind, ChannelKind::Direct);
+    assert_eq!(direct.members, {
+        let mut members = vec![owner_id, birch_session.user.id];
+        members.sort();
+        members
+    });
+    assert_eq!(
+        next_change(&mut birch_events).await,
+        Event::ChannelUpdated(direct.clone())
+    );
+    assert_eq!(
+        birch.open_direct(vec![owner_id]).await.unwrap().id,
+        direct.id,
+        "the same two people share one conversation"
+    );
+
+    assert_eq!(
+        next_change(&mut owner_events).await,
+        Event::ChannelUpdated(direct.clone()),
+        "the starter hears about it too"
+    );
+    let secret = birch
+        .send_message(direct.id, "surprise party for cedar", None, vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        next_change(&mut owner_events).await,
+        Event::MessageCreated(secret.clone())
+    );
+    no_event(&mut cedar_events).await;
+    assert_eq!(
+        api_code(cedar.history(direct.id, None, 10).await),
+        ErrorCode::NotFound
+    );
+    assert!(
+        cedar
+            .search("surprise", None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !cedar
+            .snapshot()
+            .await
+            .unwrap()
+            .channels
+            .iter()
+            .any(|c| c.id == direct.id)
+    );
+
+    // Groups can be named and left; one-to-one conversations can't be left.
+    assert_eq!(
+        api_code(birch.leave_direct(direct.id).await),
+        ErrorCode::InvalidInput
+    );
+    let group = owner
+        .open_direct(vec![birch_session.user.id, cedar_session.user.id])
+        .await
+        .unwrap();
+    let named = cedar
+        .update_channel(
+            group.id,
+            ChannelChanges {
+                name: Some("Party planning".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(named.name, "Party planning");
+    cedar.leave_direct(group.id).await.unwrap();
+    assert_eq!(
+        api_code(cedar.history(group.id, None, 10).await),
+        ErrorCode::NotFound
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn removed_members_can_return_but_banned_ones_cannot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, _owner_events, _) = server_with_owner(dir.path()).await;
+    let (birch, _birch_events, birch_session) = join(&server, "birch").await;
+    let (cedar, mut cedar_events, cedar_session) = join(&server, "cedar").await;
+    let birch_id = birch_session.user.id;
+    let cedar_id = cedar_session.user.id;
+    let general = general(&owner).await;
+    cedar
+        .send_message(general, "words that stay", None, vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        api_code(birch.remove_member(cedar_id, false).await),
+        ErrorCode::Forbidden,
+        "members can't remove anyone"
+    );
+    owner.set_role(birch_id, Role::Moderator).await.unwrap();
+    assert_eq!(
+        api_code(birch.set_role(cedar_id, Role::Moderator).await),
+        ErrorCode::Forbidden,
+        "moderators can't hand out their own role"
+    );
+    birch.remove_member(cedar_id, false).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while cedar_events.recv().await.is_some() {}
+    })
+    .await;
+    assert!(closed.is_ok());
+    assert_eq!(cedar.server_close_code(), Some(close::REMOVED));
+
+    let (again, _) = Client::connect(server.address()).await.unwrap();
+    assert_eq!(
+        api_code(again.login("cedar", PASSWORD, DEVICE).await),
+        ErrorCode::Forbidden
+    );
+    let history = owner.history(general, None, 10).await.unwrap();
+    assert_eq!(history[0].body, "words that stay");
+
+    // A new invite brings the same account back.
+    let invite = server
+        .create_invite(1, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let back = again
+        .register(&invite, "cedar", PASSWORD, DEVICE)
+        .await
+        .unwrap();
+    assert_eq!(back.user.id, cedar_id);
+    assert_eq!(back.user.status, MemberStatus::Active);
+    let (impostor, _) = Client::connect(server.address()).await.unwrap();
+    let invite = server
+        .create_invite(1, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert_eq!(
+        api_code(
+            impostor
+                .register(&invite, "cedar", "somebody else's password", DEVICE)
+                .await
+        ),
+        ErrorCode::Conflict
+    );
+
+    // Banned members can't come back until unbanned.
+    birch.remove_member(cedar_id, true).await.unwrap();
+    let (banned, _) = Client::connect(server.address()).await.unwrap();
+    assert_eq!(
+        api_code(banned.register(&invite, "cedar", PASSWORD, DEVICE).await),
+        ErrorCode::Forbidden
+    );
+    birch.unban(cedar_id).await.unwrap();
+    banned
+        .register(&invite, "cedar", PASSWORD, DEVICE)
+        .await
+        .unwrap();
+
+    // Ownership can be handed over.
+    owner.set_role(birch_id, Role::Owner).await.unwrap();
+    let members = owner.snapshot().await.unwrap().members;
+    let role = |name: &str| members.iter().find(|m| m.username == name).unwrap().role;
+    assert_eq!((role("birch"), role("ash")), (Role::Owner, Role::Admin));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn images_and_the_gif_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, _owner_events, _) = server_with_owner(dir.path()).await;
+    let (birch, _birch_events, _) = join(&server, "birch").await;
+    let general = general(&owner).await;
+
+    let photo = owner.upload("holiday.png", &png()).await.unwrap();
+    assert_eq!((photo.width, photo.height), (640, 480));
+    assert_eq!(photo.name, "holiday.png");
+    assert_eq!(
+        api_code(birch.send_message(general, "", None, vec![photo.id]).await),
+        ErrorCode::Forbidden,
+        "nobody else can send your upload"
+    );
+    assert_eq!(
+        api_code(birch.download(photo.id, false).await),
+        ErrorCode::NotFound,
+        "an unsent upload is private"
+    );
+    let posted = owner
+        .send_message(general, "", None, vec![photo.id])
+        .await
+        .unwrap();
+    assert_eq!(posted.attachments, vec![photo.clone()]);
+    let full = birch.download(photo.id, false).await.unwrap();
+    assert_eq!(image::load_from_memory(&full).unwrap().width(), 640);
+    let thumb = birch.download(photo.id, true).await.unwrap();
+    assert_eq!(image::load_from_memory(&thumb).unwrap().width(), 480);
+    assert!(
+        owner.upload("notes.txt", b"just text").await.is_err(),
+        "only images"
+    );
+
+    owner.delete_message(posted.id).await.unwrap();
+    assert_eq!(
+        api_code(owner.download(photo.id, false).await),
+        ErrorCode::NotFound
+    );
+    assert!(!dir.path().join("media").join(photo.id.to_string()).exists());
+
+    // GIF library: add once, find by tag, send again from anyone.
+    let animation = birch.upload("dance.gif", &gif()).await.unwrap();
+    assert_eq!(animation.kind, MediaKind::Animation);
+    let gif = birch
+        .add_gif(animation.id, vec!["Dance, party".into()])
+        .await
+        .unwrap();
+    assert_eq!(gif.tags, vec!["dance", "party"]);
+    assert_eq!(
+        owner.search_gifs("par").await.unwrap()[0].id,
+        gif.id,
+        "tags match by their start"
+    );
+    assert!(owner.search_gifs("cat").await.unwrap().is_empty());
+    owner
+        .send_message(general, "", None, vec![animation.id])
+        .await
+        .unwrap();
+    owner
+        .send_message(general, "again!", None, vec![animation.id])
+        .await
+        .unwrap();
+    assert_eq!(owner.search_gifs("").await.unwrap()[0].uses, 2);
+
+    // The storage ceiling.
+    let info = server
+        .update(ServerChanges {
+            storage_limit_bytes: Some(64 * 1024 * 1024),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(info.storage_used_bytes > 0);
     server.shutdown().await;
 }
 
@@ -169,8 +668,12 @@ async fn requests_need_login() {
         ErrorCode::Unauthenticated
     );
     assert_eq!(
-        api_code(client.login("nobody", PASSWORD).await),
+        api_code(client.login("nobody", PASSWORD, DEVICE).await),
         ErrorCode::InvalidCredentials
+    );
+    assert_eq!(
+        api_code(client.upload("x.png", &png()).await),
+        ErrorCode::Unauthenticated
     );
     server.shutdown().await;
 }
@@ -180,7 +683,7 @@ async fn logout_ends_the_session_everywhere() {
     let dir = tempfile::tempdir().unwrap();
     let (server, _owner, _owner_events, _) = server_with_owner(dir.path()).await;
     let (desktop, _) = Client::connect(server.address()).await.unwrap();
-    let session = desktop.login("ash", PASSWORD).await.unwrap();
+    let session = desktop.login("ash", PASSWORD, DEVICE).await.unwrap();
 
     let (laptop, mut laptop_events) = Client::connect(server.address()).await.unwrap();
     assert_eq!(
@@ -192,10 +695,11 @@ async fn logout_ends_the_session_everywhere() {
 
     phone.logout().await.unwrap();
     // The laptop's event stream ends because the server closed the connection.
-    let closed = tokio::time::timeout(Duration::from_secs(5), laptop_events.recv())
-        .await
-        .unwrap();
-    assert!(closed.is_none());
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while laptop_events.recv().await.is_some() {}
+    })
+    .await;
+    assert!(closed.is_ok());
     assert_eq!(laptop.server_close_code(), Some(close::SESSION_ENDED));
     // The device that logged out stays connected but is no longer logged in.
     assert_eq!(api_code(phone.snapshot().await), ErrorCode::Unauthenticated);
@@ -208,11 +712,80 @@ async fn logout_ends_the_session_everywhere() {
 }
 
 #[tokio::test]
+async fn account_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, _owner_events, _) = server_with_owner(dir.path()).await;
+    let (birch, _birch_events, birch_session) = join(&server, "birch").await;
+    let (laptop, mut laptop_events) = Client::connect(server.address()).await.unwrap();
+    laptop.login("birch", PASSWORD, "Laptop").await.unwrap();
+    let general = general(&owner).await;
+
+    // Sessions are listed with their device names and can be revoked.
+    let sessions = birch.list_sessions().await.unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().any(|s| s.label == "Laptop" && !s.current));
+
+    // Changing the password ends every other session.
+    assert_eq!(
+        api_code(
+            birch
+                .change_password("wrong password!!", "new long password")
+                .await
+        ),
+        ErrorCode::InvalidCredentials
+    );
+    birch
+        .change_password(PASSWORD, "a brand new password")
+        .await
+        .unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while laptop_events.recv().await.is_some() {}
+    })
+    .await;
+    assert!(closed.is_ok());
+    assert_eq!(birch.list_sessions().await.unwrap().len(), 1);
+
+    birch
+        .set_notify(Some(general), Some(NotifyMode::Mentions))
+        .await
+        .unwrap();
+    let state = birch.snapshot().await.unwrap().states[0].clone();
+    assert_eq!(state.notify, Some(NotifyMode::Mentions));
+
+    // Export includes what the account wrote.
+    birch
+        .send_message(general, "export me", None, vec![])
+        .await
+        .unwrap();
+    let export: serde_json::Value =
+        serde_json::from_slice(&birch.export_account().await.unwrap()).unwrap();
+    assert_eq!(export["account"]["username"], "birch");
+    assert_eq!(export["messages"][0]["body"], "export me");
+
+    // Deleting the account erases its messages; the owner's passes on.
+    birch.delete_account("a brand new password").await.unwrap();
+    let after: Vec<Message> = owner.history(general, None, 10).await.unwrap();
+    assert!(
+        after
+            .iter()
+            .all(|m| m.author != Some(birch_session.user.id))
+    );
+    let (_, _, cedar) = join(&server, "cedar").await;
+    let plan = owner.deletion_plan().await.unwrap();
+    assert_eq!(plan.new_owner, Some(cedar.user.id));
+    owner.delete_account(PASSWORD).await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn data_and_identity_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let (server, owner, _events, _) = server_with_owner(dir.path()).await;
-    let general = owner.snapshot().await.unwrap().channels[0].id;
-    owner.send_message(general, "still here?").await.unwrap();
+    let general = general(&owner).await;
+    owner
+        .send_message(general, "still here?", None, vec![])
+        .await
+        .unwrap();
     let address = server.address().clone();
     owner.close().await;
     server.shutdown().await;
@@ -227,7 +800,7 @@ async fn data_and_identity_survive_restart() {
         "identity is stable across restarts"
     );
     let (client, _) = Client::connect(server.address()).await.unwrap();
-    client.login("ash", PASSWORD).await.unwrap();
+    client.login("ash", PASSWORD, DEVICE).await.unwrap();
     let history = client.history(general, None, 10).await.unwrap();
     assert_eq!(history[0].body, "still here?");
     server.shutdown().await;
@@ -259,7 +832,10 @@ async fn presence_and_operator_controls() {
     );
 
     let (friend, _) = Client::connect(server.address()).await.unwrap();
-    let joined = friend.register(&invite, "birch", PASSWORD).await.unwrap();
+    let joined = friend
+        .register(&invite, "birch", PASSWORD, DEVICE)
+        .await
+        .unwrap();
     assert_eq!(
         next_event(&mut owner_events).await,
         Event::MemberJoined(joined.user.clone())
@@ -280,5 +856,18 @@ async fn presence_and_operator_controls() {
     };
     assert_eq!(next_event(&mut owner_events).await, offline);
     assert_eq!(server.status().await.unwrap().online, vec!["ash"]);
+
+    let renamed = server
+        .update(ServerChanges {
+            name: Some("Renamed Fire".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "Renamed Fire");
+    assert_eq!(
+        next_event(&mut owner_events).await,
+        Event::ServerUpdated(renamed)
+    );
     server.shutdown().await;
 }

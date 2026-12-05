@@ -6,9 +6,10 @@ mod connection;
 mod db;
 mod handlers;
 mod identity;
+mod media;
 
 use std::collections::HashMap;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,8 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use campfire_proto::{
-    ALPN, Event, Fingerprint, INVITE_MAX_USES, INVITE_TTL_MAX_SECS, INVITE_TTL_MIN_SECS,
-    InviteLink, ServerAddress, UserId, close,
+    ALPN, Channel, ChannelKind, Event, Fingerprint, INVITE_MAX_USES, INVITE_TTL_MAX_SECS,
+    INVITE_TTL_MIN_SECS, InviteLink, ServerAddress, ServerChanges, ServerInfo, UserId, close,
 };
 use quinn::VarInt;
 use rustls::pki_types::PrivateKeyDer;
@@ -31,6 +32,12 @@ const DATABASE_FILE: &str = "campfire.db";
 const MAX_CONNECTIONS: usize = 256;
 const EVENT_BUFFER: usize = 1024;
 const AUTH_ATTEMPTS_PER_MINUTE: u32 = 10;
+/// Messages one member may send in [`MESSAGE_WINDOW`], across all channels.
+const MESSAGES_PER_WINDOW: u32 = 20;
+const MESSAGE_WINDOW: Duration = Duration::from_secs(10);
+/// Images decoded at the same time; each can briefly use a lot of memory.
+const MEDIA_JOBS: usize = 2;
+const MEDIA_DIR: &str = "media";
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct Config {
@@ -44,24 +51,92 @@ pub struct Config {
     pub server_name: String,
 }
 
+/// Who receives an event.
+pub(crate) enum Audience {
+    Everyone,
+    Users(Vec<UserId>),
+}
+
+impl Audience {
+    fn includes(&self, user: UserId) -> bool {
+        match self {
+            Audience::Everyone => true,
+            Audience::Users(users) => users.contains(&user),
+        }
+    }
+}
+
+/// Which logged-in connections to close.
+pub(crate) enum SessionTarget {
+    One([u8; 32]),
+    /// Every session of a user, optionally sparing one.
+    User {
+        user: UserId,
+        except: Option<[u8; 32]>,
+    },
+}
+
 pub(crate) enum Broadcast {
-    Event(Event),
-    SessionEnded([u8; 32]),
+    Event { event: Event, audience: Audience },
+    EndSessions { target: SessionTarget, code: u32 },
 }
 
 pub(crate) struct State {
     pub db: db::Db,
     pub hub: broadcast::Sender<Arc<Broadcast>>,
-    pub auth_limiter: auth::RateLimiter,
+    pub auth_limiter: auth::RateLimiter<IpAddr>,
+    pub message_limiter: auth::RateLimiter<UserId>,
+    pub typing_limiter: auth::RateLimiter<UserId>,
+    pub media_dir: PathBuf,
+    pub media_jobs: tokio::sync::Semaphore,
     open_connections: AtomicUsize,
     /// Logged-in connection count per member. Memory only, never stored.
     presence: Mutex<HashMap<UserId, usize>>,
 }
 
 impl State {
+    /// Send an event to every logged-in connection.
     pub fn publish(&self, event: Event) {
+        self.publish_to(Audience::Everyone, event);
+    }
+
+    pub fn publish_to(&self, audience: Audience, event: Event) {
         // An error only means nobody is connected.
-        let _ = self.hub.send(Arc::new(Broadcast::Event(event)));
+        let _ = self
+            .hub
+            .send(Arc::new(Broadcast::Event { event, audience }));
+    }
+
+    /// Send an event to everyone who can read `channel`.
+    pub fn publish_in(&self, channel: &Channel, event: Event) {
+        let audience = match channel.kind {
+            ChannelKind::Text => Audience::Everyone,
+            ChannelKind::Direct => Audience::Users(channel.members.clone()),
+        };
+        self.publish_to(audience, event);
+    }
+
+    pub fn end_sessions(&self, target: SessionTarget, code: u32) {
+        let _ = self
+            .hub
+            .send(Arc::new(Broadcast::EndSessions { target, code }));
+    }
+
+    pub fn media_path(&self, id: campfire_proto::MediaId, thumbnail: bool) -> PathBuf {
+        self.media_dir.join(if thumbnail {
+            format!("{id}.thumb")
+        } else {
+            id.to_string()
+        })
+    }
+
+    /// Remove media files whose rows are gone. A missing file is fine.
+    pub fn remove_media_files(&self, ids: &[campfire_proto::MediaId]) {
+        for id in ids {
+            for thumbnail in [false, true] {
+                let _ = std::fs::remove_file(self.media_path(*id, thumbnail));
+            }
+        }
     }
 
     fn presence(&self) -> std::sync::MutexGuard<'_, HashMap<UserId, usize>> {
@@ -117,7 +192,7 @@ impl State {
 pub struct ServerStatus {
     /// Open connections, logged in or not.
     pub connections: usize,
-    /// Registered accounts.
+    /// Active accounts.
     pub members: usize,
     /// Usernames with at least one logged-in connection.
     pub online: Vec<String>,
@@ -175,7 +250,8 @@ impl ServerHandle {
             .db
             .call(move |db| -> rusqlite::Result<(usize, Vec<String>)> {
                 let mut statement = db.prepare_cached(
-                    "SELECT id, username FROM users ORDER BY username COLLATE NOCASE",
+                    "SELECT id, username FROM users WHERE status = 'active'
+                     ORDER BY username COLLATE NOCASE",
                 )?;
                 let users = statement
                     .query_map([], |row| {
@@ -211,6 +287,19 @@ impl ServerHandle {
             .call(move |db| db::insert_invite(db, None, max_uses, ttl_secs, now()))
             .await?;
         Ok(self.invite_link(code))
+    }
+
+    /// The server's name, settings, and storage use.
+    pub async fn info(&self) -> anyhow::Result<ServerInfo> {
+        Ok(self.state.db.call(|db| db::server_info(db)).await?)
+    }
+
+    /// Change server settings as the operator, without logging in.
+    pub async fn update(&self, changes: ServerChanges) -> anyhow::Result<ServerInfo> {
+        let info = handlers::apply_server_changes(&self.state, changes)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        Ok(info)
     }
 
     pub async fn shutdown(self) {
@@ -282,10 +371,16 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
     )
     .context("advertised host is not a valid host name or IP address")?;
 
+    let media_dir = config.data_dir.join(MEDIA_DIR);
+    create_private_dir(&media_dir)?;
     let state = Arc::new(State {
         db,
         hub: broadcast::channel(EVENT_BUFFER).0,
         auth_limiter: auth::RateLimiter::new(AUTH_ATTEMPTS_PER_MINUTE, Duration::from_secs(60)),
+        message_limiter: auth::RateLimiter::new(MESSAGES_PER_WINDOW, MESSAGE_WINDOW),
+        typing_limiter: auth::RateLimiter::new(MESSAGES_PER_WINDOW, MESSAGE_WINDOW),
+        media_dir,
+        media_jobs: tokio::sync::Semaphore::new(MEDIA_JOBS),
         open_connections: AtomicUsize::new(0),
         presence: Mutex::new(HashMap::new()),
     });
@@ -311,15 +406,22 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
     })
 }
 
-/// Once a minute (and once at startup): forget rate-limited addresses and
-/// delete expired sessions and spent invites.
+/// Once a minute (and once at startup): forget rate-limit entries, delete
+/// expired sessions and spent invites, apply retention, and drop uploads that
+/// were never sent.
 async fn housekeeping(state: Arc<State>) {
     let mut interval = tokio::time::interval(HOUSEKEEPING_INTERVAL);
     loop {
         interval.tick().await;
         state.auth_limiter.prune();
+        state.message_limiter.prune();
+        state.typing_limiter.prune();
         if let Err(error) = state.db.call(|db| db::delete_expired(db, now())).await {
             tracing::error!("deleting expired sessions and invites failed: {error}");
+        }
+        match state.db.call(|db| db::purge(db, now())).await {
+            Ok(deleted) => state.remove_media_files(&deleted),
+            Err(error) => tracing::error!("applying retention failed: {error}"),
         }
     }
 }

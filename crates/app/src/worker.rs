@@ -76,6 +76,22 @@ pub enum Update {
     Notice(String),
 }
 
+/// How this device appears in the account's list of sessions.
+pub fn device_label() -> String {
+    let system = match std::env::consts::OS {
+        "linux" => "Linux",
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "android" => "Android",
+        other => other,
+    };
+    if cfg!(target_os = "android") {
+        "Android phone".into()
+    } else {
+        format!("{system} desktop")
+    }
+}
+
 /// A short explanation of a failure, fit for showing to a person.
 pub fn describe(error: &ClientError) -> String {
     match error {
@@ -167,8 +183,14 @@ async fn connect_and_login(
             invite,
             username,
             password,
-        } => client.register(invite, username, password).await,
-        Auth::Login { username, password } => client.login(username, password).await,
+        } => {
+            client
+                .register(invite, username, password, &device_label())
+                .await
+        }
+        Auth::Login { username, password } => {
+            client.login(username, password, &device_label()).await
+        }
     };
     match session {
         Ok(session) => Ok((client, events, session)),

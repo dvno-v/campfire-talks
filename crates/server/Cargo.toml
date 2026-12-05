@@ -10,13 +10,16 @@ argon2 = "0.6.0"
 base64 = "0.23.1"
 campfire-proto = { version = "0.1.0", path = "../proto" }
 getrandom = "0.4.3"
+gif = "0.14.2"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+serde_json = "1.0.154"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }
 tracing = "0.1.44"
 
 [dev-dependencies]

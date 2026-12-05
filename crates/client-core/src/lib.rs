@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use campfire_proto::{
-    ALPN, ApiError, Channel, ChannelId, Event, InviteLink, MAX_EVENT_BYTES, MAX_MESSAGE_BYTES,
-    Message, MessageId, Request, Response, SERVER_NAME, ServerAddress, Snapshot, User, WireError,
-    close, decode, encode, read_frame,
+    ALPN, ApiError, Attachment, Channel, ChannelChanges, ChannelId, DeletionPlan, Event, Gif,
+    GifId, InviteInfo, InviteLink, MAX_EVENT_BYTES, MAX_MESSAGE_BYTES, MediaId, Message, MessageId,
+    NotifyMode, Request, Response, Role, SERVER_NAME, ServerAddress, ServerChanges, ServerInfo,
+    SessionInfo, Snapshot, User, UserId, WireError, close, read_frame, write_frame,
 };
 use quinn::VarInt;
 use tokio::sync::mpsc;
@@ -18,6 +19,8 @@ use tokio::sync::mpsc;
 pub use campfire_proto as proto;
 
 const EVENT_QUEUE: usize = 256;
+/// Largest download accepted: an image or an account export.
+const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 /// How long one address may take to complete the QUIC handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -32,7 +35,7 @@ pub enum ClientError {
     #[error("sending request failed: {0}")]
     Write(#[from] quinn::WriteError),
     #[error("reading response failed: {0}")]
-    Read(#[from] quinn::ReadToEndError),
+    Read(#[from] quinn::ReadExactError),
     #[error("stream closed early")]
     Closed(#[from] quinn::ClosedStream),
     #[error(transparent)]
@@ -134,13 +137,46 @@ impl Client {
 
     /// Send one request on its own stream and wait for the answer.
     pub async fn request(&self, request: &Request) -> Result<Response, ClientError> {
+        let (response, _) = self.exchange(request, None, false).await?;
+        Ok(response)
+    }
+
+    /// One request stream: the request, an optional upload, the response, and
+    /// any bytes that follow it.
+    async fn exchange(
+        &self,
+        request: &Request,
+        upload: Option<&[u8]>,
+        want_payload: bool,
+    ) -> Result<(Response, Vec<u8>), ClientError> {
         let (mut send, mut recv) = self.connection.open_bi().await?;
-        send.write_all(&encode(request)?).await?;
+        write_frame(&mut send, request).await?;
+        if let Some(bytes) = upload {
+            send.write_all(bytes).await?;
+        }
         send.finish()?;
-        let bytes = recv.read_to_end(MAX_MESSAGE_BYTES).await?;
-        match decode::<Response>(&bytes)? {
-            Response::Error(error) => Err(error.into()),
-            response => Ok(response),
+        let response = read_frame::<_, Response>(&mut recv, MAX_MESSAGE_BYTES)
+            .await?
+            .ok_or(ClientError::Unexpected)?;
+        let response = match response {
+            Response::Error(error) => return Err(error.into()),
+            response => response,
+        };
+        let mut payload = Vec::new();
+        if want_payload && let Response::Payload { size, .. } = &response {
+            if *size > MAX_DOWNLOAD_BYTES {
+                return Err(ClientError::Unexpected);
+            }
+            payload = vec![0u8; *size as usize];
+            recv.read_exact(&mut payload).await?;
+        }
+        Ok((response, payload))
+    }
+
+    async fn ok(&self, request: Request) -> Result<(), ClientError> {
+        match self.request(&request).await? {
+            Response::Ok => Ok(()),
+            _ => Err(ClientError::Unexpected),
         }
     }
 
@@ -151,25 +187,57 @@ impl Client {
         }
     }
 
-    /// Create an account with the code from an invite link.
+    async fn channel(&self, request: Request) -> Result<Channel, ClientError> {
+        match self.request(&request).await? {
+            Response::Channel(channel) => Ok(channel),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    async fn messages(&self, request: Request) -> Result<Vec<Message>, ClientError> {
+        match self.request(&request).await? {
+            Response::Messages(messages) => Ok(messages),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    async fn message(&self, request: Request) -> Result<Message, ClientError> {
+        match self.request(&request).await? {
+            Response::Message(message) => Ok(message),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    // ----- Sessions -----
+
+    /// Create an account with the code from an invite link. `device` names
+    /// this device in the account's session list.
     pub async fn register(
         &self,
         invite: &InviteLink,
         username: &str,
         password: &str,
+        device: &str,
     ) -> Result<Session, ClientError> {
         self.session(Request::Register {
             invite: invite.code.clone(),
             username: username.into(),
             password: password.into(),
+            device: device.into(),
         })
         .await
     }
 
-    pub async fn login(&self, username: &str, password: &str) -> Result<Session, ClientError> {
+    pub async fn login(
+        &self,
+        username: &str,
+        password: &str,
+        device: &str,
+    ) -> Result<Session, ClientError> {
         self.session(Request::Login {
             username: username.into(),
             password: password.into(),
+            device: device.into(),
         })
         .await
     }
@@ -182,10 +250,7 @@ impl Client {
     }
 
     pub async fn logout(&self) -> Result<(), ClientError> {
-        match self.request(&Request::Logout).await? {
-            Response::Ok => Ok(()),
-            _ => Err(ClientError::Unexpected),
-        }
+        self.ok(Request::Logout).await
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot, ClientError> {
@@ -195,15 +260,35 @@ impl Client {
         }
     }
 
+    // ----- Channels -----
+
     pub async fn create_channel(&self, name: &str) -> Result<Channel, ClientError> {
-        match self
-            .request(&Request::CreateChannel { name: name.into() })
-            .await?
-        {
-            Response::Channel(channel) => Ok(channel),
-            _ => Err(ClientError::Unexpected),
-        }
+        self.channel(Request::CreateChannel { name: name.into() })
+            .await
     }
+
+    pub async fn update_channel(
+        &self,
+        channel: ChannelId,
+        changes: ChannelChanges,
+    ) -> Result<Channel, ClientError> {
+        self.channel(Request::UpdateChannel { channel, changes })
+            .await
+    }
+
+    pub async fn delete_channel(&self, channel: ChannelId) -> Result<(), ClientError> {
+        self.ok(Request::DeleteChannel { channel }).await
+    }
+
+    pub async fn open_direct(&self, members: Vec<UserId>) -> Result<Channel, ClientError> {
+        self.channel(Request::OpenDirect { members }).await
+    }
+
+    pub async fn leave_direct(&self, channel: ChannelId) -> Result<(), ClientError> {
+        self.ok(Request::LeaveDirect { channel }).await
+    }
+
+    // ----- Messages -----
 
     /// Newest-first messages older than `before` (or the newest, if `None`).
     pub async fn history(
@@ -212,34 +297,98 @@ impl Client {
         before: Option<MessageId>,
         limit: u16,
     ) -> Result<Vec<Message>, ClientError> {
-        match self
-            .request(&Request::History {
-                channel,
-                before,
-                limit,
-            })
-            .await?
-        {
-            Response::Messages(messages) => Ok(messages),
-            _ => Err(ClientError::Unexpected),
-        }
+        self.messages(Request::History {
+            channel,
+            before,
+            limit,
+        })
+        .await
     }
 
     pub async fn send_message(
         &self,
         channel: ChannelId,
         body: &str,
+        reply_to: Option<MessageId>,
+        attachments: Vec<MediaId>,
     ) -> Result<Message, ClientError> {
-        match self
-            .request(&Request::SendMessage {
-                channel,
-                body: body.into(),
-            })
-            .await?
-        {
-            Response::Message(message) => Ok(message),
-            _ => Err(ClientError::Unexpected),
-        }
+        self.message(Request::SendMessage {
+            channel,
+            body: body.into(),
+            reply_to,
+            attachments,
+        })
+        .await
+    }
+
+    pub async fn edit_message(
+        &self,
+        message: MessageId,
+        body: &str,
+    ) -> Result<Message, ClientError> {
+        self.message(Request::EditMessage {
+            message,
+            body: body.into(),
+        })
+        .await
+    }
+
+    pub async fn delete_message(&self, message: MessageId) -> Result<(), ClientError> {
+        self.ok(Request::DeleteMessage { message }).await
+    }
+
+    pub async fn react(
+        &self,
+        message: MessageId,
+        emoji: &str,
+        add: bool,
+    ) -> Result<(), ClientError> {
+        self.ok(Request::React {
+            message,
+            emoji: emoji.into(),
+            add,
+        })
+        .await
+    }
+
+    pub async fn typing(&self, channel: ChannelId) -> Result<(), ClientError> {
+        self.ok(Request::Typing { channel }).await
+    }
+
+    pub async fn mark_read(
+        &self,
+        channel: ChannelId,
+        message: MessageId,
+    ) -> Result<(), ClientError> {
+        self.ok(Request::MarkRead { channel, message }).await
+    }
+
+    pub async fn search(
+        &self,
+        query: &str,
+        channel: Option<ChannelId>,
+        before: Option<MessageId>,
+    ) -> Result<Vec<Message>, ClientError> {
+        self.messages(Request::Search {
+            query: query.into(),
+            channel,
+            before,
+        })
+        .await
+    }
+
+    // ----- Members and invites -----
+
+    pub async fn set_role(&self, user: UserId, role: Role) -> Result<(), ClientError> {
+        self.ok(Request::SetRole { user, role }).await
+    }
+
+    pub async fn remove_member(&self, user: UserId, ban: bool) -> Result<(), ClientError> {
+        self.ok(Request::RemoveMember { user, ban }).await
+    }
+
+    pub async fn unban(&self, user: UserId) -> Result<(), ClientError> {
+        self.ok(Request::Unban { user }).await
     }
 
     /// Create an invite and return it as a shareable link to this server.
@@ -262,6 +411,121 @@ impl Client {
             }),
             _ => Err(ClientError::Unexpected),
         }
+    }
+
+    pub async fn list_invites(&self) -> Result<Vec<InviteInfo>, ClientError> {
+        match self.request(&Request::ListInvites).await? {
+            Response::Invites(invites) => Ok(invites),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    pub async fn revoke_invite(&self, id: i64) -> Result<(), ClientError> {
+        self.ok(Request::RevokeInvite { id }).await
+    }
+
+    // ----- Account -----
+
+    pub async fn change_password(&self, current: &str, new: &str) -> Result<(), ClientError> {
+        self.ok(Request::ChangePassword {
+            current: current.into(),
+            new: new.into(),
+        })
+        .await
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, ClientError> {
+        match self.request(&Request::ListSessions).await? {
+            Response::Sessions(sessions) => Ok(sessions),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    pub async fn revoke_session(&self, id: i64) -> Result<(), ClientError> {
+        self.ok(Request::RevokeSession { id }).await
+    }
+
+    pub async fn set_notify(
+        &self,
+        channel: Option<ChannelId>,
+        mode: Option<NotifyMode>,
+    ) -> Result<(), ClientError> {
+        self.ok(Request::SetNotify { channel, mode }).await
+    }
+
+    /// Everything the server stores about the account, as JSON.
+    pub async fn export_account(&self) -> Result<Vec<u8>, ClientError> {
+        let (_, bytes) = self.exchange(&Request::ExportAccount, None, true).await?;
+        Ok(bytes)
+    }
+
+    pub async fn deletion_plan(&self) -> Result<DeletionPlan, ClientError> {
+        match self.request(&Request::DeletionPlan).await? {
+            Response::DeletionPlan(plan) => Ok(plan),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    pub async fn delete_account(&self, password: &str) -> Result<(), ClientError> {
+        self.ok(Request::DeleteAccount {
+            password: password.into(),
+        })
+        .await
+    }
+
+    // ----- Server -----
+
+    pub async fn update_server(&self, changes: ServerChanges) -> Result<ServerInfo, ClientError> {
+        match self.request(&Request::UpdateServer { changes }).await? {
+            Response::Server(info) => Ok(info),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    // ----- Media -----
+
+    /// Upload an image to attach to a message. The server strips metadata
+    /// and may convert or shrink it.
+    pub async fn upload(&self, name: &str, bytes: &[u8]) -> Result<Attachment, ClientError> {
+        let request = Request::Upload {
+            name: name.into(),
+            size: bytes.len() as u64,
+        };
+        match self.exchange(&request, Some(bytes), false).await?.0 {
+            Response::Attachment(attachment) => Ok(attachment),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// An image's bytes, or its small preview.
+    pub async fn download(&self, media: MediaId, thumbnail: bool) -> Result<Vec<u8>, ClientError> {
+        let (_, bytes) = self
+            .exchange(&Request::Download { media, thumbnail }, None, true)
+            .await?;
+        Ok(bytes)
+    }
+
+    pub async fn search_gifs(&self, query: &str) -> Result<Vec<Gif>, ClientError> {
+        match self
+            .request(&Request::SearchGifs {
+                query: query.into(),
+            })
+            .await?
+        {
+            Response::Gifs(gifs) => Ok(gifs),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    pub async fn add_gif(&self, media: MediaId, tags: Vec<String>) -> Result<Gif, ClientError> {
+        match self.request(&Request::AddGif { media, tags }).await? {
+            Response::Gif(gif) => Ok(gif),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    pub async fn remove_gif(&self, id: GifId) -> Result<(), ClientError> {
+        self.ok(Request::RemoveGif { id }).await
     }
 
     /// Why the connection ended, once it has.

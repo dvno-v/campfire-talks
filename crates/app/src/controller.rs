@@ -60,7 +60,7 @@ struct Server {
 impl Server {
     fn name(&self) -> String {
         if let Some(snapshot) = &self.snapshot {
-            return snapshot.server_name.clone();
+            return snapshot.server.name.clone();
         }
         match &self.saved {
             Some(saved) if !saved.name.is_empty() => saved.name.clone(),
@@ -343,7 +343,7 @@ impl Controller {
         self.ui().set_draft(SharedString::new());
         let post = self.post.clone();
         self.runtime.spawn(async move {
-            if let Err(error) = client.send_message(channel, &body).await {
+            if let Err(error) = client.send_message(channel, &body, None, vec![]).await {
                 post(Update::SendFailed {
                     text: body,
                     message: describe(&error),
@@ -397,7 +397,7 @@ impl Controller {
             match client.create_channel(&name).await {
                 Ok(channel) => post(Update::Event {
                     key,
-                    event: Event::ChannelCreated(channel),
+                    event: Event::ChannelUpdated(channel),
                 }),
                 Err(error) => post(Update::Notice(describe(&error))),
             }
@@ -548,8 +548,8 @@ impl Controller {
         server.status.clear();
         server.logged_out = false;
         let renamed = match &mut server.saved {
-            Some(saved) if saved.name != snapshot.server_name => {
-                saved.name = snapshot.server_name.clone();
+            Some(saved) if saved.name != snapshot.server.name => {
+                saved.name = snapshot.server.name.clone();
                 true
             }
             _ => false,
@@ -587,11 +587,12 @@ impl Controller {
                     list.insert(at, message);
                 }
             }
-            Event::ChannelCreated(channel) => {
-                if let Some(snapshot) = &mut server.snapshot
-                    && !snapshot.channels.iter().any(|c| c.id == channel.id)
-                {
-                    snapshot.channels.push(channel);
+            Event::ChannelUpdated(channel) => {
+                if let Some(snapshot) = &mut server.snapshot {
+                    match snapshot.channels.iter_mut().find(|c| c.id == channel.id) {
+                        Some(existing) => *existing = channel,
+                        None => snapshot.channels.push(channel),
+                    }
                 }
             }
             Event::MemberJoined(user) => {
@@ -609,7 +610,8 @@ impl Controller {
                     }
                 }
             }
-            Event::Resync => {
+            // Until the new UI handles each change, refetch everything.
+            _ => {
                 let Some(client) = server.client.clone() else {
                     return;
                 };
@@ -705,6 +707,7 @@ impl Controller {
                     role: match member.role {
                         Role::Owner => "owner",
                         Role::Admin => "admin",
+                        Role::Moderator => "mod",
                         Role::Member => "",
                     }
                     .into(),
