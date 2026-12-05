@@ -709,6 +709,18 @@ async fn images_and_the_gif_library() {
     assert_eq!(image::load_from_memory(&full).unwrap().width(), 640);
     let thumb = birch.download(photo.id, true).await.unwrap();
     assert_eq!(image::load_from_memory(&thumb).unwrap().width(), 480);
+    // A photo far bigger than what a connection may send before logging in.
+    let mut seed = 7u32;
+    let noisy = image::RgbImage::from_fn(800, 800, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let [r, g, b, _] = seed.to_le_bytes();
+        image::Rgb([r, g, b])
+    });
+    let mut big = std::io::Cursor::new(Vec::new());
+    noisy.write_to(&mut big, image::ImageFormat::Png).unwrap();
+    assert!(big.get_ref().len() > 1024 * 1024);
+    let uploaded = owner.upload("noise.png", big.get_ref()).await.unwrap();
+    assert_eq!(uploaded.width, 800);
     assert!(
         owner.upload("notes.txt", b"just text").await.is_err(),
         "only images"
