@@ -84,7 +84,9 @@ impl Db {
     {
         let inner = self.0.clone();
         tokio::task::spawn_blocking(move || {
-            let mut connection = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut connection = inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             f(&mut connection)
         })
         .await
@@ -126,12 +128,19 @@ pub fn parse_role(raw: &str) -> rusqlite::Result<Role> {
 
 /// Maps `SELECT id, username, role`.
 pub fn user_row(row: &Row<'_>) -> rusqlite::Result<User> {
-    Ok(User { id: row.get(0)?, username: row.get(1)?, role: parse_role(&row.get::<_, String>(2)?)? })
+    Ok(User {
+        id: row.get(0)?,
+        username: row.get(1)?,
+        role: parse_role(&row.get::<_, String>(2)?)?,
+    })
 }
 
 /// Maps `SELECT id, name`.
 pub fn channel_row(row: &Row<'_>) -> rusqlite::Result<Channel> {
-    Ok(Channel { id: row.get(0)?, name: row.get(1)? })
+    Ok(Channel {
+        id: row.get(0)?,
+        name: row.get(1)?,
+    })
 }
 
 pub const MESSAGE_COLUMNS: &str = "id, channel_id, author_id, body, created_at, edited_at";
@@ -148,7 +157,11 @@ pub fn message_row(row: &Row<'_>) -> rusqlite::Result<Message> {
 }
 
 pub fn server_name(connection: &Connection) -> rusqlite::Result<String> {
-    connection.query_row("SELECT value FROM meta WHERE key = 'server_name'", [], |row| row.get(0))
+    connection.query_row(
+        "SELECT value FROM meta WHERE key = 'server_name'",
+        [],
+        |row| row.get(0),
+    )
 }
 
 /// The user behind a live session, if it exists and has not expired.
@@ -170,7 +183,10 @@ pub fn session_user(
 /// While nobody has registered, replace any earlier owner invite with a fresh
 /// one-use code and return it. Only the digest is stored, so the code can be
 /// shown exactly once, which is why a restart issues a new one.
-pub fn prepare_owner_invite(connection: &mut Connection, now: i64) -> rusqlite::Result<Option<String>> {
+pub fn prepare_owner_invite(
+    connection: &mut Connection,
+    now: i64,
+) -> rusqlite::Result<Option<String>> {
     let transaction = connection.transaction()?;
     transaction.execute("DELETE FROM invites WHERE role = 'owner'", [])?;
     let users: i64 = transaction.query_row("SELECT count(*) FROM users", [], |row| row.get(0))?;

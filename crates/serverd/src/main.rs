@@ -9,7 +9,11 @@ use campfire_server::{Config, DEFAULT_PORT};
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(name = "campfire-server", version, about = "Run a Campfire chat server")]
+#[command(
+    name = "campfire-server",
+    version,
+    about = "Run a Campfire chat server"
+)]
 struct Args {
     /// Directory for the database and the server's identity.
     #[arg(long, default_value = "campfire-data")]
@@ -38,7 +42,10 @@ async fn main() -> anyhow::Result<()> {
     .await?;
 
     println!("Campfire is running on UDP {}", server.local_addr);
-    println!("Server fingerprint: {}", encode_fingerprint(&server.fingerprint));
+    println!(
+        "Server fingerprint: {}",
+        encode_fingerprint(&server.fingerprint)
+    );
     if let Some(invite) = &server.owner_invite {
         println!();
         println!("Create the owner account with this one-time link:");
@@ -57,7 +64,8 @@ async fn main() -> anyhow::Result<()> {
 async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
             result = tokio::signal::ctrl_c() => result,
             _ = terminate.recv() => Ok(()),

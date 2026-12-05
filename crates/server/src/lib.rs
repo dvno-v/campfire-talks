@@ -9,12 +9,12 @@ mod identity;
 
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use campfire_proto::{close, Event, Fingerprint, InviteLink, ServerAddress, ALPN};
+use campfire_proto::{ALPN, Event, Fingerprint, InviteLink, ServerAddress, close};
 use quinn::VarInt;
 use rustls::pki_types::PrivateKeyDer;
 use tokio::sync::broadcast;
@@ -59,7 +59,9 @@ impl State {
 }
 
 pub(crate) fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
 }
 
 /// A running server. Dropping it leaves the server running; call
@@ -82,11 +84,17 @@ impl ServerHandle {
     }
 
     pub fn invite_link(&self, code: impl Into<String>) -> InviteLink {
-        InviteLink { server: self.address.clone(), code: code.into() }
+        InviteLink {
+            server: self.address.clone(),
+            code: code.into(),
+        }
     }
 
     pub async fn shutdown(self) {
-        self.endpoint.close(VarInt::from_u32(close::SERVER_SHUTDOWN), b"server shutting down");
+        self.endpoint.close(
+            VarInt::from_u32(close::SERVER_SHUTDOWN),
+            b"server shutting down",
+        );
         self.endpoint.wait_idle().await;
         self.accept_task.abort();
     }
@@ -142,8 +150,11 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
     let endpoint = quinn::Endpoint::server(quic_config(&identity)?, config.listen)
         .with_context(|| format!("listening on UDP {}", config.listen))?;
     let local_addr = endpoint.local_addr()?;
-    let address = ServerAddress::new(authority(&config.advertise_host, local_addr.port()), identity.fingerprint)
-        .context("advertised host is not a valid host name or IP address")?;
+    let address = ServerAddress::new(
+        authority(&config.advertise_host, local_addr.port()),
+        identity.fingerprint,
+    )
+    .context("advertised host is not a valid host name or IP address")?;
 
     let state = Arc::new(State {
         db,
@@ -157,7 +168,10 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
     Ok(ServerHandle {
         local_addr,
         fingerprint: identity.fingerprint,
-        owner_invite: owner_code.map(|code| InviteLink { server: address.clone(), code }),
+        owner_invite: owner_code.map(|code| InviteLink {
+            server: address.clone(),
+            code,
+        }),
         address,
         endpoint,
         accept_task,

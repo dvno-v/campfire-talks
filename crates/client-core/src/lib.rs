@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use campfire_proto::{
-    close, decode, encode, read_frame, ApiError, Channel, ChannelId, Event, InviteLink, Message,
-    MessageId, Request, Response, ServerAddress, Snapshot, User, WireError, ALPN, MAX_EVENT_BYTES,
-    MAX_MESSAGE_BYTES, SERVER_NAME,
+    ALPN, ApiError, Channel, ChannelId, Event, InviteLink, MAX_EVENT_BYTES, MAX_MESSAGE_BYTES,
+    Message, MessageId, Request, Response, SERVER_NAME, ServerAddress, Snapshot, User, WireError,
+    close, decode, encode, read_frame,
 };
 use quinn::VarInt;
 use tokio::sync::mpsc;
@@ -63,7 +63,10 @@ pub struct Client {
 
 fn client_config(server: &ServerAddress) -> Result<quinn::ClientConfig, ClientError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let verifier = Arc::new(pinning::PinnedCertificate::new(server.fingerprint, provider.clone()));
+    let verifier = Arc::new(pinning::PinnedCertificate::new(
+        server.fingerprint,
+        provider.clone(),
+    ));
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| ClientError::Tls(error.to_string()))?
@@ -77,7 +80,11 @@ fn client_config(server: &ServerAddress) -> Result<quinn::ClientConfig, ClientEr
     let mut transport = quinn::TransportConfig::default();
     transport
         .keep_alive_interval(Some(Duration::from_secs(10)))
-        .max_idle_timeout(Some(Duration::from_secs(30).try_into().expect("30s is a valid idle timeout")));
+        .max_idle_timeout(Some(
+            Duration::from_secs(30)
+                .try_into()
+                .expect("30s is a valid idle timeout"),
+        ));
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
@@ -101,7 +108,13 @@ impl Client {
 
         let (sender, events) = mpsc::channel(EVENT_QUEUE);
         tokio::spawn(read_events(connection.clone(), sender));
-        Ok((Client { endpoint, connection }, events))
+        Ok((
+            Client {
+                endpoint,
+                connection,
+            },
+            events,
+        ))
     }
 
     /// Send one request on its own stream and wait for the answer.
@@ -124,7 +137,12 @@ impl Client {
     }
 
     /// Create an account with the code from an invite link.
-    pub async fn register(&self, invite: &InviteLink, username: &str, password: &str) -> Result<Session, ClientError> {
+    pub async fn register(
+        &self,
+        invite: &InviteLink,
+        username: &str,
+        password: &str,
+    ) -> Result<Session, ClientError> {
         self.session(Request::Register {
             invite: invite.code.clone(),
             username: username.into(),
@@ -134,11 +152,18 @@ impl Client {
     }
 
     pub async fn login(&self, username: &str, password: &str) -> Result<Session, ClientError> {
-        self.session(Request::Login { username: username.into(), password: password.into() }).await
+        self.session(Request::Login {
+            username: username.into(),
+            password: password.into(),
+        })
+        .await
     }
 
     pub async fn resume(&self, token: &str) -> Result<Session, ClientError> {
-        self.session(Request::Resume { token: token.into() }).await
+        self.session(Request::Resume {
+            token: token.into(),
+        })
+        .await
     }
 
     pub async fn logout(&self) -> Result<(), ClientError> {
@@ -156,7 +181,10 @@ impl Client {
     }
 
     pub async fn create_channel(&self, name: &str) -> Result<Channel, ClientError> {
-        match self.request(&Request::CreateChannel { name: name.into() }).await? {
+        match self
+            .request(&Request::CreateChannel { name: name.into() })
+            .await?
+        {
             Response::Channel(channel) => Ok(channel),
             _ => Err(ClientError::Unexpected),
         }
@@ -169,14 +197,31 @@ impl Client {
         before: Option<MessageId>,
         limit: u16,
     ) -> Result<Vec<Message>, ClientError> {
-        match self.request(&Request::History { channel, before, limit }).await? {
+        match self
+            .request(&Request::History {
+                channel,
+                before,
+                limit,
+            })
+            .await?
+        {
             Response::Messages(messages) => Ok(messages),
             _ => Err(ClientError::Unexpected),
         }
     }
 
-    pub async fn send_message(&self, channel: ChannelId, body: &str) -> Result<Message, ClientError> {
-        match self.request(&Request::SendMessage { channel, body: body.into() }).await? {
+    pub async fn send_message(
+        &self,
+        channel: ChannelId,
+        body: &str,
+    ) -> Result<Message, ClientError> {
+        match self
+            .request(&Request::SendMessage {
+                channel,
+                body: body.into(),
+            })
+            .await?
+        {
             Response::Message(message) => Ok(message),
             _ => Err(ClientError::Unexpected),
         }
@@ -189,8 +234,17 @@ impl Client {
         max_uses: u32,
         ttl: Duration,
     ) -> Result<InviteLink, ClientError> {
-        match self.request(&Request::CreateInvite { max_uses, ttl_secs: ttl.as_secs() }).await? {
-            Response::Invite { code, .. } => Ok(InviteLink { server: server.clone(), code }),
+        match self
+            .request(&Request::CreateInvite {
+                max_uses,
+                ttl_secs: ttl.as_secs(),
+            })
+            .await?
+        {
+            Response::Invite { code, .. } => Ok(InviteLink {
+                server: server.clone(),
+                code,
+            }),
             _ => Err(ClientError::Unexpected),
         }
     }
@@ -212,7 +266,8 @@ impl Client {
     }
 
     pub async fn close(self) {
-        self.connection.close(VarInt::from_u32(close::NORMAL), b"bye");
+        self.connection
+            .close(VarInt::from_u32(close::NORMAL), b"bye");
         self.endpoint.wait_idle().await;
     }
 }

@@ -14,8 +14,8 @@
 mod invite;
 mod wire;
 
-pub use invite::{encode_fingerprint, InviteLink, ParseError, ServerAddress};
-pub use wire::{decode, encode, read_frame, write_frame, WireError};
+pub use invite::{InviteLink, ParseError, ServerAddress, encode_fingerprint};
+pub use wire::{WireError, decode, encode, read_frame, write_frame};
 
 use serde::{Deserialize, Serialize};
 
@@ -113,20 +113,41 @@ pub struct Snapshot {
 pub enum Request {
     /// Create an account with an invite code. The first account on a fresh
     /// server registers with the owner invite printed at startup.
-    Register { invite: String, username: String, password: String },
-    Login { username: String, password: String },
+    Register {
+        invite: String,
+        username: String,
+        password: String,
+    },
+    Login {
+        username: String,
+        password: String,
+    },
     /// Re-authenticate a new connection with a session token from earlier.
-    Resume { token: String },
+    Resume {
+        token: String,
+    },
     /// End this session. Every other connection using it is closed with
     /// [`close::SESSION_ENDED`]; this one stays open but unauthenticated and
     /// cannot log in again.
     Logout,
     Snapshot,
-    CreateChannel { name: String },
+    CreateChannel {
+        name: String,
+    },
     /// Newest-first page of messages strictly older than `before`.
-    History { channel: ChannelId, before: Option<MessageId>, limit: u16 },
-    SendMessage { channel: ChannelId, body: String },
-    CreateInvite { max_uses: u32, ttl_secs: u64 },
+    History {
+        channel: ChannelId,
+        before: Option<MessageId>,
+        limit: u16,
+    },
+    SendMessage {
+        channel: ChannelId,
+        body: String,
+    },
+    CreateInvite {
+        max_uses: u32,
+        ttl_secs: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,7 +171,10 @@ pub struct ApiError {
 
 impl ApiError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 }
 

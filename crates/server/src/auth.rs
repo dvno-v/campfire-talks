@@ -5,11 +5,11 @@ use std::net::IpAddr;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
-use argon2::Argon2;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
 pub const SESSION_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -30,8 +30,11 @@ pub fn hash_password(password: &str) -> String {
 /// CPU-heavy: call from a blocking thread. `None` compares against a dummy
 /// hash and always fails.
 pub fn verify_password(password: &str, stored: Option<&str>) -> bool {
-    let matched = PasswordHash::new(stored.unwrap_or(&DUMMY_HASH))
-        .is_ok_and(|hash| Argon2::default().verify_password(password.as_bytes(), &hash).is_ok());
+    let matched = PasswordHash::new(stored.unwrap_or(&DUMMY_HASH)).is_ok_and(|hash| {
+        Argon2::default()
+            .verify_password(password.as_bytes(), &hash)
+            .is_ok()
+    });
     matched && stored.is_some()
 }
 
@@ -66,12 +69,19 @@ impl RateLimiter {
     const MAX_TRACKED: usize = 10_000;
 
     pub fn new(limit: u32, window: Duration) -> Self {
-        Self { limit, window, attempts: Mutex::new(HashMap::new()) }
+        Self {
+            limit,
+            window,
+            attempts: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn allow(&self, address: IpAddr) -> bool {
         let now = Instant::now();
-        let mut attempts = self.attempts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if attempts.len() >= Self::MAX_TRACKED {
             attempts.retain(|_, (start, _)| now.duration_since(*start) < self.window);
         }

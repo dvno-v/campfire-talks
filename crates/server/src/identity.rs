@@ -31,7 +31,8 @@ pub fn load_or_create(dir: &Path) -> anyhow::Result<Identity> {
     let cert_path = dir.join(CERT_FILE);
     let key_path = dir.join(KEY_FILE);
     let (cert, key) = if cert_path.exists() || key_path.exists() {
-        let cert = fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
+        let cert =
+            fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
         let key = fs::read(&key_path).with_context(|| format!("reading {}", key_path.display()))?;
         (cert, key)
     } else {
@@ -58,7 +59,9 @@ fn write_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
     file.write_all(contents)?;
     file.sync_all()?;
     Ok(())

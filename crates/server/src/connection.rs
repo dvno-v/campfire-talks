@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use campfire_proto::{
-    close, decode, encode, write_frame, ApiError, ErrorCode, Event, Request, Response,
-    MAX_MESSAGE_BYTES,
+    ApiError, ErrorCode, Event, MAX_MESSAGE_BYTES, Request, Response, close, decode, encode,
+    write_frame,
 };
 use quinn::VarInt;
 use tokio::sync::broadcast::{self, error::RecvError};
 
-use crate::{handlers, Broadcast, State};
+use crate::{Broadcast, State, handlers};
 
 /// How long a fresh connection may stay open without logging in.
 const AUTH_DEADLINE: Duration = Duration::from_secs(30);
@@ -31,7 +31,9 @@ pub(crate) struct Conn {
 
 impl Conn {
     fn phase(&self) -> MutexGuard<'_, Phase> {
-        self.phase.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.phase
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Claim the connection for one authentication attempt.
@@ -57,7 +59,11 @@ impl Conn {
     /// the client receives its session is missed.
     pub fn finish_auth(self: &Arc<Self>, state: &State, session_hash: [u8; 32]) {
         *self.phase() = Phase::Authed { session_hash };
-        tokio::spawn(pump_events(self.clone(), state.hub.subscribe(), session_hash));
+        tokio::spawn(pump_events(
+            self.clone(),
+            state.hub.subscribe(),
+            session_hash,
+        ));
     }
 
     pub fn session_hash(&self) -> Option<[u8; 32]> {
@@ -88,7 +94,8 @@ pub(crate) async fn serve(state: Arc<State>, connection: quinn::Connection) {
         tokio::spawn(async move {
             tokio::time::sleep(AUTH_DEADLINE).await;
             if conn.is_fresh() {
-                conn.connection.close(VarInt::from_u32(close::AUTH_TIMEOUT), b"log in sooner");
+                conn.connection
+                    .close(VarInt::from_u32(close::AUTH_TIMEOUT), b"log in sooner");
             }
         })
     };
@@ -123,7 +130,9 @@ async fn pump_events(
     mut hub: broadcast::Receiver<Arc<Broadcast>>,
     session_hash: [u8; 32],
 ) {
-    let Ok(mut stream) = conn.connection.open_uni().await else { return };
+    let Ok(mut stream) = conn.connection.open_uni().await else {
+        return;
+    };
     loop {
         let received = tokio::select! {
             received = hub.recv() => received,
@@ -138,7 +147,8 @@ async fn pump_events(
                 Broadcast::Event(event) => event.clone(),
                 Broadcast::SessionEnded(ended) if *ended == session_hash => {
                     conn.end();
-                    conn.connection.close(VarInt::from_u32(close::SESSION_ENDED), b"session ended");
+                    conn.connection
+                        .close(VarInt::from_u32(close::SESSION_ENDED), b"session ended");
                     return;
                 }
                 Broadcast::SessionEnded(_) => continue,

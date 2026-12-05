@@ -3,14 +3,15 @@
 use std::sync::Arc;
 
 use campfire_proto::{
-    ApiError, Channel, ChannelId, ErrorCode, Event, Message, Request, Response, Role, Snapshot,
-    User, CHANNEL_NAME_MAX, HISTORY_PAGE_MAX, INVITE_MAX_USES, INVITE_TTL_MAX_SECS,
-    INVITE_TTL_MIN_SECS, MESSAGE_MAX_CHARS, PASSWORD_MAX, PASSWORD_MIN, USERNAME_MAX, USERNAME_MIN,
+    ApiError, CHANNEL_NAME_MAX, Channel, ChannelId, ErrorCode, Event, HISTORY_PAGE_MAX,
+    INVITE_MAX_USES, INVITE_TTL_MAX_SECS, INVITE_TTL_MIN_SECS, MESSAGE_MAX_CHARS, Message,
+    PASSWORD_MAX, PASSWORD_MIN, Request, Response, Role, Snapshot, USERNAME_MAX, USERNAME_MIN,
+    User,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::connection::Conn;
-use crate::{auth, db, now, Broadcast, State};
+use crate::{Broadcast, State, auth, db, now};
 
 pub(crate) enum Failure {
     Api(ApiError),
@@ -48,14 +49,18 @@ fn fail(code: ErrorCode, message: &str) -> Failure {
 type Outcome<T = Response> = Result<T, Failure>;
 
 pub(crate) async fn dispatch(state: &State, conn: &Arc<Conn>, request: Request) -> Response {
-    run(state, conn, request).await.unwrap_or_else(|failure| Response::Error(failure.into_api()))
+    run(state, conn, request)
+        .await
+        .unwrap_or_else(|failure| Response::Error(failure.into_api()))
 }
 
 async fn run(state: &State, conn: &Arc<Conn>, request: Request) -> Outcome {
     match request {
-        Request::Register { invite, username, password } => {
-            authenticate(state, conn, register(state, invite, username, password)).await
-        }
+        Request::Register {
+            invite,
+            username,
+            password,
+        } => authenticate(state, conn, register(state, invite, username, password)).await,
         Request::Login { username, password } => {
             authenticate(state, conn, login(state, username, password)).await
         }
@@ -65,7 +70,11 @@ async fn run(state: &State, conn: &Arc<Conn>, request: Request) -> Outcome {
         Request::CreateChannel { name } => {
             create_channel(state, authed(state, conn).await?, name).await
         }
-        Request::History { channel, before, limit } => {
+        Request::History {
+            channel,
+            before,
+            limit,
+        } => {
             authed(state, conn).await?;
             history(state, channel, before, limit).await
         }
@@ -84,10 +93,16 @@ async fn authed(state: &State, conn: &Conn) -> Outcome<User> {
     let Some(hash) = conn.session_hash() else {
         return Err(fail(ErrorCode::Unauthenticated, "log in first"));
     };
-    let user = state.db.call(move |db| db::session_user(db, &hash, now())).await?;
+    let user = state
+        .db
+        .call(move |db| db::session_user(db, &hash, now()))
+        .await?;
     user.ok_or_else(|| {
         conn.end();
-        fail(ErrorCode::InvalidCredentials, "your session has ended; log in again")
+        fail(
+            ErrorCode::InvalidCredentials,
+            "your session has ended; log in again",
+        )
     })
 }
 
@@ -97,10 +112,16 @@ async fn authenticate(
     attempt: impl Future<Output = Outcome<(String, User)>>,
 ) -> Outcome {
     if !state.auth_limiter.allow(conn.remote) {
-        return Err(fail(ErrorCode::RateLimited, "too many attempts; wait a minute"));
+        return Err(fail(
+            ErrorCode::RateLimited,
+            "too many attempts; wait a minute",
+        ));
     }
     if !conn.begin_auth() {
-        return Err(fail(ErrorCode::Conflict, "this connection has already logged in"));
+        return Err(fail(
+            ErrorCode::Conflict,
+            "this connection has already logged in",
+        ));
     }
     match attempt.await {
         Ok((token, user)) => {
@@ -117,7 +138,12 @@ async fn authenticate(
 fn insert_session(db: &Connection, token: &str, user_id: i64, now: i64) -> rusqlite::Result<()> {
     db.execute(
         "INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
-        params![auth::digest(token).as_slice(), user_id, now, now + auth::SESSION_SECONDS],
+        params![
+            auth::digest(token).as_slice(),
+            user_id,
+            now,
+            now + auth::SESSION_SECONDS
+        ],
     )?;
     Ok(())
 }
@@ -130,7 +156,9 @@ fn is_unique_violation(error: &rusqlite::Error) -> bool {
 fn validate_username(raw: &str) -> Outcome<String> {
     let name = raw.trim();
     let valid = (USERNAME_MIN..=USERNAME_MAX).contains(&name.len())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
     if valid {
         Ok(name.to_owned())
     } else {
@@ -141,10 +169,18 @@ fn validate_username(raw: &str) -> Outcome<String> {
     }
 }
 
-async fn register(state: &State, invite: String, username: String, password: String) -> Outcome<(String, User)> {
+async fn register(
+    state: &State,
+    invite: String,
+    username: String,
+    password: String,
+) -> Outcome<(String, User)> {
     let username = validate_username(&username)?;
     if !(PASSWORD_MIN..=PASSWORD_MAX).contains(&password.chars().count()) {
-        return Err(fail(ErrorCode::InvalidInput, "passwords must be at least 12 characters"));
+        return Err(fail(
+            ErrorCode::InvalidInput,
+            "passwords must be at least 12 characters",
+        ));
     }
     let password_hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
         .await
@@ -207,19 +243,30 @@ async fn login(state: &State, username: String, password: String) -> Outcome<(St
         .await?;
     let too_long = password.chars().count() > PASSWORD_MAX;
     let (matched, found) = tokio::task::spawn_blocking(move || {
-        let stored = found.as_ref().map(|(_, hash)| hash.as_str()).filter(|_| !too_long);
+        let stored = found
+            .as_ref()
+            .map(|(_, hash)| hash.as_str())
+            .filter(|_| !too_long);
         (auth::verify_password(&password, stored), found)
     })
     .await
     .expect("password verification panicked");
     let user = match (matched, found) {
         (true, Some((user, _))) => user,
-        _ => return Err(fail(ErrorCode::InvalidCredentials, "wrong username or password")),
+        _ => {
+            return Err(fail(
+                ErrorCode::InvalidCredentials,
+                "wrong username or password",
+            ));
+        }
     };
     let token = auth::new_token();
     let session_token = token.clone();
     let user_id = user.id;
-    state.db.call(move |db| insert_session(db, &session_token, user_id, now())).await?;
+    state
+        .db
+        .call(move |db| insert_session(db, &session_token, user_id, now()))
+        .await?;
     Ok((token, user))
 }
 
@@ -239,7 +286,12 @@ async fn resume(state: &State, token: String) -> Outcome<(String, User)> {
             Ok(user)
         })
         .await?;
-    let user = user.ok_or_else(|| fail(ErrorCode::InvalidCredentials, "your session has ended; log in again"))?;
+    let user = user.ok_or_else(|| {
+        fail(
+            ErrorCode::InvalidCredentials,
+            "your session has ended; log in again",
+        )
+    })?;
     Ok((token, user))
 }
 
@@ -250,7 +302,12 @@ async fn logout(state: &State, conn: &Conn) -> Outcome {
     conn.end();
     state
         .db
-        .call(move |db| db.execute("DELETE FROM sessions WHERE token_hash = ?1", [hash.as_slice()]))
+        .call(move |db| {
+            db.execute(
+                "DELETE FROM sessions WHERE token_hash = ?1",
+                [hash.as_slice()],
+            )
+        })
         .await?;
     let _ = state.hub.send(Arc::new(Broadcast::SessionEnded(hash)));
     Ok(Response::Ok)
@@ -261,23 +318,37 @@ async fn snapshot(state: &State, me: User) -> Outcome {
         .db
         .call(move |db| -> rusqlite::Result<Snapshot> {
             let members = db
-                .prepare_cached("SELECT id, username, role FROM users ORDER BY username COLLATE NOCASE")?
+                .prepare_cached(
+                    "SELECT id, username, role FROM users ORDER BY username COLLATE NOCASE",
+                )?
                 .query_map([], db::user_row)?
                 .collect::<Result<_, _>>()?;
             let channels = db
                 .prepare_cached("SELECT id, name FROM channels ORDER BY id")?
                 .query_map([], db::channel_row)?
                 .collect::<Result<_, _>>()?;
-            Ok(Snapshot { server_name: db::server_name(db)?, me, members, channels })
+            Ok(Snapshot {
+                server_name: db::server_name(db)?,
+                me,
+                members,
+                channels,
+            })
         })
         .await?;
     Ok(Response::Snapshot(snapshot))
 }
 
 fn normalize_channel_name(raw: &str) -> Outcome<String> {
-    let name = raw.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join("-");
+    let name = raw
+        .trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-");
     let valid = (1..=CHANNEL_NAME_MAX).contains(&name.len())
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'));
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'));
     if valid {
         Ok(name)
     } else {
@@ -290,18 +361,27 @@ fn normalize_channel_name(raw: &str) -> Outcome<String> {
 
 async fn create_channel(state: &State, user: User, name: String) -> Outcome {
     if !user.role.can_manage_channels() {
-        return Err(fail(ErrorCode::Forbidden, "only admins can create channels"));
+        return Err(fail(
+            ErrorCode::Forbidden,
+            "only admins can create channels",
+        ));
     }
     let name = normalize_channel_name(&name)?;
     let channel = state
         .db
         .call(move |db| -> Outcome<Channel> {
-            match db.execute("INSERT INTO channels(name, created_at) VALUES (?1, ?2)", params![name, now()]) {
+            match db.execute(
+                "INSERT INTO channels(name, created_at) VALUES (?1, ?2)",
+                params![name, now()],
+            ) {
                 Err(error) if is_unique_violation(&error) => {
                     Err(fail(ErrorCode::Conflict, "a channel with that name exists"))
                 }
                 Err(error) => Err(error.into()),
-                Ok(_) => Ok(Channel { id: db.last_insert_rowid(), name }),
+                Ok(_) => Ok(Channel {
+                    id: db.last_insert_rowid(),
+                    name,
+                }),
             }
         })
         .await?;
@@ -311,7 +391,11 @@ async fn create_channel(state: &State, user: User, name: String) -> Outcome {
 
 fn require_channel(db: &Connection, channel: ChannelId) -> Outcome<()> {
     let exists = db
-        .query_row("SELECT 1 FROM channels WHERE id = ?1", [channel], |_| Ok(()))
+        .query_row(
+            "SELECT 1 FROM channels WHERE id = ?1",
+            [channel],
+            |_| Ok(()),
+        )
         .optional()?;
     exists.ok_or_else(|| fail(ErrorCode::NotFound, "no such channel"))
 }
@@ -341,10 +425,19 @@ async fn send_message(state: &State, user: User, channel: ChannelId, body: Strin
         return Err(fail(ErrorCode::InvalidInput, "message is empty"));
     }
     if body.chars().count() > MESSAGE_MAX_CHARS {
-        return Err(fail(ErrorCode::InvalidInput, "message is longer than 4000 characters"));
+        return Err(fail(
+            ErrorCode::InvalidInput,
+            "message is longer than 4000 characters",
+        ));
     }
-    if body.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
-        return Err(fail(ErrorCode::InvalidInput, "message contains control characters"));
+    if body
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(fail(
+            ErrorCode::InvalidInput,
+            "message contains control characters",
+        ));
     }
     let message = state
         .db
@@ -391,7 +484,14 @@ async fn create_invite(state: &State, user: User, max_uses: u32, ttl_secs: u64) 
             db.execute(
                 "INSERT INTO invites(code_hash, role, created_by, created_at, expires_at, max_uses)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![code_hash.as_slice(), db::role_name(Role::Member), user.id, now, expires_at, max_uses],
+                params![
+                    code_hash.as_slice(),
+                    db::role_name(Role::Member),
+                    user.id,
+                    now,
+                    expires_at,
+                    max_uses
+                ],
             )?;
             Ok(expires_at)
         })
@@ -405,7 +505,10 @@ mod tests {
 
     #[test]
     fn channel_names_are_normalized() {
-        assert_eq!(normalize_channel_name("  Game Night ").ok(), Some("game-night".into()));
+        assert_eq!(
+            normalize_channel_name("  Game Night ").ok(),
+            Some("game-night".into())
+        );
         assert!(normalize_channel_name("").is_err());
         assert!(normalize_channel_name("no/slashes").is_err());
         assert!(normalize_channel_name(&"x".repeat(33)).is_err());
