@@ -70,9 +70,11 @@ pub(super) fn set_state(
 }
 
 pub(super) fn watch(state: &State, conn: &Conn, slot: Option<u16>) -> Outcome {
-    if !state.calls.watch(conn.id, slot) {
-        return Err(fail(ErrorCode::InvalidInput, "you're not in a call"));
-    }
+    let watchers = state
+        .calls
+        .watch(conn.id, slot)
+        .ok_or_else(|| fail(ErrorCode::InvalidInput, "you're not in a call"))?;
+    state.tell_sharers(watchers);
     Ok(Response::Ok)
 }
 

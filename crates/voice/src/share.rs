@@ -193,6 +193,8 @@ pub enum ShareControl {
     SetKey(MediaKey),
     /// A viewer wants the whole picture.
     Refresh,
+    /// How many are watching; with nobody, nothing is sent.
+    Watchers(u16),
 }
 
 /// A screen share running on its own thread.
@@ -219,15 +221,30 @@ impl Sharing {
                 .spawn(move || {
                     let mut pace = Pace::new(SHARE_RATE);
                     let mut last: Option<RgbaImage> = None;
+                    // Until told otherwise, assume someone is watching.
+                    let mut watched = true;
                     while !stop.load(Ordering::Relaxed) {
                         let started = Instant::now();
                         while let Ok(control) = receiver.try_recv() {
                             match control {
                                 ShareControl::SetKey(key) => sharer.set_key(key),
                                 ShareControl::Refresh => sharer.refresh(),
+                                ShareControl::Watchers(count) => {
+                                    if count > 0 && !watched {
+                                        sharer.refresh();
+                                    }
+                                    watched = count > 0;
+                                }
                             }
                         }
                         let fresh = frames();
+                        if !watched {
+                            if fresh.is_some() {
+                                last = fresh;
+                            }
+                            std::thread::sleep(FRAME_INTERVAL);
+                            continue;
+                        }
                         let picture = match (&fresh, &last) {
                             (Some(fresh), _) => Some(fresh),
                             // A still screen only goes out again when due.
@@ -488,6 +505,31 @@ mod tests {
             rate <= f64::from(SHARE_RATE) * 1.15,
             "{rate:.0} bytes a second is over the pace"
         );
+    }
+
+    #[test]
+    fn nothing_is_sent_with_nobody_watching() {
+        let sent = Arc::new(Mutex::new(0usize));
+        let sharing = {
+            let sent = sent.clone();
+            let mut shade = 0u8;
+            Sharing::start(
+                Sharer::new(1, 0, MediaKey::random(0).unwrap(), Arc::default()),
+                move || {
+                    shade = shade.wrapping_add(1);
+                    Some(screen(shade))
+                },
+                move |_| *lock(&sent) += 1,
+            )
+        };
+        sharing.control(ShareControl::Watchers(0));
+        std::thread::sleep(Duration::from_millis(250));
+        let before = *lock(&sent);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(*lock(&sent), before, "paused");
+        sharing.control(ShareControl::Watchers(2));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(*lock(&sent) > before, "sending again");
     }
 
     #[test]

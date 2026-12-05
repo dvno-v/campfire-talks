@@ -52,7 +52,9 @@ This suits documents, code, slides, and apps. Fast motion, such as a game or
 a video, looks choppy: it is a picture of the screen, not a video stream.
 
 Screen pictures go only to the people watching that screen; the server
-learns who is watching whom but not what's on the screen. Stopping a share
+learns who is watching whom but not what's on the screen. The server tells
+a sharer how many are watching, and with nobody watching the app sends
+nothing. Stopping a share
 on Wayland closes the portal session, so the desktop's "being shared"
 indicator goes away with it.
 

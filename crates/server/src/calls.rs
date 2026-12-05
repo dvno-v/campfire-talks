@@ -44,6 +44,8 @@ pub(crate) struct Changed {
     pub channel: ChannelId,
     pub audience: Audience,
     pub participants: Vec<VoiceParticipant>,
+    /// Each sharer's connection and how many are watching them.
+    pub watchers: Vec<(u64, u16)>,
 }
 
 #[derive(Default)]
@@ -61,7 +63,25 @@ impl Calls {
             channel,
             audience: call.audience.clone(),
             participants: call.members.iter().map(|m| m.participant.clone()).collect(),
+            watchers: Self::watchers(call),
         }
+    }
+
+    fn watchers(call: &Call) -> Vec<(u64, u16)> {
+        call.members
+            .iter()
+            .filter(|sharer| sharer.participant.sharing_screen)
+            .map(|sharer| {
+                let count = call
+                    .members
+                    .iter()
+                    .filter(|m| {
+                        m.conn != sharer.conn && m.watching == Some(sharer.participant.slot)
+                    })
+                    .count();
+                (sharer.conn, count as u16)
+            })
+            .collect()
     }
 
     fn remove(inner: &mut Inner, conn: u64) -> Option<Changed> {
@@ -156,20 +176,14 @@ impl Calls {
         Some(Self::changed(channel, call))
     }
 
-    /// Watch the screen shared from `slot`, or stop watching.
-    pub fn watch(&self, conn: u64, slot: Option<u16>) -> bool {
+    /// Watch the screen shared from `slot`, or stop watching. Returns how
+    /// many now watch each sharer.
+    pub fn watch(&self, conn: u64, slot: Option<u16>) -> Option<Vec<(u64, u16)>> {
         let mut inner = self.inner();
-        let Some(channel) = inner.by_conn.get(&conn).copied() else {
-            return false;
-        };
-        let Some(call) = inner.calls.get_mut(&channel) else {
-            return false;
-        };
-        let Some(member) = call.members.iter_mut().find(|m| m.conn == conn) else {
-            return false;
-        };
-        member.watching = slot;
-        true
+        let channel = inner.by_conn.get(&conn).copied()?;
+        let call = inner.calls.get_mut(&channel)?;
+        call.members.iter_mut().find(|m| m.conn == conn)?.watching = slot;
+        Some(Self::watchers(call))
     }
 
     /// The sender's slot and the connection of the member in `to_slot`, for

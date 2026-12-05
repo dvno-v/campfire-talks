@@ -945,6 +945,11 @@ impl Controller {
                     }
                 }
             }
+            Event::ScreenWatchers { count } => {
+                if let Some(call) = self.call.as_mut().filter(|call| call.key == key) {
+                    call.set_watchers(count);
+                }
+            }
             Event::KeyShared { from_slot, sealed } => {
                 if let Some(call) = self.call.as_mut().filter(|call| call.key == key) {
                     call.key_shared(from_slot, &sealed);

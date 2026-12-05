@@ -126,6 +126,7 @@ Status: in progress
 - [x] Release builds of the desktop apps, Android APK, and server binaries,
       with SHA-256 sums and Sigstore build provenance; APK signed with the
       project key
+- [ ] A first published release
 
 ## Done early
 

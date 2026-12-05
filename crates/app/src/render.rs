@@ -439,6 +439,7 @@ impl Controller {
         state.set_can_share_screen(cfg!(not(target_os = "android")));
         state.set_call_sharing(any_call.is_some_and(|c| c.sharing));
         state.set_share_starting(any_call.is_some_and(|c| c.share_starting));
+        state.set_share_watchers(any_call.map_or(0, |c| i32::from(c.watchers)));
         let watched = any_call.and_then(|call| {
             let slot = call.watched?;
             let user = call.participants.iter().find(|p| p.slot == slot)?.user;

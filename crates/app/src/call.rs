@@ -44,6 +44,8 @@ pub struct Call {
     share: Option<(campfire_voice::share::Sharing, crate::capture::Capture)>,
     pub sharing: bool,
     pub share_starting: bool,
+    /// How many are watching this device's screen.
+    pub watchers: u16,
 }
 
 impl Call {
@@ -174,7 +176,15 @@ impl Call {
         self.report();
     }
 
+    pub fn set_watchers(&mut self, count: u16) {
+        self.watchers = count;
+        if let Some(share) = lock(&self.share_controls).as_ref() {
+            let _ = share.send(ShareControl::Watchers(count));
+        }
+    }
+
     pub fn stop_sharing(&mut self) {
+        self.watchers = 0;
         *lock(&self.share_controls) = None;
         #[cfg(not(target_os = "android"))]
         {
@@ -358,6 +368,7 @@ impl Controller {
             share: None,
             sharing: false,
             share_starting: false,
+            watchers: 0,
         };
         call.update(participants);
         self.call = Some(call);

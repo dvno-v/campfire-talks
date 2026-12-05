@@ -358,12 +358,20 @@ component CallPanel inherits Rectangle {
                 y: (parent.height - self.height) / 2;
                 visible: AppState.call-sharing;
             }
-            Text {
-                text: AppState.call-sharing ? "Your screen is shared" : "Pick what to share…";
-                color: Palette.text;
-                font-size: Type.small;
-                vertical-alignment: center;
+            VerticalLayout {
                 horizontal-stretch: 1;
+                Text {
+                    text: AppState.call-sharing ? "Sharing your screen" : "Pick what to share…";
+                    color: Palette.text;
+                    font-size: Type.small;
+                    overflow: elide;
+                }
+                if AppState.call-sharing: Text {
+                    text: AppState.share-watchers == 0 ? "Nobody's watching yet" : AppState.share-watchers == 1 ? "1 person watching" : AppState.share-watchers + " people watching";
+                    color: Palette.muted;
+                    font-size: 11px;
+                    overflow: elide;
+                }
             }
             if AppState.call-sharing: ActionButton {
                 text: "Stop";

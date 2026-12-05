@@ -690,6 +690,10 @@ pub enum Event {
         from_slot: u16,
         sealed: Vec<u8>,
     },
+    /// While you share your screen: how many people are watching it.
+    ScreenWatchers {
+        count: u16,
+    },
     /// The server dropped events for this connection; refetch state.
     Resync,
 }

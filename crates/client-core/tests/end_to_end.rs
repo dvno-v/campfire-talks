@@ -971,6 +971,13 @@ async fn calls_forward_media_only_within_the_call() {
         "not sharing yet"
     );
     owner.call_state(false, false, true).await.unwrap();
+    // The sharer hears how many are watching.
+    let watching = wait_for(&mut owner_events, |event| match event {
+        Event::ScreenWatchers { count } => Some(count),
+        _ => None,
+    })
+    .await;
+    assert_eq!(watching, 1, "birch");
     owner.send_media(video.clone()).unwrap();
     let received = next_media(&mut birch_media).await.expect("birch watches");
     assert_eq!(media::parse_forwarded(&received).unwrap().0, media::VIDEO);
@@ -991,6 +998,12 @@ async fn calls_forward_media_only_within_the_call() {
     );
     assert!(next_media(&mut cedar_media).await.is_none());
     birch.watch_screen(None).await.unwrap();
+    let watching = wait_for(&mut owner_events, |event| match event {
+        Event::ScreenWatchers { count } => Some(count),
+        _ => None,
+    })
+    .await;
+    assert_eq!(watching, 0, "nobody now");
     owner.send_media(video).unwrap();
     assert!(
         next_media(&mut birch_media).await.is_none(),

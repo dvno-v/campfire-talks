@@ -53,7 +53,7 @@ component CallTile inherits Rectangle {
             }
         }
         if root.person.sharing && root.person.me: Text {
-            text: "Sharing your screen";
+            text: AppState.share-watchers == 0 ? "Sharing your screen" : AppState.share-watchers == 1 ? "Sharing · 1 watching" : "Sharing · " + AppState.share-watchers + " watching";
             color: Palette.muted;
             font-size: Type.small;
             horizontal-alignment: center;

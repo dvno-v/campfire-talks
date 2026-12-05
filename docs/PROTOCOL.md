@@ -268,6 +268,7 @@ Acting on someone always needs a higher role than theirs.
 | `ServerUpdated` | Name or settings changed |
 | `CallChanged` | Someone joined or left a call, or muted, deafened, or started or stopped sharing |
 | `KeyShared` | A call member handed you their media key |
+| `ScreenWatchers` | While you share your screen: how many are watching |
 | `GifAdded`, `GifRemoved` | The GIF library changed |
 | `Resync` | Events were dropped; fetch a new snapshot |
 

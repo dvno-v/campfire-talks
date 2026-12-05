@@ -137,6 +137,15 @@ impl State {
                 participants: changed.participants,
             },
         );
+        self.tell_sharers(changed.watchers);
+    }
+
+    /// Tell each sharer how many are watching, so nobody sends a screen to
+    /// an empty room.
+    pub fn tell_sharers(&self, watchers: Vec<(u64, u16)>) {
+        for (conn, count) in watchers {
+            self.publish_to(Audience::Connection(conn), Event::ScreenWatchers { count });
+        }
     }
 
     pub fn connection_id(&self) -> u64 {
