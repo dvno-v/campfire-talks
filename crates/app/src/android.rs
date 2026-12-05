@@ -61,6 +61,11 @@ fn string(env: &mut JNIEnv<'_>, object: JObject<'_>) -> jni::errors::Result<Opti
     Ok(Some(env.get_string(&JString::from(object))?.into()))
 }
 
+/// Whether the activity is in front with the focus. Unknown counts as yes.
+pub fn is_active() -> bool {
+    call(|env, activity| env.call_method(activity, "isActive", "()Z", &[])?.z()).unwrap_or(true)
+}
+
 pub fn take_link() -> Option<String> {
     call(|env, activity| {
         let link = env

@@ -862,8 +862,15 @@ impl Controller {
         *list = page;
     }
 
+    /// Whether the person is looking at the app right now: a conversation
+    /// in a minimized or unfocused window isn't being read.
+    pub fn window_active(&self) -> bool {
+        platform::window_active(self.ui().window())
+    }
+
     pub fn event(&mut self, key: ServerKey, event: Event) {
         let viewing = self.current == Some(key);
+        let looking = viewing && self.window_active();
         let Some(server) = self.server_mut(key) else {
             return;
         };
@@ -881,7 +888,7 @@ impl Controller {
                 if let Some(typing) = server.typing.get_mut(&channel) {
                     typing.retain(|(user, _)| Some(*user) != message.author);
                 }
-                let open_here = viewing && server.channel == Some(channel);
+                let open_here = looking && server.channel == Some(channel);
                 // Events from between logging in and the snapshot arrive
                 // after it, though the snapshot already counted them.
                 let mut fresh = true;

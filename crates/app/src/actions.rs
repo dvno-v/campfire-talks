@@ -32,7 +32,13 @@ pub fn wire(ui: &AppWindow) {
     state.on_forget_server(|| with(Controller::ask_forget));
 
     state.on_load_older(|| with(Controller::load_older));
-    state.on_at_bottom(|| with(Controller::at_bottom));
+    // Asked several times a second: redraw only when something was marked
+    // read.
+    state.on_at_bottom(|| {
+        if peek(Controller::at_bottom) {
+            with(|_| {});
+        }
+    });
     state.on_toggle_mute(|| with(Controller::toggle_mute));
     state.on_open_link(|url| platform::open_link(&url));
     state.on_reveal(|id| {
@@ -620,13 +626,17 @@ impl Controller {
         }
     }
 
-    /// The newest message is on screen: tell the server it's been read.
-    fn at_bottom(&mut self) {
+    /// The newest message is on screen: tell the server it's been read,
+    /// if the window is in front. Returns whether anything changed.
+    fn at_bottom(&mut self) -> bool {
+        if !self.window_active() {
+            return false;
+        }
         let Some(server) = self.current_mut() else {
-            return;
+            return false;
         };
         let Some(channel) = server.channel else {
-            return;
+            return false;
         };
         let Some(newest) = server
             .messages
@@ -634,23 +644,23 @@ impl Controller {
             .and_then(|list| list.last())
             .map(|m| m.id)
         else {
-            return;
+            return false;
         };
         let Some(state) = server.state_mut(channel) else {
-            return;
+            return false;
         };
         if state.last_read >= newest && state.unread == 0 {
-            return;
+            return false;
         }
         state.last_read = state.last_read.max(newest);
         state.unread = 0;
         state.mentions = 0;
-        let Some(client) = server.client.clone() else {
-            return;
-        };
-        self.runtime.spawn(async move {
-            let _ = client.mark_read(channel, newest).await;
-        });
+        if let Some(client) = server.client.clone() {
+            self.runtime.spawn(async move {
+                let _ = client.mark_read(channel, newest).await;
+            });
+        }
+        true
     }
 
     fn toggle_mute(&mut self) {

@@ -83,6 +83,16 @@ mod imp {
 
     pub fn ask_for_microphone() {}
 
+    /// Whether the person can see the window: not minimized, and focused.
+    /// Without winit there's no telling, so it counts as seen.
+    pub fn window_active(window: &slint::Window) -> bool {
+        use slint::winit_030::WinitWindowAccessor;
+        !window.is_minimized()
+            && window
+                .with_winit_window(|window| window.has_focus())
+                .unwrap_or(true)
+    }
+
     /// A call started or ended. Desktops keep running in the background
     /// anyway.
     pub fn call_going(_going: bool) {}
@@ -164,6 +174,11 @@ mod imp {
 
     pub fn ask_for_microphone() {
         android::ask_for_microphone();
+    }
+
+    /// Whether the app is on screen and has the focus.
+    pub fn window_active(_window: &slint::Window) -> bool {
+        android::is_active()
     }
 
     /// A call started or ended: keep the app (and the microphone) running in
