@@ -317,13 +317,7 @@ impl Controller {
                         } else if channel.slow_mode_secs > 0 && !snapshot.me.role.can_moderate() {
                             slow_mode = format!(
                                 "Slow mode is on: one message every {}.",
-                                if channel.slow_mode_secs < 60 {
-                                    format!("{} seconds", channel.slow_mode_secs)
-                                } else if channel.slow_mode_secs < 3600 {
-                                    format!("{} minutes", channel.slow_mode_secs / 60)
-                                } else {
-                                    format!("{} hours", channel.slow_mode_secs / 3600)
-                                }
+                                text::interval(channel.slow_mode_secs)
                             );
                         }
                     }

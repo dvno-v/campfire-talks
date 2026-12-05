@@ -198,7 +198,7 @@ component Conversation inherits Rectangle {
         composer := Composer {
             visible: !AppState.logged-out && AppState.cannot-post == "" && !AppState.channel-voice;
             height: self.visible ? self.preferred-height : 0px;
-            placeholder: AppState.channel-direct ? "Message " + AppState.channel-name : "Message #" + AppState.channel-name;
+            placeholder: AppState.channel-name == "" ? "" : AppState.channel-direct ? "Message " + AppState.channel-name : "Message #" + AppState.channel-name;
         }
     }
 }

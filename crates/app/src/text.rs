@@ -100,6 +100,20 @@ pub fn ago(timestamp: i64, now: i64) -> String {
     format!("{amount} {unit}{} ago", if amount == 1 { "" } else { "s" })
 }
 
+/// A wait such as "30 seconds", "minute", or "2 hours", to follow "every".
+pub fn interval(seconds: u32) -> String {
+    let (amount, unit) = match seconds {
+        0..60 => (seconds, "second"),
+        60..3600 => (seconds / 60, "minute"),
+        _ => (seconds / 3600, "hour"),
+    };
+    if amount == 1 {
+        unit.into()
+    } else {
+        format!("{amount} {unit}s")
+    }
+}
+
 pub fn bytes(count: u64) -> String {
     const UNITS: [&str; 4] = ["bytes", "KB", "MB", "GB"];
     let mut value = count as f64;
@@ -419,5 +433,11 @@ mod tests {
         assert_eq!(tone("Birch"), tone("birch"));
         assert_eq!(bytes(1_500_000), "1.5 MB");
         assert_eq!(ago(100, 100 + 7200), "2 hours ago");
+        assert_eq!(interval(30), "30 seconds");
+        assert_eq!(interval(60), "minute");
+        assert_eq!(interval(90), "minute");
+        assert_eq!(interval(600), "10 minutes");
+        assert_eq!(interval(3600), "hour");
+        assert_eq!(interval(7200), "2 hours");
     }
 }

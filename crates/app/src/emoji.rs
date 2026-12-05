@@ -138,9 +138,11 @@ pub struct Suggestion {
 
 /// The word being typed at the end of the draft, if it starts with `marker`.
 fn trailing_word(draft: &str, marker: char) -> Option<(&str, &str)> {
+    // Spaces such as U+00A0 or U+3000 take more than one byte.
     let start = draft
-        .rfind(|c: char| c.is_whitespace())
-        .map_or(0, |at| at + 1);
+        .char_indices()
+        .rfind(|(_, c)| c.is_whitespace())
+        .map_or(0, |(at, c)| at + c.len_utf8());
     let word = &draft[start..];
     let rest = word.strip_prefix(marker)?;
     Some((&draft[..start], rest))
@@ -368,6 +370,18 @@ mod tests {
         assert_eq!(found[0].replacement, "so 😂 ");
         assert!(suggestions("time 10:3", &[], 0).is_empty());
         assert!(suggestions("plain words", &[], 0).is_empty());
+    }
+
+    #[test]
+    fn wide_spaces_end_a_word() {
+        assert_eq!(
+            trailing_word("hi\u{a0}:smi", ':'),
+            Some(("hi\u{a0}", "smi"))
+        );
+        assert_eq!(trailing_word("\u{3000}@bi", '@'), Some(("\u{3000}", "bi")));
+        assert_eq!(trailing_word("x\u{3000}", ':'), None);
+        assert!(suggestions("so\u{3000}:jo", &[], 0).iter().any(|s| s.emoji));
+        assert!(suggestions("\u{a0}", &[], 0).is_empty());
     }
 
     #[test]

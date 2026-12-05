@@ -5,7 +5,7 @@
 //! the running one over a loopback socket and exits, so there is only ever
 //! one window.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -73,7 +73,8 @@ pub fn listen(dir: &Path, deliver: impl Fn(String) + Send + 'static) -> std::io:
         .spawn(move || {
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut reader = BufReader::new(&stream);
+                // A secret and a link fit in far less; don't read without end.
+                let mut reader = BufReader::new((&stream).take(4096));
                 let (mut given, mut message) = (String::new(), String::new());
                 if reader.read_line(&mut given).is_err() || reader.read_line(&mut message).is_err()
                 {
