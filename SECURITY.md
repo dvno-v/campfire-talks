@@ -20,10 +20,9 @@ Include the affected commit, how the server was run, the impact, reproduction
 steps, and any suggested fix. Keep copied messages, account names, IP
 addresses, and logs to a minimum; synthetic examples are preferred.
 
-The maintainer aims to acknowledge a report within three business days, give an
-initial assessment within seven, and coordinate disclosure once a fix is
-available. Those are targets, not promises. Reporters may ask for credit or
-anonymity.
+Campfire is a spare-time project with no guaranteed response time. Reports get
+read and fixed when the maintainer can get to them. Say if you would like
+credit or would rather stay anonymous.
 
 ## How the code is checked
 
