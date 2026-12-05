@@ -21,7 +21,8 @@ It collects only the data a feature actually needs.
   so the server passes the sound along without being able to listen
   ([how](docs/CALLS.md))
 - Screen sharing in calls from the desktop apps, watchable on desktop and
-  Android: sharp enough for code and documents
+  Android: pixel-sharp stills for code and documents, or 720p and 1080p
+  video at 30 frames a second, with the computer's sound if you like
 - Replies, reactions, edits, @mentions, spoilers, links, and simple
   formatting (`**bold**`, `*italic*`, `` `code` ``, `~~struck~~`, `||spoiler||`)
 - An emoji picker with search and skin tones, and `:shortcode:` completion
@@ -195,7 +196,7 @@ cargo fmt --all
 | `crates/server` | The server as a library, so the manager app can embed it |
 | `crates/serverd` | The headless `campfire-server` binary |
 | `crates/client-core` | Connection logic shared by the desktop and Android apps |
-| `crates/voice` | Calls: end-to-end media encryption and the audio engine |
+| `crates/voice` | Calls: end-to-end media encryption, the audio engine, and screen sharing |
 | `crates/app` | The Slint chat app; one crate builds the desktop binary and the Android library |
 | `crates/host` | Campfire Host, the desktop server manager |
 | `ui/` | The design system shared by both apps: colours, the Inter font, Lucide icons, controls |
@@ -203,7 +204,10 @@ cargo fmt --all
 On Linux the chat app needs a few development packages to build: fontconfig
 and ALSA, plus PipeWire, libclang, GBM, EGL, XCB, and Wayland for screen
 sharing (`libfontconfig-dev libasound2-dev libpipewire-0.3-dev libclang-dev
-libgbm-dev libegl-dev libxcb1-dev libwayland-dev` on Debian and Ubuntu). Building the
+libgbm-dev libegl-dev libxcb1-dev libwayland-dev` on Debian and Ubuntu).
+Install NASM too (`nasm` on most systems, Windows included) when building on
+an x86 computer: the screen-share video encoder builds without it but runs
+nearly three times slower. Building the
 Android APK needs the Android SDK and NDK, a JDK, and `cargo install
 cargo-apk2`; see the `android` job in `.github/workflows/rust.yml`.
 

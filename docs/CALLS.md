@@ -1,9 +1,10 @@
 # Calls
 
 How voice calls and screen sharing work, what they protect, and what they
-cost. The code is in `crates/voice` (encryption, audio, and screen pictures),
-`crates/server/src/calls.rs` (forwarding), `crates/app/src/capture.rs`
-(taking pictures of the screen), and `crates/proto` (messages and datagram
+cost. The code is in `crates/voice` (encryption, audio, screen pictures, and
+video), `crates/server/src/calls.rs` (forwarding), `crates/app/src/capture.rs`
+(taking pictures of the screen), `crates/app/src/sound.rs` (capturing the
+computer's sound for a share), and `crates/proto` (messages and datagram
 layout).
 
 ## Shape
@@ -38,26 +39,65 @@ it keeps Opus in its speech coder.
 ## Screen sharing
 
 Anyone in a call on a desktop can share their screen; anyone in the call,
-on a desktop or a phone, can watch.
+on a desktop or a phone, can watch. Sharing starts with a small dialog that
+asks how to send the screen and whether to send its sound too. The app
+remembers both answers for next time.
+
+| Choice | Suits | Sent as | Pictures a second | Largest size |
+| --- | --- | --- | --- | --- |
+| Sharp text | Documents, code, slides, apps | Still tiles, lossless where it matters | up to 10 | 1920×1200 |
+| 720p video (the default) | Videos, games, anything that moves | H.264 at 3 Mbit/s | 30 | 1280×720 |
+| 1080p video | The same, sharper | H.264 at 6 Mbit/s | 30 | 1920×1080 |
+
+Whichever is picked:
 
 | Step | What |
 | --- | --- |
 | Picking what to share | On Wayland, the desktop's own picker (the ScreenCast portal), which offers a screen or a window; on X11, Windows, and macOS, Campfire's own picker with a small picture of each screen when there's more than one |
-| Capture | PipeWire on Wayland, `xcap` elsewhere; at most 10 pictures a second, scaled down to fit 1920×1200 |
+| Capture | PipeWire on Wayland, `xcap` elsewhere. Each picture is converted and scaled down to the chosen size in one pass (about 4 ms from 1080p to 720p, 10 ms from 1440p to 1080p) |
+| Who gets it | Only the people watching that screen. The server learns who is watching whom but not what's on the screen. It tells a sharer how many are watching, and with nobody watching the app sends nothing |
+
+Stopping a share on Wayland closes the portal session, so the desktop's
+"being shared" indicator goes away with it.
+
+### Sharp text
+
+| Step | What |
+| --- | --- |
 | Picture format | 64-pixel tiles. Only tiles that changed are sent, each as one colour, lossless QOI (sharp text and interfaces), or JPEG when that's far smaller (photos) |
 | Loss | Tiles don't depend on each other, so a lost datagram leaves one tile stale. A few unchanged tiles are resent every frame, so the whole screen is sent again about every five seconds |
 | Newcomers | A new watcher sends a keyframe request and gets every tile at once |
 | Pace | At most 250 kB/s (2 Mbit/s) per share; when the screen changes faster than that allows, pictures are skipped rather than queued |
 
-This suits documents, code, slides, and apps. Fast motion, such as a game or
-a video, looks choppy: it is a picture of the screen, not a video stream.
+Text stays pixel-sharp, but fast motion looks choppy: it's a picture of the
+screen, not a video stream.
 
-Screen pictures go only to the people watching that screen; the server
-learns who is watching whom but not what's on the screen. The server tells
-a sharer how many are watching, and with nobody watching the app sends
-nothing. Stopping a share
-on Wayland closes the portal session, so the desktop's "being shared"
-indicator goes away with it.
+### Video
+
+| Step | What |
+| --- | --- |
+| Encoder | OpenH264, built from source into the app, in its real-time screen-content mode with a constant bitrate. When a picture won't fit the bitrate, the encoder skips it rather than falling behind. Encoding takes about 6 ms a picture at 720p and 15 ms at 1080p on one core of a recent x86 desktop |
+| Datagrams | Each encoded picture is cut into pieces of at most 1,100 bytes, numbered so the watcher can put them back together |
+| Loss | Each picture builds on the one before, so when a piece is lost the watcher keeps showing the last whole picture and asks for a keyframe (a picture that stands alone). The sharer sends one at once, at most one every 300 ms. A watcher that's still stuck asks again |
+| Newcomers | A new watcher asks for a keyframe and starts from it |
+| Pace | Sent at most 1.4 times as fast as the bitrate, so a keyframe after a cut doesn't go out in one burst |
+
+### Sound
+
+With "Share sound" on, watchers also hear what the sharer's computer plays:
+a video, a game, music. The call's own voices are left out, so nobody hears
+themselves echoed back.
+
+| Step | What |
+| --- | --- |
+| Capture, Linux | PipeWire: Campfire connects every other program's sound output to a capture stream of its own. Needs PipeWire (the default on current desktops), not PulseAudio alone |
+| Capture, Windows | WASAPI process loopback, leaving out Campfire's own process. Needs Windows 10 version 2004 or later |
+| Capture, macOS | ScreenCaptureKit, leaving out Campfire's own sound. Needs macOS 13 or later, and the Screen & System Audio Recording permission |
+| Codec | Opus (`mousiki`) in music mode, stereo, 48 kHz, 128 kbit/s, 20 ms frames. Silence isn't sent |
+| Playback | Watchers hear it in stereo alongside the call, with the same jitter buffer as voices. The echo canceller is fed it too, so a watcher on speakers doesn't send it back into the call |
+
+If the sound can't be captured, the share goes on without it and the app
+says why.
 
 ## Encryption
 
@@ -93,7 +133,8 @@ briefly so packets in flight during the change still play.
 ### Media
 
 Each audio datagram's payload is epoch ‖ ChaCha20-Poly1305(media key, Opus
-packet), and each screen datagram's is the same around one piece of a tile. The nonce is the packet's sequence number and kind, unique under
+packet), and each screen datagram's is the same around one piece of a tile,
+one piece of a video picture, or one packet of shared sound. The nonce is the packet's sequence number and kind, unique under
 each key. The associated data is the protocol version, kind, sender slot,
 sequence number, and channel id, so the server can't relabel who sent a
 packet, reorder it as another sequence number, or replay it into another
@@ -145,23 +186,31 @@ A home connection with 10 Mbit/s of upload handles calls of up to about 12
 people with every microphone on; muting when not talking stops a member from
 sending at all. A VPS has far more upload than this.
 
-The server also limits each connection to 600 kB/s of media, which leaves room
-for screen sharing.
+The server also limits each connection to 1.25 MB/s (10 Mbit/s) of media,
+which leaves room for a 1080p share with its sound.
 
 ### Screen sharing
 
-A share sends at most 250 kB/s (2 Mbit/s), and usually far less: only
-changed tiles go out, plus the slow rolling refresh. Measured whole-screen
-sizes (`crates/voice/src/screen.rs`, release build):
+What one share costs the sharer's upload to the server, and the server's
+upload for each person watching it:
+
+| Choice | Typical | At most |
+| --- | --- | --- |
+| Sharp text | tens of kB/s while typing or scrolling | 250 kB/s (2 Mbit/s) |
+| 720p video | 375 kB/s (3 Mbit/s) | 525 kB/s (4.2 Mbit/s) |
+| 1080p video | 750 kB/s (6 Mbit/s) | 1.05 MB/s (8.4 Mbit/s) |
+| Sound, added to any of these | 17 kB/s (0.14 Mbit/s) while something plays | the same |
+
+The server sends a share to each watcher separately, so a server on a home
+connection with 10 Mbit/s of upload carries a 720p share to two or three
+people, or a 1080p share to one, alongside the call's audio. A server on a
+VPS has room for far more.
+
+Sharp text only sends what changed. Measured whole-screen sizes
+(`crates/voice/src/screen.rs`, release build):
 
 | Screen | Whole picture | Time at the full pace |
 | --- | --- | --- |
 | The Campfire app, 1291×832 | 73 kB | 0.3 s |
 | A busy collage of app windows, scaled to 1920×1176 | 289 kB | 1.2 s |
 | A full-screen photo, 1920×803 | 425 kB | 1.7 s |
-
-Typing or scrolling changes a fraction of the tiles, so a share of a
-document mostly costs tens of kB/s. The server sends a share to each
-watcher, so its upload for a share is up to 2 Mbit/s per watcher: a home
-connection with 10 Mbit/s of upload handles a share to four people alongside
-the call's audio.

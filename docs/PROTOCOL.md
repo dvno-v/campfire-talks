@@ -233,12 +233,14 @@ version (1) | kind (1) | slot (u16) | sequence (u32) | payload
 | Kind | Goes to | Payload |
 | --- | --- | --- |
 | 1 audio | everyone else in the call who isn't deafened | encrypted Opus |
-| 2 video | those watching the sender, while the sender says it is sharing | encrypted screen tile piece |
+| 2 video | those watching the sender, while the sender says it is sharing | encrypted screen tile piece ("sharp text") |
 | 3 keyframe request | the member in the slot named by the payload | that slot (u16) |
+| 4 screen video | those watching the sender, while the sender says it is sharing | encrypted piece of an H.264 picture |
+| 5 screen sound | those watching the sender, while the sender says it is sharing | encrypted stereo Opus |
 
 The version is 1. Datagrams over 1,200 bytes, of unknown kinds, or from
 connections not in a call are dropped, and each connection may send at most
-600 kB of media per second.
+1.25 MB of media per second.
 
 ## Roles
 

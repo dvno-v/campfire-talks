@@ -110,6 +110,9 @@ call encryption
 - [x] Screen sharing from desktop; watching shares on desktop and Android
       (the desktop's own picker on Wayland; lossless tiles for text, JPEG for
       photos; 2 Mbit/s at most)
+- [x] Video screen sharing: H.264 (OpenH264) at 720p or 1080p and 30 frames
+      a second, with keyframes on loss, and the computer's sound without the
+      call's own voices (PipeWire, WASAPI process loopback, ScreenCaptureKit)
 - [x] End-to-end encrypted media with a written key-distribution design
       ([docs/CALLS.md](docs/CALLS.md)), with a call code to compare out loud
 - [ ] An independent review of the call encryption

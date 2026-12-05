@@ -22,7 +22,7 @@ it over QUIC. There is no web server, reverse proxy, or browser involved.
 | `server` | proto, quinn, rustls, rusqlite | Identity, storage, authentication, authorization, event fan-out |
 | `serverd` | server, clap | Command line: flags, printing the owner link, signal handling |
 | `client-core` | proto, quinn, rustls | Connecting with a pinned fingerprint, typed requests, event channel |
-| `voice` | proto, aws-lc-rs, cpal, aec3, mousiki, image, qoi | Calls: media encryption, the audio engine, and screen pictures |
+| `voice` | proto, aws-lc-rs, cpal, aec3, mousiki, openh264, image, qoi | Calls: media encryption, the audio engine, screen pictures, and video |
 | `app` | client-core, voice, slint, tokio | The chat app: Slint UI, saved servers, one background worker per server, calls, screen capture |
 | `host` | server, slint, igd-next, qrcode | Campfire Host: runs the server in-process, router port mapping (UPnP, PCP, NAT-PMP), invite links and QR codes |
 
@@ -85,9 +85,10 @@ by side.
 A call adds threads of its own: one owns the microphone and speaker (some
 platforms don't let audio streams move between threads), one rebuilds the
 screen being watched, and, while sharing, one encodes and paces screen
-pictures and one captures them. A Tokio task sorts incoming datagrams among
-them. The UI thread holds the keys, hands them out, and checks on speaking
-levels and new pictures ten times a second. [CALLS.md](CALLS.md) has the
+pictures, one captures them, and, when sharing sound, one captures it and
+one encodes and sends it. A Tokio task sorts incoming datagrams among them. The UI thread
+holds the keys, hands them out, checks on speaking levels ten times a
+second, and, while watching a screen, looks for new pictures every 15 ms. [CALLS.md](CALLS.md) has the
 details.
 
 ## Inside Campfire Host

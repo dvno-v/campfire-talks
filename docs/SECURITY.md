@@ -147,14 +147,19 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   set of keys.
 - When someone leaves, the rest switch to new keys, so the one who left can't
   follow what comes after.
-- The server forwards media only within a call, screen pictures only to those
-  watching, and at most 600 kB/s from each connection.
+- The server forwards media only within a call, screen pictures and shared
+  sound only to those watching, and at most 1.25 MB/s from each connection.
 - A screen tile that claims a size other than its place in the picture is
   refused before it is decoded, so another call member can't make a viewer
-  allocate a huge image.
+  allocate a huge image. A video picture is put together from at most 4,096
+  pieces, a watcher holds at most eight unfinished ones, and a decoded
+  picture over 4096 pixels wide or tall is dropped.
 - Sharing a screen always starts with a click, and on Wayland with the
   desktop's own picker. On X11, Windows, and macOS a whole screen is shared,
   whatever is on it; with several screens Campfire asks which.
+- Sharing the computer's sound is a separate choice in the same dialog. It
+  sends everything the computer plays apart from Campfire itself, including
+  notification sounds from other apps.
 
 ### Release builds
 
@@ -204,7 +209,10 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   server can listen in by handing out its own keys unless people compare the
   call code.
 - Watching a screen decodes QOI and JPEG from other call members with the
-  `qoi` and `image` crates, inside the app.
+  `qoi` and `image` crates, and H.264 with OpenH264, which is C++, inside
+  the app. Only call members can send it (it is encrypted with their media
+  keys), but a flaw in OpenH264 could let one of them affect a watcher's
+  app.
 - Image decoding uses the `image` and `gif` crates. A flaw in a decoder could
   affect the server, which is why decoding is limited as above.
 - Release APKs are signed with the project's key. APKs from CI runs fall back
