@@ -5,3 +5,4 @@ pub mod core;
 pub mod crypto;
 pub mod engine;
 pub mod screen;
+pub mod share;

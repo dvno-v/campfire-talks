@@ -1,28 +1,35 @@
 //! Screen sharing's picture format.
 //!
 //! The screen is cut into 64-pixel tiles. Each frame, only tiles that changed
-//! are sent, as JPEG, split into pieces that fit a datagram; every few
-//! seconds, or when a viewer asks, every tile goes out again. Tiles don't
-//! depend on each other or on earlier frames, so a lost datagram leaves one
-//! tile stale until it's next sent rather than breaking the picture. This
-//! suits documents, code, and apps; fast motion looks choppy.
+//! are sent, split into pieces that fit a datagram, along with a few
+//! unchanged ones in turn so every tile is sent again every few seconds;
+//! when a viewer asks, every tile goes out at once. A tile is one colour, or
+//! lossless QOI (sharp text and interfaces), or JPEG when that's much
+//! smaller (photos). Tiles don't depend on each other or on earlier frames,
+//! so a lost datagram leaves one tile stale until it's next sent rather than
+//! breaking the picture. This suits documents, code, and apps; fast motion
+//! looks choppy.
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::time::{Duration, Instant};
 
-use image::codecs::jpeg::JpegEncoder;
-use image::{ImageBuffer, Rgb, RgbaImage};
+use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
+use image::{ImageDecoder, ImageEncoder, RgbaImage};
 
 pub const TILE: u32 = 64;
-/// Bytes of JPEG per datagram, leaving room for headers and encryption.
+/// Bytes of tile per datagram, leaving room for headers and encryption.
 const PIECE: usize = 1100;
-const HEADER: usize = 14;
+const HEADER: usize = 15;
 /// Largest picture sent; bigger screens are scaled down to fit.
-pub const MAX_WIDTH: u32 = 1600;
-pub const MAX_HEIGHT: u32 = 1000;
+pub const MAX_WIDTH: u32 = 1920;
+pub const MAX_HEIGHT: u32 = 1200;
+
+const SOLID: u8 = 0;
+const QOI: u8 = 1;
+const JPEG: u8 = 2;
 const QUALITY: u8 = 70;
-const REFRESH: Duration = Duration::from_secs(4);
+/// Every tile goes out again over this many frames, so anything lost heals.
+const ROLL_FRAMES: usize = 50;
 /// Pieces of tiles from frames older than this many are given up.
 const KEEP_FRAMES: u32 = 4;
 
@@ -49,7 +56,8 @@ pub fn fit(width: u32, height: u32, rgba: Vec<u8>) -> Option<RgbaImage> {
 pub struct Encoder {
     previous: Option<RgbaImage>,
     frame: u32,
-    last_full: Instant,
+    /// Where the rolling refresh is up to, as a tile number.
+    roll: usize,
     full_wanted: bool,
 }
 
@@ -64,7 +72,7 @@ impl Encoder {
         Self {
             previous: None,
             frame: 0,
-            last_full: Instant::now(),
+            roll: 0,
             full_wanted: true,
         }
     }
@@ -74,27 +82,36 @@ impl Encoder {
         self.full_wanted = true;
     }
 
+    /// Whether a still picture should be encoded again: always, once there
+    /// is one, for the rolling refresh.
+    pub fn due(&self) -> bool {
+        self.full_wanted || self.previous.is_some()
+    }
+
     /// The pieces to send for this frame, each a datagram's payload.
     pub fn encode(&mut self, image: &RgbaImage) -> Vec<Vec<u8>> {
         let (width, height) = image.dimensions();
-        let full = self.full_wanted
-            || self.last_full.elapsed() >= REFRESH
+        let full = std::mem::take(&mut self.full_wanted)
             || self
                 .previous
                 .as_ref()
                 .is_none_or(|previous| previous.dimensions() != (width, height));
-        if full {
-            self.full_wanted = false;
-            self.last_full = Instant::now();
-        }
         let frame = self.frame;
         self.frame = self.frame.wrapping_add(1);
+        let columns = width.div_ceil(TILE) as usize;
+        let tiles = columns * height.div_ceil(TILE) as usize;
+        let per_frame = tiles.div_ceil(ROLL_FRAMES);
+        let roll = self.roll % tiles;
+        self.roll = (roll + per_frame) % tiles;
         let mut pieces = Vec::new();
         for ty in 0..height.div_ceil(TILE) {
             for tx in 0..width.div_ceil(TILE) {
                 let (x, y) = (tx * TILE, ty * TILE);
                 let (w, h) = (TILE.min(width - x), TILE.min(height - y));
+                let number = ty as usize * columns + tx as usize;
+                let rolling = (number + tiles - roll) % tiles < per_frame;
                 let changed = full
+                    || rolling
                     || self
                         .previous
                         .as_ref()
@@ -102,23 +119,14 @@ impl Encoder {
                 if !changed {
                     continue;
                 }
-                let tile: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(w, h, |px, py| {
-                    let p = image.get_pixel(x + px, y + py);
-                    Rgb([p[0], p[1], p[2]])
-                });
-                let mut jpeg = Cursor::new(Vec::new());
-                if JpegEncoder::new_with_quality(&mut jpeg, QUALITY)
-                    .encode_image(&tile)
-                    .is_err()
-                {
+                let Some((format, bytes)) = encode_tile(image, x, y, w, h) else {
                     continue;
-                }
-                let jpeg = jpeg.into_inner();
-                let count = jpeg.len().div_ceil(PIECE);
+                };
+                let count = bytes.len().div_ceil(PIECE);
                 if count > usize::from(u8::MAX) {
                     continue;
                 }
-                for (index, chunk) in jpeg.chunks(PIECE).enumerate() {
+                for (index, chunk) in bytes.chunks(PIECE).enumerate() {
                     let mut piece = Vec::with_capacity(HEADER + chunk.len());
                     piece.extend_from_slice(&frame.to_be_bytes());
                     piece.extend_from_slice(&(width as u16).to_be_bytes());
@@ -127,6 +135,7 @@ impl Encoder {
                     piece.extend_from_slice(&(ty as u16).to_be_bytes());
                     piece.push(index as u8);
                     piece.push(count as u8);
+                    piece.push(format);
                     piece.extend_from_slice(chunk);
                     pieces.push(piece);
                 }
@@ -134,6 +143,77 @@ impl Encoder {
         }
         self.previous = Some(image.clone());
         pieces
+    }
+}
+
+/// One tile in the smallest form that keeps it looking right.
+fn encode_tile(image: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Option<(u8, Vec<u8>)> {
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for row in y..y + h {
+        for column in x..x + w {
+            let p = image.get_pixel(column, row);
+            rgb.extend_from_slice(&[p[0], p[1], p[2]]);
+        }
+    }
+    let (pixels, _) = rgb.as_chunks::<3>();
+    if pixels.iter().all(|p| *p == pixels[0]) {
+        return Some((SOLID, rgb[..3].to_vec()));
+    }
+    let lossless = qoi::encode_to_vec(&rgb, w, h).ok()?;
+    // Small enough already: no need to try JPEG.
+    if lossless.len() <= PIECE {
+        return Some((QOI, lossless));
+    }
+    let mut jpeg = Cursor::new(Vec::new());
+    JpegEncoder::new_with_quality(&mut jpeg, QUALITY)
+        .write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    let jpeg = jpeg.into_inner();
+    // Sharp is worth half as much again; beyond that, it's a photo.
+    Some(if lossless.len() <= jpeg.len() * 3 / 2 {
+        (QOI, lossless)
+    } else {
+        (JPEG, jpeg)
+    })
+}
+
+/// A tile back to pixels, refusing anything not tile-sized.
+fn decode_tile(format: u8, bytes: &[u8], w: u32, h: u32) -> Option<RgbaImage> {
+    let rgba = |rgb: &[u8]| -> Option<RgbaImage> {
+        let pixels = rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect();
+        RgbaImage::from_raw(w, h, pixels)
+    };
+    match format {
+        SOLID => {
+            let [r, g, b] = bytes.try_into().ok()?;
+            Some(RgbaImage::from_pixel(w, h, image::Rgba([r, g, b, 255])))
+        }
+        QOI => {
+            let header = qoi::decode_header(bytes).ok()?;
+            if (header.width, header.height) != (w, h) {
+                return None;
+            }
+            let (_, pixels) = qoi::decode_to_vec(bytes).ok()?;
+            match header.channels {
+                qoi::Channels::Rgb => rgba(&pixels),
+                qoi::Channels::Rgba => RgbaImage::from_raw(w, h, pixels),
+            }
+        }
+        JPEG => {
+            let decoder = JpegDecoder::new(Cursor::new(bytes)).ok()?;
+            if decoder.dimensions() != (w, h) || decoder.color_type() != image::ColorType::Rgb8 {
+                return None;
+            }
+            let mut pixels = vec![0; decoder.total_bytes() as usize];
+            decoder.read_image(&mut pixels).ok()?;
+            rgba(&pixels)
+        }
+        _ => None,
     }
 }
 
@@ -169,6 +249,7 @@ impl Decoder {
         let (width, height) = (u32::from(number(4)), u32::from(number(6)));
         let (tx, ty) = (number(8), number(10));
         let (index, count) = (usize::from(piece[12]), usize::from(piece[13]));
+        let format = piece[14];
         if width == 0
             || height == 0
             || width > MAX_WIDTH
@@ -197,7 +278,7 @@ impl Decoder {
         if slots.iter().any(Option::is_none) {
             return false;
         }
-        let jpeg: Vec<u8> = self
+        let bytes: Vec<u8> = self
             .partial
             .remove(&(frame, tx, ty))
             .expect("just filled")
@@ -205,10 +286,11 @@ impl Decoder {
             .flatten()
             .flatten()
             .collect();
-        let Ok(tile) = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg) else {
+        let (x, y) = (u32::from(tx) * TILE, u32::from(ty) * TILE);
+        let Some(tile) = decode_tile(format, &bytes, TILE.min(width - x), TILE.min(height - y))
+        else {
             return false;
         };
-        let tile = tile.to_rgba8();
         let canvas = match &mut self.canvas {
             Some(canvas) if canvas.dimensions() == (width, height) => canvas,
             slot => slot.insert(RgbaImage::from_pixel(
@@ -217,12 +299,7 @@ impl Decoder {
                 image::Rgba([24, 20, 16, 255]),
             )),
         };
-        image::imageops::overlay(
-            canvas,
-            &tile,
-            i64::from(tx) * i64::from(TILE),
-            i64::from(ty) * i64::from(TILE),
-        );
+        image::imageops::replace(canvas, &tile, i64::from(x), i64::from(y));
         true
     }
 
@@ -248,15 +325,36 @@ mod tests {
         assert!(first.iter().all(|p| p.len() <= HEADER + PIECE));
         let tiles = 5 * 4; // 300×200 in 64-pixel tiles
         assert!(first.len() >= tiles);
-        assert!(encoder.encode(&screen(10)).is_empty(), "nothing changed");
+        let tile_of = |p: &Vec<u8>| {
+            (
+                u16::from_be_bytes([p[8], p[9]]),
+                u16::from_be_bytes([p[10], p[11]]),
+            )
+        };
+        let again: std::collections::HashSet<_> =
+            encoder.encode(&screen(10)).iter().map(tile_of).collect();
+        assert_eq!(again.len(), 1, "nothing changed: one tile, rolling");
         let mut changed = screen(10);
         changed.put_pixel(130, 70, image::Rgba([255, 0, 0, 255]));
         let pieces = encoder.encode(&changed);
-        let distinct: std::collections::HashSet<_> =
-            pieces.iter().map(|p| (p[8], p[9], p[10], p[11])).collect();
-        assert_eq!(distinct.len(), 1, "one tile");
+        let distinct: std::collections::HashSet<_> = pieces.iter().map(tile_of).collect();
+        assert!(distinct.contains(&(2, 1)), "the changed tile");
+        assert!(distinct.len() <= 2, "and at most one rolling tile");
         encoder.refresh();
         assert!(encoder.encode(&changed).len() >= tiles, "everything again");
+    }
+
+    #[test]
+    fn every_tile_is_sent_again_in_turn() {
+        let mut encoder = Encoder::new();
+        encoder.encode(&screen(10));
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..ROLL_FRAMES {
+            for piece in encoder.encode(&screen(10)) {
+                seen.insert((piece[8], piece[9], piece[10], piece[11]));
+            }
+        }
+        assert_eq!(seen.len(), 5 * 4, "all 20 tiles");
     }
 
     #[test]
@@ -299,7 +397,50 @@ mod tests {
 
     #[test]
     fn big_screens_are_scaled_down() {
-        let fitted = fit(3200, 2000, vec![0; 3200 * 2000 * 4]).unwrap();
-        assert_eq!(fitted.dimensions(), (1600, 1000));
+        let fitted = fit(3840, 2400, vec![0; 3840 * 2400 * 4]).unwrap();
+        assert_eq!(fitted.dimensions(), (1920, 1200));
+    }
+
+    #[test]
+    fn each_tile_takes_the_form_that_suits_it() {
+        let flat = RgbaImage::from_pixel(64, 64, image::Rgba([30, 25, 20, 255]));
+        let (format, bytes) = encode_tile(&flat, 0, 0, 64, 64).unwrap();
+        assert_eq!((format, bytes.len()), (SOLID, 3));
+
+        // Text-like: two colours in fine detail stays exact.
+        let text = RgbaImage::from_fn(64, 64, |x, y| {
+            if (x * 7 + y * 3) % 11 < 3 {
+                image::Rgba([230, 230, 230, 255])
+            } else {
+                image::Rgba([20, 20, 20, 255])
+            }
+        });
+        let (format, bytes) = encode_tile(&text, 0, 0, 64, 64).unwrap();
+        assert_eq!(format, QOI);
+        assert_eq!(decode_tile(format, &bytes, 64, 64).unwrap(), text);
+
+        // Noise, like a photo, goes lossy.
+        let mut seed = 7u32;
+        let photo = RgbaImage::from_fn(64, 64, |_, _| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let [a, b, c, _] = seed.to_be_bytes();
+            image::Rgba([a, b, c, 255])
+        });
+        let (format, bytes) = encode_tile(&photo, 0, 0, 64, 64).unwrap();
+        assert_eq!(format, JPEG);
+        assert!(decode_tile(format, &bytes, 64, 64).is_some());
+    }
+
+    #[test]
+    fn oversized_tiles_are_refused() {
+        let big = RgbaImage::from_pixel(64, 64, image::Rgba([1, 2, 3, 255]));
+        let rgb: Vec<u8> = big.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        let qoi = qoi::encode_to_vec(&rgb, 64, 64).unwrap();
+        assert!(
+            decode_tile(QOI, &qoi, 32, 32).is_none(),
+            "claims the wrong size"
+        );
+        assert!(decode_tile(9, &qoi, 64, 64).is_none(), "unknown format");
+        assert!(decode_tile(SOLID, &[1, 2], 64, 64).is_none());
     }
 }

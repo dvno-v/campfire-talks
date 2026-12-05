@@ -130,6 +130,37 @@ pub fn decrypt(key: &MediaKey, header: &Header, payload: &[u8]) -> Result<Vec<u8
     Ok(plain.to_vec())
 }
 
+/// Everyone else's media keys: each sender's current one and the one before
+/// it, so packets in flight during a change still open.
+#[derive(Default)]
+pub struct Keyring(std::collections::HashMap<u16, Vec<MediaKey>>);
+
+impl Keyring {
+    pub fn add(&mut self, slot: u16, key: MediaKey) {
+        let keys = self.0.entry(slot).or_default();
+        keys.retain(|k| k.epoch != key.epoch);
+        keys.push(key);
+        if keys.len() > 2 {
+            keys.remove(0);
+        }
+    }
+
+    pub fn forget(&mut self, slot: u16) {
+        self.0.remove(&slot);
+    }
+
+    /// Open a forwarded payload from `slot`.
+    pub fn open(&self, header: &Header, payload: &[u8]) -> Option<Vec<u8>> {
+        let epoch = epoch_of(payload)?;
+        let key = self
+            .0
+            .get(&header.slot)?
+            .iter()
+            .find(|k| k.epoch == epoch)?;
+        decrypt(key, header, payload).ok()
+    }
+}
+
 /// This device's identity in one call.
 pub struct CallIdentity {
     private: PrivateKey,

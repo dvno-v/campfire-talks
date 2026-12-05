@@ -126,3 +126,85 @@ async fn a_call_carries_sound_end_to_end() {
     assert!(energy > 1.0, "bob hears alice (energy {energy})");
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_shared_screen_reaches_the_watcher() {
+    use campfire_voice::share::{Sharer, Viewer};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = campfire_server::start(Config {
+        data_dir: dir.path().to_path_buf(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        advertise_host: "127.0.0.1".into(),
+        server_name: "Screens".into(),
+    })
+    .await
+    .unwrap();
+    let owner_invite = server.owner_invite.clone().unwrap();
+    let (alice, _) = Client::connect(&owner_invite.server).await.unwrap();
+    alice
+        .register(&owner_invite, "alice", PASSWORD, "test")
+        .await
+        .unwrap();
+    let invite = server
+        .create_invite(1, Duration::from_secs(600))
+        .await
+        .unwrap();
+    let (bob, _) = Client::connect(&invite.server).await.unwrap();
+    bob.register(&invite, "bob", PASSWORD, "test")
+        .await
+        .unwrap();
+    let room = alice.create_channel("room", true).await.unwrap().id;
+    let (alice_slot, _) = alice.join_call(room, [1; 32]).await.unwrap();
+    let mut bob_media = bob.media();
+    bob.join_call(room, [2; 32]).await.unwrap();
+    alice.call_state(false, false, true).await.unwrap();
+    bob.watch_screen(Some(alice_slot)).await.unwrap();
+
+    // Keys would come through ShareKeys, as in the audio test.
+    let key = MediaKey::random(0).unwrap();
+    let mut sharer = Sharer::new(room, alice_slot, key.clone(), Arc::default());
+    let mut viewer = Viewer::new(room);
+    viewer.add_key(alice_slot, key);
+    viewer.watch(Some(alice_slot));
+    // Like an app: panels of flat colour, and text-like detail.
+    let screen = image::RgbaImage::from_fn(1280, 720, |x, y| {
+        if x < 240 {
+            image::Rgba([30, 26, 22, 255])
+        } else if (x * 7 + y * 3) % 11 < 3 && y % 24 < 14 {
+            image::Rgba([235, 230, 220, 255])
+        } else {
+            image::Rgba([20, 18, 16, 255])
+        }
+    });
+    let datagrams = sharer.frame(&screen);
+    let largest = datagrams.iter().map(Vec::len).max().unwrap();
+    let total: usize = datagrams.iter().map(Vec::len).sum();
+    let count = datagrams.len();
+    let mut received = 0;
+    for datagram in datagrams {
+        alice.send_media(datagram).expect("fits a datagram");
+        // Don't outrun the local socket buffers.
+        tokio::time::sleep(Duration::from_micros(300)).await;
+    }
+    while let Ok(Some(datagram)) =
+        tokio::time::timeout(Duration::from_millis(500), bob_media.recv()).await
+    {
+        received += 1;
+        viewer.receive(&datagram);
+    }
+    assert_eq!(received, count, "every datagram ({total} bytes) arrived");
+    let picture = viewer.picture().expect("bob sees alice's screen");
+    assert_eq!(picture.dimensions(), (1280, 720));
+    let same = picture
+        .pixels()
+        .zip(screen.pixels())
+        .filter(|(a, b)| a == b)
+        .count();
+    assert!(
+        same as f64 > 0.95 * f64::from(1280 * 720),
+        "almost every pixel arrives exactly ({same}); largest datagram {largest} bytes"
+    );
+    server.shutdown().await;
+}

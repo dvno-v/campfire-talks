@@ -9,7 +9,7 @@ use aec3::pipelines::linear;
 use campfire_proto::{ChannelId, media};
 use mousiki::{Application, Bandwidth, Bitrate, Channels, Decoder, Encoder, Signal};
 
-use crate::crypto::{self, Header, MediaKey};
+use crate::crypto::{self, Header, Keyring, MediaKey};
 
 pub const RATE: u32 = 48_000;
 /// Samples in 10 ms, the echo canceller's step.
@@ -116,9 +116,7 @@ pub struct Core {
     channel: ChannelId,
     slot: u16,
     key: MediaKey,
-    /// Each sender's keys: current and previous epoch, so packets in flight
-    /// during a change still play.
-    keys: HashMap<u16, Vec<MediaKey>>,
+    keys: Keyring,
     encoder: Encoder,
     echo: linear::LinearPipeline,
     pending: Vec<f32>,
@@ -150,7 +148,7 @@ impl Core {
             channel,
             slot,
             key,
-            keys: HashMap::new(),
+            keys: Keyring::default(),
             encoder,
             echo,
             pending: Vec::with_capacity(FRAME),
@@ -172,17 +170,12 @@ impl Core {
 
     /// Accept a sender's key, keeping the one before it for a moment.
     pub fn add_key(&mut self, slot: u16, key: MediaKey) {
-        let keys = self.keys.entry(slot).or_default();
-        keys.retain(|k| k.epoch != key.epoch);
-        keys.push(key);
-        if keys.len() > 2 {
-            keys.remove(0);
-        }
+        self.keys.add(slot, key);
     }
 
     /// Forget someone who left.
     pub fn forget(&mut self, slot: u16) {
-        self.keys.remove(&slot);
+        self.keys.forget(slot);
         self.speakers.remove(&slot);
     }
 
@@ -232,23 +225,13 @@ impl Core {
         if kind != media::AUDIO || slot == self.slot {
             return;
         }
-        let Some(epoch) = crypto::epoch_of(payload) else {
-            return;
-        };
-        let Some(key) = self
-            .keys
-            .get(&slot)
-            .and_then(|keys| keys.iter().find(|k| k.epoch == epoch))
-        else {
-            return;
-        };
         let header = Header {
             channel: self.channel,
             kind,
             slot,
             sequence,
         };
-        if let Ok(packet) = crypto::decrypt(key, &header, payload) {
+        if let Some(packet) = self.keys.open(&header, payload) {
             self.speakers
                 .entry(slot)
                 .or_insert_with(Jitter::new)
