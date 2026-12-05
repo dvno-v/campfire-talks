@@ -203,6 +203,8 @@ pub struct Models {
     pub invites: Rc<VecModel<InviteItem>>,
     pub search: Rc<VecModel<SearchItem>>,
     pub choices: Rc<VecModel<ChoiceItem>>,
+    pub voices: Rc<VecModel<ChannelItem>>,
+    pub call: Rc<VecModel<crate::CallPerson>>,
 }
 
 impl Models {
@@ -223,6 +225,8 @@ impl Models {
             invites: Rc::default(),
             search: Rc::default(),
             choices: Rc::default(),
+            voices: Rc::default(),
+            call: Rc::default(),
         }
     }
 
@@ -242,6 +246,8 @@ impl Models {
         state.set_invites(ModelRc::from(self.invites.clone()));
         state.set_search_results(ModelRc::from(self.search.clone()));
         state.set_people_choices(ModelRc::from(self.choices.clone()));
+        state.set_voice_channels(ModelRc::from(self.voices.clone()));
+        state.set_channel_call(ModelRc::from(self.call.clone()));
     }
 }
 
@@ -259,6 +265,7 @@ pub struct Controller {
     pub notice_timer: Timer,
     pub tick_timer: Timer,
     pub animation_timer: Timer,
+    pub call_timer: Timer,
     // Writing.
     pub replying: Option<MessageId>,
     pub editing: Option<MessageId>,
@@ -282,6 +289,9 @@ pub struct Controller {
     pub channel_editor: Option<ChannelId>,
     pub viewing: Option<(ServerKey, Attachment)>,
     pub search_seq: u64,
+    // Calls.
+    pub call: Option<crate::call::Call>,
+    pub joining_call: Option<ChannelId>,
 }
 
 pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
@@ -303,6 +313,7 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
         notice_timer: Timer::default(),
         tick_timer: Timer::default(),
         animation_timer: Timer::default(),
+        call_timer: Timer::default(),
         replying: None,
         editing: None,
         drafts: Vec::new(),
@@ -323,6 +334,8 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
         channel_editor: None,
         viewing: None,
         search_seq: 0,
+        call: None,
+        joining_call: None,
     };
     let state = ui.global::<AppState>();
     controller.models.install(&state);
@@ -362,6 +375,18 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
         .tick_timer
         .start(TimerMode::Repeated, Duration::from_secs(1), || {
             with(Controller::tick);
+        });
+    // Speaking indicators move while in a call.
+    controller
+        .call_timer
+        .start(TimerMode::Repeated, Duration::from_millis(150), || {
+            CONTROLLER.with(|cell| {
+                if let Some(controller) = cell.borrow_mut().as_mut()
+                    && controller.call.is_some()
+                {
+                    controller.render();
+                }
+            });
         });
     controller
         .animation_timer
@@ -587,6 +612,8 @@ impl Controller {
             self.open_marker(key, channel);
             self.request_history(key, channel, None);
         }
+        // A call ends with the connection it was on; join it again.
+        self.rejoin_call(key);
         if let Ok(what) = std::env::var("CAMPFIRE_APP_PREVIEW") {
             // Wait for the history to arrive before opening the view.
             Timer::single_shot(Duration::from_millis(800), move || {
@@ -895,12 +922,27 @@ impl Controller {
                 if let Some(snapshot) = &mut server.snapshot {
                     snapshot.calls.retain(|(id, _)| *id != channel);
                     if !participants.is_empty() {
-                        snapshot.calls.push((channel, participants));
+                        snapshot.calls.push((channel, participants.clone()));
+                    }
+                }
+                if let Some(call) = self
+                    .call
+                    .as_mut()
+                    .filter(|call| call.key == key && call.channel == channel)
+                {
+                    if participants.iter().any(|p| p.slot == call.slot) {
+                        call.update(participants);
+                    } else {
+                        // Dropped from the call, such as when the channel went.
+                        self.call = None;
                     }
                 }
             }
-            // Calls come in the next step.
-            Event::KeyShared { .. } => {}
+            Event::KeyShared { from_slot, sealed } => {
+                if let Some(call) = self.call.as_mut().filter(|call| call.key == key) {
+                    call.key_shared(from_slot, &sealed);
+                }
+            }
             Event::Resync => {
                 let Some(client) = server.client.clone() else {
                     return;

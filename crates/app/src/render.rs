@@ -15,9 +15,12 @@ use crate::controller::{Animation, Controller, DraftState, MediaState, Row};
 use crate::text::{self, Mentions};
 use crate::worker::ServerKey;
 use crate::{
-    AppState, ChannelItem, DraftImage, GifItem, ImageItem, MemberItem, MessageItem, ReactionItem,
-    ServerItem, media,
+    AppState, CallPerson, ChannelItem, DraftImage, GifItem, ImageItem, MemberItem, MessageItem,
+    ReactionItem, ServerItem, media,
 };
+
+/// Louder than this counts as speaking.
+const SPEAKING: f32 = 0.02;
 
 /// Messages by the same author within this many seconds share one header.
 const GROUP_SECONDS: i64 = 5 * 60;
@@ -194,7 +197,49 @@ impl Controller {
         let online = |id: UserId| snapshot.is_some_and(|s| s.online.contains(&id));
         let user = |id: UserId| snapshot.and_then(|s| s.members.iter().find(|m| m.id == id));
 
+        // Who is in each call, and who is speaking in mine.
+        let my_call = self.call.as_ref().filter(|call| call.key == key);
+        let levels: std::collections::HashMap<u16, f32> = my_call
+            .map(|call| call.levels().into_iter().collect())
+            .unwrap_or_default();
+        let call_people = |channel: ChannelId| -> Vec<CallPerson> {
+            let Some((_, participants)) =
+                snapshot.and_then(|s| s.calls.iter().find(|(id, _)| *id == channel))
+            else {
+                return Vec::new();
+            };
+            let mine = my_call.filter(|call| call.channel == channel);
+            participants
+                .iter()
+                .map(|p| {
+                    let name =
+                        user(p.user).map_or_else(|| "Someone".to_string(), |u| u.username.clone());
+                    let me = mine.is_some_and(|call| call.slot == p.slot);
+                    CallPerson {
+                        slot: i32::from(p.slot),
+                        initials: text::initials(&name).into(),
+                        tone: text::tone(&name),
+                        name: name.into(),
+                        speaking: mine.is_some()
+                            && levels.get(&p.slot).is_some_and(|level| *level > SPEAKING),
+                        muted: if me {
+                            my_call.is_some_and(|c| c.muted)
+                        } else {
+                            p.muted
+                        },
+                        deafened: if me {
+                            my_call.is_some_and(|c| c.deafened)
+                        } else {
+                            p.deafened
+                        },
+                        me,
+                    }
+                })
+                .collect()
+        };
         let mut channels = Vec::new();
+        let mut voices = Vec::new();
+        let mut channel_voice = false;
         let mut directs = Vec::new();
         let mut channel_name = String::new();
         let mut channel_topic = String::new();
@@ -209,7 +254,28 @@ impl Controller {
                 let active = Some(channel.id) == server.channel;
                 let unread = st.is_some_and(|s| s.unread > 0) && !active;
                 let mentions = st.map_or(0, |s| s.mentions as i32);
-                if channel.kind == ChannelKind::Text {
+                if channel.kind == ChannelKind::Voice {
+                    if active {
+                        channel_name = channel.name.clone();
+                        channel_topic = channel.topic.clone();
+                        channel_voice = true;
+                    }
+                    voices.push(ChannelItem {
+                        id: channel.id as i32,
+                        name: channel.name.clone().into(),
+                        direct: false,
+                        voice: true,
+                        people: ModelRc::new(VecModel::from(call_people(channel.id))),
+                        initials: Default::default(),
+                        tone: Default::default(),
+                        presence: Default::default(),
+                        active,
+                        unread: false,
+                        mentions: 0,
+                        muted: false,
+                        topic: channel.topic.clone().into(),
+                    });
+                } else if channel.kind == ChannelKind::Text {
                     if active {
                         channel_name = channel.name.clone();
                         channel_topic = channel.topic.clone();
@@ -237,6 +303,8 @@ impl Controller {
                         id: channel.id as i32,
                         name: channel.name.clone().into(),
                         direct: false,
+                        voice: false,
+                        people: Default::default(),
                         initials: Default::default(),
                         tone: Default::default(),
                         presence: Default::default(),
@@ -281,6 +349,8 @@ impl Controller {
                             id: channel.id as i32,
                             name: name.into(),
                             direct: true,
+                            voice: false,
+                            people: Default::default(),
                             initials: if others.len() > 1 {
                                 format!("{}", others.len() + 1).into()
                             } else {
@@ -304,6 +374,40 @@ impl Controller {
         }
         directs.sort_by_key(|(last, _)| std::cmp::Reverse(*last));
         replace(&self.models.channels, channels);
+        self.models.voices.set_vec(voices);
+        let open_call = server.channel.map(call_people).unwrap_or_default();
+        state.set_channel_voice(channel_voice);
+        state.set_channel_in_call(my_call.is_some_and(|call| Some(call.channel) == server.channel));
+        self.models.call.set_vec(open_call);
+        let any_call = self.call.as_ref();
+        state.set_in_call(any_call.is_some());
+        state.set_joining_call(self.joining_call.is_some());
+        state.set_call_muted(any_call.is_some_and(|c| c.muted));
+        state.set_call_deafened(any_call.is_some_and(|c| c.deafened));
+        state.set_call_code(any_call.map(|c| c.code()).unwrap_or_default().into());
+        state.set_call_problem(
+            any_call
+                .and_then(|c| c.problem())
+                .unwrap_or_default()
+                .into(),
+        );
+        let place = any_call
+            .and_then(|call| {
+                let server = self.server(call.key)?;
+                let channel = server
+                    .snapshot
+                    .as_ref()?
+                    .channels
+                    .iter()
+                    .find(|c| c.id == call.channel)?;
+                Some(if channel.kind == ChannelKind::Direct {
+                    format!("Private call · {}", server.name())
+                } else {
+                    format!("#{} · {}", channel.name, server.name())
+                })
+            })
+            .unwrap_or_default();
+        state.set_call_place(place.into());
         replace(
             &self.models.directs,
             directs.into_iter().map(|(_, item)| item).collect(),

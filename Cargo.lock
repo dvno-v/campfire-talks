@@ -1033,6 +1033,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "campfire-client",
+ "campfire-voice",
  "chrono",
  "dirs",
  "emojis",
@@ -1153,10 +1154,14 @@ version = "0.1.0"
 dependencies = [
  "aec3",
  "aws-lc-rs",
+ "campfire-client",
  "campfire-proto",
+ "campfire-server",
  "cpal",
  "mousiki",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

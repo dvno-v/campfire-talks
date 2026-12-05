@@ -12,10 +12,24 @@ export struct ServerItem {
     mentions: int,
 }
 
+export struct CallPerson {
+    slot: int,
+    name: string,
+    initials: string,
+    tone: color,
+    speaking: bool,
+    muted: bool,
+    deafened: bool,
+    me: bool,
+}
+
 export struct ChannelItem {
     id: int,
     name: string,
     direct: bool,
+    voice: bool,
+    // Who is in the call there right now.
+    people: [CallPerson],
     initials: string,
     tone: color,
     // "online", "offline", or "" for groups and channels.
@@ -212,6 +226,25 @@ export global AppState {
     callback relogin(string);
     callback forget-server();
 
+    // ----- Calls -----
+    in property <[ChannelItem]> voice-channels;
+    in property <bool> in-call;
+    in property <string> call-place;
+    in property <string> call-code;
+    in property <bool> call-muted;
+    in property <bool> call-deafened;
+    in property <string> call-problem;
+    in property <bool> joining-call;
+    // The open channel is a voice channel.
+    in property <bool> channel-voice;
+    // Who is in the open channel's call, and whether that includes me.
+    in property <[CallPerson]> channel-call;
+    in property <bool> channel-in-call;
+    callback join-call(int);
+    callback leave-call();
+    callback toggle-call-mute();
+    callback toggle-call-deafen();
+
     // ----- The open conversation -----
     in property <int> channel-id;
     in property <string> channel-name;
@@ -367,6 +400,7 @@ export global AppState {
     in-out property <string> channel-edit-topic;
     in-out property <bool> channel-edit-announce;
     in-out property <int> channel-edit-slow;
+    in-out property <bool> channel-edit-voice;
     callback open-channel-editor(int);
     callback new-channel();
     callback save-channel();

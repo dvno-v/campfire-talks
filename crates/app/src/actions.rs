@@ -42,6 +42,31 @@ pub fn wire(ui: &AppWindow) {
     });
     state.on_jump_to(|_| {});
 
+    state.on_join_call(|channel| with(|c| c.join_call(i64::from(channel))));
+    state.on_leave_call(|| with(Controller::leave_call));
+    state.on_toggle_call_mute(|| {
+        with(|c| {
+            if let Some(call) = c.call.as_mut() {
+                let muted = !call.muted;
+                call.set_muted(muted);
+                if !muted && call.deafened {
+                    call.set_deafened(false);
+                }
+            }
+        })
+    });
+    state.on_toggle_call_deafen(|| {
+        with(|c| {
+            if let Some(call) = c.call.as_mut() {
+                let deafened = !call.deafened;
+                call.set_deafened(deafened);
+                if !deafened {
+                    call.set_muted(false);
+                }
+            }
+        })
+    });
+
     state.on_send(|| with(Controller::send));
     state.on_draft_edited(|text| with(|c| c.draft_edited(&text)));
     state.on_pick_suggestion(|text| {
@@ -258,6 +283,16 @@ pub fn preview(c: &mut Controller, what: &str) {
             }
         }
         "menu" => c.overlay("server-menu"),
+        "open" => {
+            let found = c
+                .current()
+                .and_then(|s| s.snapshot.as_ref())
+                .and_then(|s| s.channels.iter().find(|ch| ch.name == argument))
+                .map(|ch| ch.id);
+            if let Some(channel) = found {
+                c.select_channel(channel);
+            }
+        }
         _ => {}
     }
 }
@@ -1747,6 +1782,11 @@ impl Controller {
             channel.as_ref().is_some_and(|c| c.post_role > Role::Member),
         );
         state.set_channel_edit_slow(channel.as_ref().map_or(0, |c| c.slow_mode_secs as i32));
+        state.set_channel_edit_voice(
+            channel
+                .as_ref()
+                .is_some_and(|c| c.kind == ChannelKind::Voice),
+        );
         state.set_settings_error(SharedString::new());
         state.set_overlay("channel".into());
     }
@@ -1772,12 +1812,13 @@ impl Controller {
             slow_mode_secs: Some(state.get_channel_edit_slow().max(0) as u32),
         };
         let existing = self.channel_editor;
+        let voice = state.get_channel_edit_voice();
         call!(
             self,
             |client| async move {
                 let channel = match existing {
                     Some(id) => id,
-                    None => client.create_channel(&name, false).await?.id,
+                    None => client.create_channel(&name, voice).await?.id,
                 };
                 client.update_channel(channel, changes).await
             },

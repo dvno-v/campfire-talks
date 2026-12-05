@@ -40,6 +40,9 @@ and the GIFs it added. Messages someone else wrote in reply to you stay.
 - Who is online right now, which every member of the server can see: updated
   as people connect and disconnect, never written down.
 - Who is typing, shown to the others in a conversation for a few seconds.
+- Who is in which call, muted or not, and each call's public keys, while the
+  call lasts. The server forwards call audio without being able to decrypt it,
+  and keeps none of it; it does see when each person sends and how much.
 - The network address of each open connection, which QUIC needs to send
   packets: gone when the connection closes.
 

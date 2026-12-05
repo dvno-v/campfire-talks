@@ -771,6 +771,24 @@ export component ChannelEditor inherits Modal {
             AppState.save-channel();
         }
     }
+    if AppState.channel-editor-new: HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        Segment {
+            text: "Text";
+            selected: !AppState.channel-edit-voice;
+            clicked => {
+                AppState.channel-edit-voice = false;
+            }
+        }
+        Segment {
+            text: "Voice";
+            selected: AppState.channel-edit-voice;
+            clicked => {
+                AppState.channel-edit-voice = true;
+            }
+        }
+    }
     SectionLabel {
         text: "TOPIC";
     }
@@ -778,7 +796,7 @@ export component ChannelEditor inherits Modal {
         placeholder: "What it's for (optional)";
         text <=> AppState.channel-edit-topic;
     }
-    HorizontalLayout {
+    if !AppState.channel-edit-voice: HorizontalLayout {
         spacing: 12px;
         VerticalLayout {
             horizontal-stretch: 1;
@@ -799,10 +817,10 @@ export component ChannelEditor inherits Modal {
             checked <=> AppState.channel-edit-announce;
         }
     }
-    SectionLabel {
+    if !AppState.channel-edit-voice: SectionLabel {
         text: "SLOW MODE";
     }
-    HorizontalLayout {
+    if !AppState.channel-edit-voice: HorizontalLayout {
         spacing: 4px;
         alignment: start;
         for seconds in [0, 10, 30, 60, 300, 3600]: Segment {
@@ -813,7 +831,7 @@ export component ChannelEditor inherits Modal {
             }
         }
     }
-    Text {
+    if !AppState.channel-edit-voice: Text {
         text: "With slow mode on, members wait between messages. Moderators are exempt.";
         color: Palette.faint;
         font-size: Type.small;

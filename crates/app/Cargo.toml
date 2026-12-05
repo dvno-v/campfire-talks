@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 campfire-client = { version = "0.1.0", path = "../client-core" }
+campfire-voice = { version = "0.1.0", path = "../voice" }
 chrono = "0.4.45"
 emojis = "0.9.1"
 getrandom = "0.4.3"
@@ -56,6 +57,12 @@ name = "android.permission.INTERNET"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.POST_NOTIFICATIONS"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.RECORD_AUDIO"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.MODIFY_AUDIO_SETTINGS"
 
 [package.metadata.android.application]
 label = "Campfire"

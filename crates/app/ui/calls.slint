@@ -1,0 +1,211 @@
+import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton } from "theme.slint";
+import { AppState, CallPerson } from "state.slint";
+
+component CallTile inherits Rectangle {
+    in property <CallPerson> person;
+    height: 168px;
+    horizontal-stretch: 1;
+    border-radius: 16px;
+    background: Palette.panel;
+    border-width: 2px;
+    border-color: root.person.speaking ? Palette.online : Palette.border;
+    animate border-color { duration: 120ms; }
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        HorizontalLayout {
+            alignment: center;
+            Avatar {
+                size: 72px;
+                initials: root.person.initials;
+                tone: root.person.tone;
+            }
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 6px;
+            Text {
+                text: root.person.name + (root.person.me ? " (you)" : "");
+                color: Palette.text;
+                font-weight: 600;
+                overflow: elide;
+            }
+            if root.person.muted || root.person.deafened: Icon {
+                y: (parent.height - self.height) / 2;
+                source: root.person.deafened ? Icons.headphones-off : Icons.mic-off;
+                size: 14px;
+                tint: Palette.danger;
+            }
+        }
+    }
+}
+
+// The call controls, shared by the call view and the strip.
+export component CallControls inherits HorizontalLayout {
+    spacing: 10px;
+    alignment: center;
+    if !AppState.channel-in-call: ActionButton {
+        text: AppState.joining-call ? "Joining…" : AppState.channel-call.length > 0 ? "Join call" : "Start a call";
+        kind: "primary";
+        enabled: !AppState.joining-call && AppState.connection-status == "";
+        has-icon: true;
+        icon: Icons.phone;
+        clicked => {
+            AppState.join-call(AppState.channel-id);
+        }
+    }
+    if AppState.channel-in-call: IconButton {
+        size: 44px;
+        icon-size: 20px;
+        icon: AppState.call-muted ? Icons.mic-off : Icons.mic;
+        tooltip: AppState.call-muted ? "Unmute" : "Mute";
+        active: AppState.call-muted;
+        clicked => {
+            AppState.toggle-call-mute();
+        }
+    }
+    if AppState.channel-in-call: IconButton {
+        size: 44px;
+        icon-size: 20px;
+        icon: AppState.call-deafened ? Icons.headphones-off : Icons.headphones;
+        tooltip: AppState.call-deafened ? "Hear again" : "Deafen: hear nobody";
+        active: AppState.call-deafened;
+        clicked => {
+            AppState.toggle-call-deafen();
+        }
+    }
+    if AppState.channel-in-call: ActionButton {
+        text: "Leave";
+        kind: "danger";
+        has-icon: true;
+        icon: Icons.phone-off;
+        clicked => {
+            AppState.leave-call();
+        }
+    }
+}
+
+// A voice channel: the people in its call, and joining or leaving.
+export component CallView inherits Rectangle {
+    in property <bool> narrow;
+    property <int> columns: root.narrow ? 2 : 3;
+    background: Palette.bg;
+    VerticalLayout {
+        padding: 24px;
+        spacing: 18px;
+        if AppState.channel-call.length == 0: VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+            spacing: 10px;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 88px;
+                    height: 88px;
+                    border-radius: 44px;
+                    background: Palette.raised;
+                    Icon {
+                        source: Icons.volume;
+                        size: 40px;
+                        tint: Palette.muted;
+                    }
+                }
+            }
+            Text {
+                text: "Nobody's talking in #" + AppState.channel-name + " yet";
+                color: Palette.text;
+                font-size: Type.title;
+                font-weight: 800;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "Start a call and anyone here can hop in. Calls are encrypted from end to end: the server passes the sound along but can't listen.";
+                color: Palette.muted;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+        if AppState.channel-call.length > 0: VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+            spacing: 14px;
+            for row in (AppState.channel-call.length + root.columns - 1) / root.columns: HorizontalLayout {
+                spacing: 14px;
+                for column in root.columns: Rectangle {
+                    horizontal-stretch: 1;
+                    height: 168px;
+                    if row * root.columns + column < AppState.channel-call.length: CallTile {
+                        width: parent.width;
+                        person: AppState.channel-call[row * root.columns + column];
+                    }
+                }
+            }
+        }
+        if AppState.channel-in-call && AppState.call-code != "": HorizontalLayout {
+            alignment: center;
+            spacing: 8px;
+            Icon {
+                y: (parent.height - self.height) / 2;
+                source: Icons.shield-check;
+                size: 16px;
+                tint: Palette.online;
+            }
+            Text {
+                text: "Call code: " + AppState.call-code;
+                color: Palette.muted;
+                Tooltip {
+                    text: @markdown("Everyone in the call should see these same four words. Read them out to check nobody is listening in.");
+                }
+            }
+        }
+        if AppState.call-problem != "" && AppState.channel-in-call: Text {
+            text: AppState.call-problem;
+            color: Palette.warning;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        CallControls { }
+    }
+}
+
+// A call in a direct conversation, shown above its messages.
+export component CallStrip inherits Rectangle {
+    height: strip.preferred-height;
+    background: Palette.online.with-alpha(0.08);
+    strip := HorizontalLayout {
+        padding: 10px;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 10px;
+        Icon {
+            y: (parent.height - self.height) / 2;
+            source: Icons.phone;
+            size: 18px;
+            tint: Palette.online;
+        }
+        for person in AppState.channel-call: Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 34px;
+            height: 34px;
+            border-radius: 17px;
+            border-width: person.speaking ? 2px : 0px;
+            border-color: Palette.online;
+            Avatar {
+                x: 2px;
+                y: 2px;
+                size: 30px;
+                initials: person.initials;
+                tone: person.tone;
+            }
+        }
+        Text {
+            text: AppState.channel-in-call ? "You're in the call" : "A call is going on";
+            color: Palette.text;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        CallControls { }
+    }
+}

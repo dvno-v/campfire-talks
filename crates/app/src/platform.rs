@@ -81,6 +81,8 @@ mod imp {
         Some(file.path().display().to_string())
     }
 
+    pub fn ask_for_microphone() {}
+
     pub fn notify(title: &str, body: &str) {
         let (title, body) = (title.to_owned(), body.to_owned());
         std::thread::spawn(move || {
@@ -143,6 +145,10 @@ mod imp {
 
     pub fn notify(title: &str, body: &str) {
         android::notify(title, body);
+    }
+
+    pub fn ask_for_microphone() {
+        android::ask_for_microphone();
     }
 }
 

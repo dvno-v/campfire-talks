@@ -115,6 +115,13 @@ pub fn ask_for_notifications() {
     });
 }
 
+pub fn ask_for_microphone() {
+    call(|env, activity| {
+        env.call_method(activity, "askForMicrophone", "()V", &[])?;
+        Ok(())
+    });
+}
+
 pub fn notify(title: &str, text: &str) {
     call(|env, activity| {
         let title = env.new_string(title)?;

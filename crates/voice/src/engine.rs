@@ -129,6 +129,11 @@ impl Engine {
         let _ = self.controls.send(control);
     }
 
+    /// A handle for sending controls from another thread.
+    pub fn controls(&self) -> mpsc::Sender<Control> {
+        self.controls.clone()
+    }
+
     /// How loud each slot is right now, 0 to 1.
     pub fn levels(&self) -> Vec<(u16, f32)> {
         lock(&self.levels).clone()

@@ -9,14 +9,17 @@ no public discovery, and no third-party services between you and your friends.
 It collects only the data a feature actually needs.
 
 > **Status: early rewrite.** Campfire is being rebuilt from a Python web app
-> into native Rust apps. Text chat, images, and server hosting work; voice is
-> next. The Android app builds but hasn't been tried on phones yet. Nothing is
+> into native Rust apps. Text chat, images, voice calls, and server hosting
+> work; screen sharing is next. The Android app builds but hasn't been tried on phones yet. Nothing is
 > compatible with the old version, which lives on in git history at `94b5155`.
 > See the [roadmap](ROADMAP.md).
 
 ## What it does
 
 - Channels, direct messages, and small group chats
+- Voice channels and calls in direct conversations, encrypted from end to end
+  so the server passes the sound along without being able to listen
+  ([how](docs/CALLS.md))
 - Replies, reactions, edits, @mentions, spoilers, links, and simple
   formatting (`**bold**`, `*italic*`, `` `code` ``, `~~struck~~`, `||spoiler||`)
 - An emoji picker with search and skin tones, and `:shortcode:` completion
@@ -190,14 +193,15 @@ cargo fmt --all
 | `crates/server` | The server as a library, so the manager app can embed it |
 | `crates/serverd` | The headless `campfire-server` binary |
 | `crates/client-core` | Connection logic shared by the desktop and Android apps |
+| `crates/voice` | Calls: end-to-end media encryption and the audio engine |
 | `crates/app` | The Slint chat app; one crate builds the desktop binary and the Android library |
 | `crates/host` | Campfire Host, the desktop server manager |
 | `ui/` | The design system shared by both apps: colours, the Inter font, Lucide icons, controls |
 
-On Linux the app needs the fontconfig development package to build
-(`libfontconfig-dev` on Debian and Ubuntu). Building the Android APK needs the
-Android SDK and NDK, a JDK, and `cargo install cargo-apk2`; see the `android`
-job in `.github/workflows/rust.yml`.
+On Linux the apps need the fontconfig and ALSA development packages to build
+(`libfontconfig-dev` and `libasound2-dev` on Debian and Ubuntu). Building the
+Android APK needs the Android SDK and NDK, a JDK, and `cargo install
+cargo-apk2`; see the `android` job in `.github/workflows/rust.yml`.
 
 `CAMPFIRE_APP_PREVIEW=emoji` (or `gifs`, `invite`, `settings:devices`,
 `server-settings:invites`, `profile:2`, `search:word`, `direct`) opens that
@@ -208,6 +212,7 @@ view once the app connects, which helps when checking a screen.
 - [Roadmap](ROADMAP.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Protocol](docs/PROTOCOL.md)
+- [Calls](docs/CALLS.md)
 - [Self-hosting](docs/SELF-HOSTING.md)
 - [Security model](docs/SECURITY.md) and [reporting a vulnerability](SECURITY.md)
 - [Privacy and data inventory](docs/PRIVACY.md)

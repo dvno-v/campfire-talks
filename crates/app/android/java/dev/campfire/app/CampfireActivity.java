@@ -34,6 +34,7 @@ import java.util.concurrent.FutureTask;
 public class CampfireActivity extends NativeActivity {
     private static final int PICK_IMAGE = 1;
     private static final int ASK_NOTIFICATIONS = 2;
+    private static final int ASK_MICROPHONE = 3;
     /** Uploads are limited to 16 MB; read one byte more to notice bigger files. */
     private static final int PICK_LIMIT = 16 * 1024 * 1024 + 1;
     private static final String CHANNEL = "messages";
@@ -123,6 +124,14 @@ public class CampfireActivity extends NativeActivity {
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             runOnUiThread(() -> requestPermissions(
                     new String[] {Manifest.permission.POST_NOTIFICATIONS}, ASK_NOTIFICATIONS));
+        }
+    }
+
+    /** Ask for the microphone before joining a call. */
+    public void askForMicrophone() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            runOnUiThread(() -> requestPermissions(
+                    new String[] {Manifest.permission.RECORD_AUDIO}, ASK_MICROPHONE));
         }
     }
 

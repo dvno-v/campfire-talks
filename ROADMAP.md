@@ -98,15 +98,19 @@ Status: complete
 
 ## Milestone 5 — Voice and screen sharing
 
-Status: planned
+Status: voice done; screen sharing in progress
 
-- [ ] Voice channels carried over the same QUIC connection, no separate media
-      server
-- [ ] Opus audio with echo cancellation and noise suppression on desktop and
-      Android
+- [x] Voice channels carried over the same QUIC connection, no separate media
+      server; calls in direct conversations too
+- [x] Opus audio with echo cancellation and noise suppression on desktop and
+      Android, all in Rust (cpal, the WebRTC AEC3 chain via `aec3`, Opus via
+      `mousiki`)
+- [ ] Android calls tried on real phones
 - [ ] Screen sharing from desktop; watching shares on desktop and Android
-- [ ] End-to-end encrypted media with a written key-distribution design
-- [ ] Measured bandwidth budget for a home upload connection
+- [x] End-to-end encrypted media with a written key-distribution design
+      ([docs/CALLS.md](docs/CALLS.md)), with a call code to compare out loud
+- [ ] An independent review of the call encryption
+- [x] Measured bandwidth budget for a home upload connection
 
 ## Milestone 6 — Hosting anywhere and releases
 

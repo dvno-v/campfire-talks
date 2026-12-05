@@ -5,6 +5,7 @@ import { ServerRail, ChannelSidebar, MemberPanel } from "sidebar.slint";
 import { MessageList, Composer } from "messages.slint";
 import { EmojiPicker, GifPicker, SaveGifDialog, ImageViewer, InviteDialog, ConfirmDialog, ProfileCard, NewDirectDialog, SearchPanel, ChannelEditor, ServerMenu } from "overlays.slint";
 import { AccountSettings, ServerSettings } from "settings.slint";
+import { CallView, CallStrip } from "calls.slint";
 
 export { AppState, Palette, Emoji }
 
@@ -31,7 +32,7 @@ component Conversation inherits Rectangle {
                 }
                 Icon {
                     y: (parent.height - self.height) / 2;
-                    source: AppState.channel-direct ? Icons.at-sign : Icons.hash;
+                    source: AppState.channel-voice ? Icons.volume : AppState.channel-direct ? Icons.at-sign : Icons.hash;
                     size: 20px;
                     tint: Palette.faint;
                 }
@@ -69,6 +70,14 @@ component Conversation inherits Rectangle {
                         font-size: Type.small;
                         horizontal-alignment: center;
                         vertical-alignment: center;
+                    }
+                }
+                if AppState.channel-direct && !AppState.channel-in-call && AppState.channel-call.length == 0: IconButton {
+                    y: 10px;
+                    icon: Icons.phone;
+                    tooltip: "Start a call";
+                    clicked => {
+                        AppState.join-call(AppState.channel-id);
                     }
                 }
                 if !AppState.channel-direct && AppState.can-manage-channels && !root.narrow: IconButton {
@@ -115,7 +124,12 @@ component Conversation inherits Rectangle {
                 y: parent.height - 1px;
             }
         }
-        list := MessageList {
+        if AppState.channel-voice: CallView {
+            vertical-stretch: 1;
+            narrow: root.narrow;
+        }
+        if AppState.channel-direct && AppState.channel-call.length > 0: CallStrip { }
+        if !AppState.channel-voice: MessageList {
             vertical-stretch: 1;
             touch-screen: root.touch-screen;
         }
@@ -154,7 +168,7 @@ component Conversation inherits Rectangle {
                 }
             }
         }
-        if !AppState.logged-out && AppState.cannot-post != "": Rectangle {
+        if !AppState.logged-out && AppState.cannot-post != "" && !AppState.channel-voice: Rectangle {
             height: 56px;
             HorizontalLayout {
                 padding-left: 16px;
@@ -182,7 +196,7 @@ component Conversation inherits Rectangle {
             }
         }
         composer := Composer {
-            visible: !AppState.logged-out && AppState.cannot-post == "";
+            visible: !AppState.logged-out && AppState.cannot-post == "" && !AppState.channel-voice;
             height: self.visible ? self.preferred-height : 0px;
             placeholder: AppState.channel-direct ? "Message " + AppState.channel-name : "Message #" + AppState.channel-name;
         }

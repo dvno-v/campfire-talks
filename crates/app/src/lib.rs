@@ -3,6 +3,7 @@
 
 mod actions;
 mod android;
+mod call;
 mod controller;
 mod emoji;
 #[cfg(not(target_os = "android"))]

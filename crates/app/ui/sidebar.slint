@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Palette, Type, Icons, Icon, IconButton, Avatar, Badge, Divider, SectionLabel } from "theme.slint";
-import { AppState, ServerItem, ChannelItem, MemberItem } from "state.slint";
+import { AppState, ServerItem, ChannelItem, MemberItem, CallPerson } from "state.slint";
 
 component RailButton inherits Rectangle {
     in property <ServerItem> item;
@@ -170,6 +170,176 @@ component ChannelRow inherits Rectangle {
     }
 }
 
+component CallPersonRow inherits HorizontalLayout {
+    in property <CallPerson> person;
+    height: 30px;
+    padding-left: 34px;
+    padding-right: 8px;
+    spacing: 8px;
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        width: 24px;
+        height: 24px;
+        border-radius: 12px;
+        border-width: root.person.speaking ? 2px : 0px;
+        border-color: Palette.online;
+        Avatar {
+            x: 2px;
+            y: 2px;
+            size: 20px;
+            initials: root.person.initials;
+            tone: root.person.tone;
+        }
+    }
+    Text {
+        text: root.person.name;
+        color: root.person.speaking ? Palette.text : Palette.muted;
+        font-size: Type.small + 1px;
+        vertical-alignment: center;
+        overflow: elide;
+        horizontal-stretch: 1;
+    }
+    if root.person.deafened || root.person.muted: Icon {
+        y: (parent.height - self.height) / 2;
+        source: root.person.deafened ? Icons.headphones-off : Icons.mic-off;
+        size: 13px;
+        tint: Palette.danger;
+    }
+}
+
+component VoiceRow inherits VerticalLayout {
+    in property <ChannelItem> item;
+    Rectangle {
+        height: 34px;
+        border-radius: 6px;
+        background: root.item.active ? Palette.active : touch.has-hover ? Palette.hover : transparent;
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 8px;
+            Icon {
+                y: (parent.height - self.height) / 2;
+                source: Icons.volume;
+                size: 18px;
+                tint: root.item.people.length > 0 ? Palette.online : Palette.faint;
+            }
+            Text {
+                text: root.item.name;
+                color: root.item.active ? Palette.text : Palette.muted;
+                font-weight: 500;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                AppState.select-channel(root.item.id);
+            }
+        }
+        accessible-role: button;
+        accessible-label: "Voice channel " + root.item.name;
+    }
+    for person in root.item.people: CallPersonRow {
+        person: person;
+    }
+}
+
+component CallPanel inherits Rectangle {
+    height: column.preferred-height;
+    background: Palette.online.with-alpha(0.08);
+    column := VerticalLayout {
+        padding: 10px;
+        padding-left: 14px;
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Text {
+                    text: AppState.joining-call ? "Joining…" : "In a call";
+                    color: Palette.online;
+                    font-weight: 700;
+                }
+                Text {
+                    text: AppState.call-place;
+                    color: Palette.muted;
+                    font-size: Type.small;
+                    overflow: elide;
+                }
+            }
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                icon: AppState.call-muted ? Icons.mic-off : Icons.mic;
+                tooltip: AppState.call-muted ? "Unmute" : "Mute";
+                danger: AppState.call-muted;
+                active: AppState.call-muted;
+                clicked => {
+                    AppState.toggle-call-mute();
+                }
+            }
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                icon: AppState.call-deafened ? Icons.headphones-off : Icons.headphones;
+                tooltip: AppState.call-deafened ? "Hear again" : "Deafen: hear nobody";
+                active: AppState.call-deafened;
+                clicked => {
+                    AppState.toggle-call-deafen();
+                }
+            }
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 36px;
+                height: 32px;
+                border-radius: 8px;
+                background: leave-touch.has-hover ? Palette.danger.brighter(0.1) : Palette.danger;
+                Icon {
+                    source: Icons.phone-off;
+                    size: 16px;
+                    tint: #ffffff;
+                }
+                leave-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        AppState.leave-call();
+                    }
+                }
+                Tooltip {
+                    text: @markdown("Leave the call");
+                }
+                accessible-role: button;
+                accessible-label: "Leave the call";
+            }
+        }
+        if AppState.call-code != "": HorizontalLayout {
+            spacing: 6px;
+            Icon {
+                y: (parent.height - self.height) / 2;
+                source: Icons.shield-check;
+                size: 13px;
+                tint: Palette.faint;
+            }
+            Text {
+                text: AppState.call-code;
+                color: Palette.faint;
+                font-size: 11px;
+                overflow: elide;
+                horizontal-stretch: 1;
+                Tooltip {
+                    text: @markdown("Call code: everyone in the call should see these same four words. If someone's differ, the call may be overheard.");
+                }
+            }
+        }
+        if AppState.call-problem != "": Text {
+            text: AppState.call-problem;
+            color: Palette.warning;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+}
+
 export component ChannelSidebar inherits Rectangle {
     background: Palette.panel;
     VerticalLayout {
@@ -236,6 +406,18 @@ export component ChannelSidebar inherits Rectangle {
                         AppState.select-channel(channel.id);
                     }
                 }
+                if AppState.voice-channels.length > 0: HorizontalLayout {
+                    height: 44px;
+                    padding-left: 8px;
+                    padding-top: 8px;
+                    SectionLabel {
+                        text: "VOICE";
+                        horizontal-stretch: 1;
+                    }
+                }
+                for voice in AppState.voice-channels: VoiceRow {
+                    item: voice;
+                }
                 HorizontalLayout {
                     height: 44px;
                     padding-left: 8px;
@@ -273,6 +455,7 @@ export component ChannelSidebar inherits Rectangle {
                 }
             }
         }
+        if AppState.in-call || AppState.joining-call: CallPanel { }
         // Who I am, with settings.
         Rectangle {
             height: 56px;
