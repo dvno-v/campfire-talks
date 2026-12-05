@@ -80,9 +80,12 @@ pub fn create(data_dir: &Path, out: &Path, passphrase: &str) -> anyhow::Result<u
         use std::os::unix::fs::PermissionsExt;
         scratch.permissions(fs::Permissions::from_mode(0o700));
     }
-    let scratch = scratch
-        .tempdir_in(data_dir)
-        .context("making a working folder in the server's data")?;
+    let scratch = scratch.tempdir_in(data_dir).with_context(|| {
+        format!(
+            "making a working folder in {}; backing up needs to be able to write there",
+            data_dir.display()
+        )
+    })?;
     let snapshot = scratch.path().join(DATABASE_FILE);
     {
         let connection = rusqlite::Connection::open(&database)?;

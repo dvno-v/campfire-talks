@@ -334,7 +334,7 @@ These live in `campfire_proto::validate`, shared by the server and the apps.
 Invisible characters are direction overrides, isolates, and marks,
 zero-width spaces, line and paragraph separators, blank-looking fillers, and
 similar formatting codes; `validate::is_invisible` lists them. The joiners and
-variation selectors that emoji are built from are allowed everywhere.
+variation selectors that emoji are built from are allowed.
 Device labels and upload names have such characters removed rather than
 refused.
 
