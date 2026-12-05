@@ -26,3 +26,35 @@ slint-build = "1.19.1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 dirs = "7.0.0"
+
+# Android packaging, read by cargo-apk2.
+[package.metadata.android]
+package = "dev.campfire.app"
+apk_name = "campfire"
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 35
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[package.metadata.android.application]
+label = "Campfire"
+theme = "@android:style/Theme.DeviceDefault.NoActionBar"
+
+[[package.metadata.android.application.activity]]
+name = "android.app.NativeActivity"
+exported = true
+launch_mode = "singleTask"
+window_soft_input_mode = "adjustResize"
+config_changes = "orientation|keyboardHidden|keyboard|screenSize|screenLayout|uiMode|density"
+
+[[package.metadata.android.application.activity.meta_data]]
+name = "android.app.lib_name"
+value = "campfire_app"
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.MAIN"]
+categories = ["android.intent.category.LAUNCHER"]
