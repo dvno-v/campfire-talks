@@ -959,6 +959,45 @@ async fn calls_forward_media_only_within_the_call() {
     .await;
     assert_eq!((from, sealed.len()), (birch_slot, 48));
 
+    // Screen pictures go only to those watching that screen, and only while
+    // it's being shared.
+    let (_, _) = cedar.join_call(voice.id, [3; 32]).await.unwrap();
+    let mut video = media::sent(media::VIDEO, 9).to_vec();
+    video.extend_from_slice(b"sealed tile");
+    owner.send_media(video.clone()).unwrap();
+    birch.watch_screen(Some(owner_slot)).await.unwrap();
+    assert!(
+        next_media(&mut birch_media).await.is_none(),
+        "not sharing yet"
+    );
+    owner.call_state(false, false, true).await.unwrap();
+    owner.send_media(video.clone()).unwrap();
+    let received = next_media(&mut birch_media).await.expect("birch watches");
+    assert_eq!(media::parse_forwarded(&received).unwrap().0, media::VIDEO);
+    assert!(
+        next_media(&mut cedar_media).await.is_none(),
+        "cedar isn't watching"
+    );
+    // A watcher asks the sharer for a whole picture.
+    let mut ask = media::sent(media::KEYFRAME_REQUEST, 0).to_vec();
+    ask.extend_from_slice(&owner_slot.to_be_bytes());
+    birch.send_media(ask).unwrap();
+    let received = next_media(&mut owner_media)
+        .await
+        .expect("the sharer hears");
+    assert_eq!(
+        media::parse_forwarded(&received).unwrap().0,
+        media::KEYFRAME_REQUEST
+    );
+    assert!(next_media(&mut cedar_media).await.is_none());
+    birch.watch_screen(None).await.unwrap();
+    owner.send_media(video).unwrap();
+    assert!(
+        next_media(&mut birch_media).await.is_none(),
+        "stopped watching"
+    );
+    cedar.leave_call().await.unwrap();
+
     // Deafened members get no media.
     birch.call_state(false, true, false).await.unwrap();
     owner.send_media(audio).unwrap();

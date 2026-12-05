@@ -24,6 +24,8 @@ pub(crate) struct Member {
     pub conn: u64,
     pub connection: quinn::Connection,
     pub participant: VoiceParticipant,
+    /// Whose screen this member is watching.
+    pub watching: Option<u16>,
 }
 
 struct Call {
@@ -65,7 +67,18 @@ impl Calls {
     fn remove(inner: &mut Inner, conn: u64) -> Option<Changed> {
         let channel = inner.by_conn.remove(&conn)?;
         let call = inner.calls.get_mut(&channel)?;
+        let slot = call
+            .members
+            .iter()
+            .find(|m| m.conn == conn)
+            .map(|m| m.participant.slot);
         call.members.retain(|m| m.conn != conn);
+        // Whoever takes this slot next isn't the screen they were watching.
+        for member in &mut call.members {
+            if member.watching.is_some() && member.watching == slot {
+                member.watching = None;
+            }
+        }
         let changed = Self::changed(channel, call);
         if call.members.is_empty() {
             inner.calls.remove(&channel);
@@ -113,6 +126,7 @@ impl Calls {
                 sharing_screen: false,
                 public_key,
             },
+            watching: None,
         });
         let changed = Self::changed(channel, call);
         let participants = changed.participants.clone();
@@ -140,6 +154,22 @@ impl Calls {
         member.participant.deafened = deafened;
         member.participant.sharing_screen = sharing;
         Some(Self::changed(channel, call))
+    }
+
+    /// Watch the screen shared from `slot`, or stop watching.
+    pub fn watch(&self, conn: u64, slot: Option<u16>) -> bool {
+        let mut inner = self.inner();
+        let Some(channel) = inner.by_conn.get(&conn).copied() else {
+            return false;
+        };
+        let Some(call) = inner.calls.get_mut(&channel) else {
+            return false;
+        };
+        let Some(member) = call.members.iter_mut().find(|m| m.conn == conn) else {
+            return false;
+        };
+        member.watching = slot;
+        true
     }
 
     /// The sender's slot and the connection of the member in `to_slot`, for
@@ -170,11 +200,18 @@ impl Calls {
         let inner = self.inner();
         let call = inner.calls.get(inner.by_conn.get(&conn)?)?;
         let sender = call.members.iter().find(|m| m.conn == conn)?;
+        let slot = sender.participant.slot;
         let targets = match kind {
-            media::AUDIO | media::VIDEO => call
+            media::AUDIO => call
                 .members
                 .iter()
                 .filter(|m| m.conn != conn && !m.participant.deafened)
+                .map(|m| m.connection.clone())
+                .collect(),
+            media::VIDEO if sender.participant.sharing_screen => call
+                .members
+                .iter()
+                .filter(|m| m.conn != conn && m.watching == Some(slot))
                 .map(|m| m.connection.clone())
                 .collect(),
             media::KEYFRAME_REQUEST => {
@@ -187,7 +224,7 @@ impl Calls {
             }
             _ => return None,
         };
-        let forwarded = media::forward(datagram, sender.participant.slot)?;
+        let forwarded = media::forward(datagram, slot)?;
         Some((targets, forwarded))
     }
 

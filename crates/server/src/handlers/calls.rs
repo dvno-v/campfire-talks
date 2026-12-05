@@ -69,6 +69,13 @@ pub(super) fn set_state(
     Ok(Response::Ok)
 }
 
+pub(super) fn watch(state: &State, conn: &Conn, slot: Option<u16>) -> Outcome {
+    if !state.calls.watch(conn.id, slot) {
+        return Err(fail(ErrorCode::InvalidInput, "you're not in a call"));
+    }
+    Ok(Response::Ok)
+}
+
 pub(super) fn share_keys(state: &State, conn: &Conn, keys: Vec<SealedKey>) -> Outcome {
     if keys.len() > VOICE_MAX_PARTICIPANTS {
         return Err(fail(ErrorCode::InvalidInput, "too many keys"));

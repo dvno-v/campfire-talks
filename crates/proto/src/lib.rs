@@ -545,6 +545,11 @@ pub enum Request {
     ShareKeys {
         keys: Vec<SealedKey>,
     },
+    /// Receive the screen shared by the member in `slot`, or nobody's.
+    /// Screen pictures go only to those watching, since they're large.
+    WatchScreen {
+        slot: Option<u16>,
+    },
 
     // ----- GIF library -----
     /// Library entries matching every word of `query` against their tags,

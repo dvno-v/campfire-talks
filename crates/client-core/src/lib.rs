@@ -560,6 +560,11 @@ impl Client {
         self.ok(Request::ShareKeys { keys }).await
     }
 
+    /// Receive the screen shared from `slot`, or stop with `None`.
+    pub async fn watch_screen(&self, slot: Option<u16>) -> Result<(), ClientError> {
+        self.ok(Request::WatchScreen { slot }).await
+    }
+
     /// Send one media datagram. It may be lost; that's expected for media.
     pub fn send_media(&self, datagram: Vec<u8>) -> Result<(), ClientError> {
         self.connection.send_datagram(datagram.into())?;
