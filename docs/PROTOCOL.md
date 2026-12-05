@@ -185,7 +185,7 @@ keeps them), and the image storage limit (at least 64 MB).
 | `Upload { name, size }` + bytes | member | `Attachment` |
 | `Download { media, thumbnail }` | can see it | `Payload` + bytes |
 | `SearchGifs { query }` | member | `Gifs` |
-| `AddGif { media, tags }` | can see it | `Gif` |
+| `AddGif { media, tags }` | your upload, or posted in a text channel | `Gif` |
 | `RemoveGif { id }` | whoever added it, or moderator | `Ok` |
 
 - Uploads are PNG, JPEG, GIF, or WebP, at most 16 MB. The server decodes and

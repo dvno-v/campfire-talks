@@ -245,6 +245,32 @@ pub(super) async fn add_gif(
                     "only animated GIFs go in the library",
                 ));
             }
+            let (listed, shareable): (bool, bool) = db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM gifs WHERE media_id = ?1),
+                        EXISTS (SELECT 1 FROM media WHERE id = ?1 AND uploader_id = ?2)
+                        OR EXISTS (
+                            SELECT 1 FROM attachments a
+                            JOIN messages m ON m.id = a.message_id
+                            JOIN channels c ON c.id = m.channel_id
+                            WHERE a.media_id = ?1 AND c.kind = 'text')",
+                params![media, user.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if listed {
+                return Err(fail(
+                    ErrorCode::Conflict,
+                    "that GIF is already in the library",
+                ));
+            }
+            // A GIF someone shared only in a private conversation stays
+            // there; the library takes your own uploads and what was posted
+            // in a channel.
+            if !shareable {
+                return Err(fail(
+                    ErrorCode::Forbidden,
+                    "a GIF shared in a private conversation can't go in the library",
+                ));
+            }
             let inserted = db.execute(
                 "INSERT INTO gifs(media_id, tags, added_by, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![media, tags, user.id, now()],

@@ -679,6 +679,25 @@ async fn images_and_the_gif_library() {
     );
     assert!(!dir.path().join("media").join(photo.id.to_string()).exists());
 
+    // A GIF shared in a private conversation stays out of the library,
+    // unless whoever uploaded it adds it.
+    let owner_id = owner.snapshot().await.unwrap().me.id;
+    let direct = birch.open_direct(vec![owner_id]).await.unwrap();
+    let private = birch.upload("private.gif", &gif()).await.unwrap();
+    birch
+        .send_message(direct.id, "just for you", None, vec![private.id])
+        .await
+        .unwrap();
+    assert!(owner.download(private.id, false).await.is_ok());
+    assert_eq!(
+        api_code(owner.add_gif(private.id, vec!["mine".into()]).await),
+        ErrorCode::Forbidden
+    );
+    birch
+        .add_gif(private.id, vec!["shared".into()])
+        .await
+        .unwrap();
+
     // GIF library: add once, find by tag, send again from anyone.
     let animation = birch.upload("dance.gif", &gif()).await.unwrap();
     assert_eq!(animation.kind, MediaKind::Animation);

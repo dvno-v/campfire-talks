@@ -75,6 +75,8 @@ end-to-end encrypted. A compromised server, app, or device can read them.
 - Only the author can edit a message.
 - An upload can be attached only by whoever uploaded it, within an hour,
   unless it's in the GIF library.
+- Only the uploader can put a GIF that was shared in a direct conversation
+  into the GIF library; anyone can add one posted in a text channel.
 
 ### Input and resource limits
 
