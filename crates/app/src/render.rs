@@ -556,10 +556,7 @@ impl Controller {
                 .and_then(|c| server.messages.get(&c))?
                 .iter()
                 .find(|m| m.id == id)?;
-            Some((
-                server.username(message.author),
-                message.body.replace('\n', " "),
-            ))
+            Some((server.username(message.author), text::plain(&message.body)))
         });
         let (reply_author, reply_text) = reply.clone().unwrap_or_default();
         state.set_replying_to(reply.map_or(0, |_| self.replying.unwrap_or(0) as i32));
@@ -808,7 +805,7 @@ impl Controller {
                     reply_text: message
                         .reply
                         .as_ref()
-                        .map(|r| r.excerpt.replace('\n', " "))
+                        .map(|r| text::plain(&r.excerpt))
                         .unwrap_or_default()
                         .into(),
                     reactions: ModelRc::new(VecModel::from(reactions)),

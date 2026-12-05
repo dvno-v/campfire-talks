@@ -24,7 +24,7 @@ use crate::worker::{self, Auth, Poster, ServerKey};
 use crate::{
     AppState, AppWindow, ChannelItem, ChoiceItem, DraftImage, EmojiCell, EmojiRow, GifItem,
     ImageItem, InviteItem, MemberItem, MessageItem, SearchItem, ServerItem, SessionItem,
-    SuggestionItem, platform,
+    SuggestionItem, platform, text,
 };
 
 /// Work handed to the UI thread by a background task.
@@ -817,7 +817,7 @@ impl Controller {
                         let body = if message.body.is_empty() {
                             "sent an image".to_string()
                         } else {
-                            message.body.chars().take(140).collect()
+                            text::excerpt(&text::plain(&message.body), 140)
                         };
                         platform::notify(
                             &format!("{} ({place})", server.username(message.author)),

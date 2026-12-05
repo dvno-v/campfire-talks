@@ -1484,7 +1484,7 @@ impl Controller {
                                     body: if m.body.is_empty() {
                                         "(image)".into()
                                     } else {
-                                        m.body.clone().into()
+                                        text::plain(&m.body).into()
                                     },
                                 }
                             })

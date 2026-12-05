@@ -300,6 +300,54 @@ impl Renderer<'_, '_> {
     }
 }
 
+/// A message as plain text on one line, for notifications and reply quotes:
+/// formatting marks are dropped and spoilers stay hidden. A `||` that never
+/// closes, as in a quote cut short, hides the rest too.
+pub fn plain(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    for (index, line) in body.split('\n').enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        plain_inline(line, &mut out);
+    }
+    out
+}
+
+fn plain_inline(text: &str, out: &mut String) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let Some((marker, inner, after)) = next_span(rest) else {
+            match rest.find("||") {
+                Some(start) => {
+                    out.push_str(&rest[..start]);
+                    out.push_str(SPOILER);
+                }
+                None => out.push_str(rest),
+            }
+            return;
+        };
+        let before = &rest[..rest.len() - after.len() - inner.len() - 2 * marker.len()];
+        plain_inline(before, out);
+        match marker {
+            "||" => out.push_str(SPOILER),
+            "`" => out.push_str(inner),
+            _ => plain_inline(inner, out),
+        }
+        rest = after;
+    }
+}
+
+const SPOILER: &str = "(spoiler)";
+
+/// At most `max` characters of `text`, with "…" if it was longer.
+pub fn excerpt(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_owned(),
+    }
+}
+
 /// The first well-formed span `marker inner marker` in `text`, as
 /// (marker, inner, text after the span). Markers must hug their content.
 fn next_span(text: &str) -> Option<(&'static str, &str, &str)> {
@@ -414,6 +462,21 @@ mod tests {
         assert!(!hidden.markup.contains("butler"));
         let shown = render("it was ||the butler||", &Mentions { known: &known }, true);
         assert!(shown.markup.contains("butler"));
+    }
+
+    #[test]
+    fn plain_text_drops_formatting_and_hides_spoilers() {
+        assert_eq!(plain("**board games** tonight"), "board games tonight");
+        assert_eq!(plain("it was ||the butler||!"), "it was (spoiler)!");
+        assert_eq!(plain("**||the butler||**"), "(spoiler)");
+        assert_eq!(plain("it was ||the butl"), "it was (spoiler)");
+        assert_eq!(plain("two\nlines"), "two lines");
+        assert_eq!(plain("`a*b*` and ~~gone~~"), "a*b* and gone");
+        assert_eq!(plain("2 * 3 * 4"), "2 * 3 * 4");
+        assert_eq!(plain("<a href=x>hi</a>"), "<a href=x>hi</a>");
+        assert_eq!(excerpt("abcdef", 3), "abc…");
+        assert_eq!(excerpt("abc", 3), "abc");
+        assert_eq!(excerpt("ab cd", 3), "ab…");
     }
 
     #[test]

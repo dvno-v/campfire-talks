@@ -88,7 +88,14 @@ mod imp {
         if std::env::var_os("CAMPFIRE_APP_PREVIEW").is_some() {
             return;
         }
-        let (title, body) = (title.to_owned(), body.to_owned());
+        // Linux notification servers read the body as markup, links and
+        // images included: show it as the text it is.
+        let body = if cfg!(any(target_os = "windows", target_os = "macos")) {
+            body.to_owned()
+        } else {
+            super::escape_markup(body)
+        };
+        let title = title.to_owned();
         std::thread::spawn(move || {
             let _ = notify_rust::Notification::new()
                 .appname("Campfire")
@@ -157,3 +164,31 @@ mod imp {
 }
 
 pub use imp::*;
+
+/// Text with `&`, `<` and `>` escaped, for places that read markup.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub fn escape_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_markup_is_escaped() {
+        assert_eq!(
+            escape_markup("<a href=\"https://x\">me & you</a>"),
+            "&lt;a href=\"https://x\"&gt;me &amp; you&lt;/a&gt;"
+        );
+    }
+}
