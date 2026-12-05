@@ -6,7 +6,7 @@ when the two disagree, the code wins and this page is a bug.
 ## Transport
 
 - QUIC on one UDP port (7443 by default), TLS 1.3 only.
-- ALPN `campfire/1`. The number changes whenever the protocol changes
+- ALPN `campfire/2`. The number changes whenever the protocol changes
   incompatibly, so an old app and a new server fail at the handshake rather
   than misreading each other.
 - TLS server name `campfire`. It carries no meaning: trust comes from the pinned
@@ -28,7 +28,8 @@ campfire://HOST:PORT/CODE#FINGERPRINT
 | `CODE` | 8–64 characters of `A-Z a-z 0-9 - _`; the server issues 20 |
 | `FINGERPRINT` | 32 bytes, base64url without padding (43 characters) |
 
-The owner link printed by a fresh server uses the same format.
+The owner link printed by a fresh server uses the same format. The desktop and
+Android apps register themselves as the handler for `campfire://`.
 
 ## Encoding
 
@@ -39,88 +40,238 @@ older side sends, but the older side cannot read the new variant. Any other
 change to these types is incompatible. Until the first release the protocol
 changes freely; after it, incompatible changes bump the ALPN.
 
+## Streams
+
+**Requests.** The client opens a bidirectional stream and writes one frame: a
+big-endian `u32` length, then the encoded `Request` (at most 1 MiB). For
+`Upload` it then writes exactly `size` bytes of the file. It finishes its side.
+The server answers with one `Response` frame and, after `Payload { size, .. }`,
+exactly `size` bytes, then finishes.
+
+**Events.** After a successful `Register`, `Login`, or `Resume`, the server
+opens one unidirectional stream and writes `Event` frames (same framing, at
+most 256 KiB each) until the connection ends. Each event has an audience:
+events in a direct conversation go only to its members, and `ReadMarker` and
+`NotifyChanged` only to the reader's own connections.
+
+A connection that falls more than 1,024 events behind receives `Resync`
+instead of what it missed, and should fetch a new `Snapshot`.
+
 ## Requests
 
-The client opens a bidirectional stream, writes one encoded `Request`, and
-finishes its side. The server writes one encoded `Response` and finishes. A
-request or response larger than 1 MiB is refused.
+"Needs" is the lowest role allowed; members can act only on people with a
+lower role than their own (see [roles](#roles)).
 
-| Request | Needs login | Success response |
+### Sessions
+
+| Request | Needs | Response |
 | --- | --- | --- |
-| `Register { invite, username, password }` | no | `Session` |
-| `Login { username, password }` | no | `Session` |
-| `Resume { token }` | no | `Session` |
-| `Logout` | yes | `Ok` |
-| `Snapshot` | yes | `Snapshot` |
-| `CreateChannel { name }` | owner or admin | `Channel` |
-| `History { channel, before, limit }` | yes | `Messages` |
-| `SendMessage { channel, body }` | yes | `Message` |
-| `CreateInvite { max_uses, ttl_secs }` | owner or admin | `Invite` |
-
-Notes:
+| `Register { invite, username, password, device }` | — | `Session` |
+| `Login { username, password, device }` | — | `Session` |
+| `Resume { token }` | — | `Session` |
+| `Logout` | member | `Ok` |
+| `Snapshot` | member | `Snapshot` |
 
 - `Register`, `Login`, and `Resume` log the connection in and start the event
   stream. A connection can log in once; another attempt gets `Conflict`.
-- `Session { token, user }`: save `token` to reconnect later with `Resume`.
-  Sessions last 30 days from the last login or resume.
-- `Snapshot` includes the server name, your account, all members, all channels,
-  and which members are online right now.
-- `History` returns up to `limit` messages (clamped to 1–100), newest first, all
-  older than `before` when it is set. Page backwards by passing the oldest id
-  received.
-- `CreateInvite` returns the code and its expiry; the app turns it into a link
-  with the server address it already knows. 1–100 uses, 5 minutes to 30 days.
-- `Logout` ends the session. Every other connection using it is closed with
-  `SESSION_ENDED`; this one stays open, logged out.
+- `device` is a label such as "Android phone", shown in the account's device
+  list.
+- A member who was removed comes back by registering with a new invite and
+  their old username and password; the account is reactivated.
+- Sessions last 30 days from the last login or resume.
+- `Snapshot` holds the server's name, settings, and storage use; your account;
+  every account including removed and banned ones (so old messages keep their
+  names); text channels plus your direct conversations; your read position,
+  unread count, mention count, and notification choice per channel; and who is
+  online.
 
-### Input rules
+### Channels and conversations
+
+| Request | Needs | Response |
+| --- | --- | --- |
+| `CreateChannel { name }` | admin | `Channel` |
+| `UpdateChannel { channel, changes }` | admin (text); member of it (direct) | `Channel` |
+| `DeleteChannel { channel }` | admin | `Ok` |
+| `OpenDirect { members }` | member | `Channel` |
+| `LeaveDirect { channel }` | member of it | `Ok` |
+
+- `changes` sets any of name, topic, the lowest role allowed to post, and slow
+  mode in seconds. Direct conversations only have a name.
+- A server keeps at least one text channel. Deleting one deletes its messages.
+- `OpenDirect` returns the existing conversation with exactly those people
+  (plus you) or starts one: 2–10 people in all. One-to-one conversations can't
+  be left.
+
+### Messages
+
+| Request | Needs | Response |
+| --- | --- | --- |
+| `History { channel, before, limit }` | can read it | `Messages` |
+| `SendMessage { channel, body, reply_to, attachments }` | can post there | `Message` |
+| `EditMessage { message, body }` | author | `Message` |
+| `DeleteMessage { message }` | author, or moderator above the author | `Ok` |
+| `React { message, emoji, add }` | can read it | `Ok` |
+| `Typing { channel }` | can post there | `Ok` |
+| `MarkRead { channel, message }` | can read it | `Ok` |
+| `Search { query, channel, before }` | member | `Messages` |
+
+- `History` returns up to `limit` messages (1–100), newest first, older than
+  `before` when set.
+- `attachments` are uploads you made in the last hour that aren't attached
+  yet, or images in the GIF library.
+- Slow mode applies to members; moderators and above are exempt.
+- `MarkRead` only moves the marker forward.
+- `Search` matches every word, or the start of a word, in channels you can
+  read; 50 results per page, newest first.
+
+### Members and invites
+
+| Request | Needs | Response |
+| --- | --- | --- |
+| `SetRole { user, role }` | moderator above them and above `role` | `Ok` |
+| `RemoveMember { user, ban }` | moderator above them | `Ok` |
+| `Unban { user }` | moderator | `Ok` |
+| `CreateInvite { max_uses, ttl_secs }` | admin | `Invite` |
+| `ListInvites` | admin | `Invites` |
+| `RevokeInvite { id }` | admin | `Ok` |
+
+- Only the owner can make someone else owner; they become an admin.
+- Removing or banning ends the person's sessions (closed with `REMOVED` or
+  `BANNED`), resets their role to member, and deletes invites they made. Their
+  messages stay.
+- Invites allow 1–100 uses and last 5 minutes to 30 days. Codes are stored only
+  as digests, so `ListInvites` shows uses and expiry but never the code.
+
+### Account
+
+| Request | Needs | Response |
+| --- | --- | --- |
+| `ChangePassword { current, new }` | member | `Ok` |
+| `ListSessions` | member | `Sessions` |
+| `RevokeSession { id }` | member | `Ok` |
+| `SetNotify { channel, mode }` | member | `Ok` |
+| `ExportAccount` | member | `Payload` + JSON |
+| `DeletionPlan` | member | `DeletionPlan` |
+| `DeleteAccount { password }` | member | `Ok` |
+
+- Changing the password ends every other session.
+- `SetNotify` with no channel sets the account default (all messages, mentions
+  only, or nothing); with a channel it overrides the default, or clears the
+  override when `mode` is empty.
+- `DeleteAccount` erases the account with its messages, reactions, uploads,
+  and the GIFs it added. If it owns the server, ownership passes to the member
+  `DeletionPlan` names: the highest role, then the longest there.
+
+### Server
+
+| Request | Needs | Response |
+| --- | --- | --- |
+| `UpdateServer { changes }` | admin (storage limit: owner) | `Server` |
+
+`changes` sets any of the name, how many days to keep messages and images (0
+keeps them), and the image storage limit (at least 64 MB).
+
+### Images and the GIF library
+
+| Request | Needs | Response |
+| --- | --- | --- |
+| `Upload { name, size }` + bytes | member | `Attachment` |
+| `Download { media, thumbnail }` | can see it | `Payload` + bytes |
+| `SearchGifs { query }` | member | `Gifs` |
+| `AddGif { media, tags }` | can see it | `Gif` |
+| `RemoveGif { id }` | whoever added it, or moderator | `Ok` |
+
+- Uploads are PNG, JPEG, GIF, or WebP, at most 16 MB. The server decodes and
+  re-encodes them, which drops metadata such as camera details and location,
+  applies the photo's rotation, shrinks anything over 4096 pixels, and makes a
+  480-pixel preview. GIF frames are rewritten without loss; comments and other
+  extras are dropped.
+- Uploads refused when the server's image storage is full get `StorageFull`.
+- You can see an image you uploaded, one in the GIF library, or one attached
+  to a message in a channel you can read.
+- Only animated GIFs go in the library. Tags are 1–8 words; search matches the
+  start of tags and lists the most used first.
+
+## Roles
+
+From highest to lowest: owner, admin, moderator, member.
+
+| | Member | Moderator | Admin | Owner |
+| --- | --- | --- | --- | --- |
+| Read, post, react, start conversations | ✓ | ✓ | ✓ | ✓ |
+| Delete others' messages, remove and ban | | ✓ | ✓ | ✓ |
+| Exempt from slow mode | | ✓ | ✓ | ✓ |
+| Channels, invites, server settings | | | ✓ | ✓ |
+| Storage limit, hand over the server | | | | ✓ |
+
+Acting on someone always needs a higher role than theirs.
+
+## Events
+
+| Event | When |
+| --- | --- |
+| `MessageCreated`, `MessageEdited`, `MessageDeleted` | A message changed |
+| `ReactionChanged` | Someone added or removed a reaction |
+| `Typing` | Someone is typing; show it for a few seconds |
+| `ChannelUpdated`, `ChannelDeleted` | A channel or conversation changed |
+| `MemberJoined`, `MemberUpdated`, `MemberDeleted` | Accounts changed |
+| `PresenceChanged` | Someone's first connection opened or last one closed |
+| `ReadMarker`, `NotifyChanged` | Your own read position or notification choice, from another device |
+| `ServerUpdated` | Name or settings changed |
+| `GifAdded`, `GifRemoved` | The GIF library changed |
+| `Resync` | Events were dropped; fetch a new snapshot |
+
+## Errors
+
+`Error(ApiError { code, message })`. `message` is fit to show to a person.
+
+| Code | Meaning |
+| --- | --- |
+| `Unauthenticated` | Log in first |
+| `InvalidCredentials` | Wrong password, ended session, or unusable invite |
+| `Forbidden` | Your role doesn't allow it, or you were removed or banned |
+| `NotFound` | No such thing, or not one you can see |
+| `InvalidInput` | Breaks an [input rule](#input-rules) |
+| `Conflict` | Name taken, or already done |
+| `RateLimited` | Too fast: logins, messages, or slow mode |
+| `StorageFull` | The server's image storage is full |
+| `Internal` | The server failed; details are in its log only |
+
+## Close codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 `NORMAL` | The client closed the connection |
+| 1 `SERVER_SHUTDOWN` | The server is stopping |
+| 2 `SESSION_ENDED` | The session was logged out or revoked |
+| 3 `AUTH_TIMEOUT` | No login within 30 seconds |
+| 4 `REMOVED` | A moderator removed this account |
+| 5 `BANNED` | A moderator banned this account |
+| 6 `ACCOUNT_DELETED` | The account was deleted |
+
+## Input rules
+
+These live in `campfire_proto::validate`, shared by the server and the apps.
 
 | Field | Rule |
 | --- | --- |
 | Username | 2–32 characters of `A-Z a-z 0-9 _ - .`, unique ignoring case |
 | Password | 12–1024 characters |
-| Channel name | Lowercased, spaces become `-`; 1–32 characters of `a-z 0-9 - _` |
-| Message | 1–4000 characters, not only whitespace, no control characters except newline and tab |
+| Channel name | 1–32 characters of `a-z 0-9 - _` after lowercasing and joining words with `-` |
+| Topic | One line, at most 200 characters |
+| Group or server name | One line, at most 40 characters |
+| Message | At most 4000 characters, no control characters except newline and tab; may be empty only with attachments; at most 10 attachments |
+| Reaction | One emoji from the shared list; at most 20 different reactions per message |
+| GIF tags | 1–8 words of letters, digits, and `-`, up to 24 characters each |
+| Search | 1–100 characters |
 
-## Errors
+## Limits
 
-A failed request returns `Response::Error(ApiError { code, message })`. The
-message is human-readable English; apps should branch on `code`.
-
-| Code | Meaning |
+| Limit | Value |
 | --- | --- |
-| `Unauthenticated` | Log in first |
-| `InvalidCredentials` | Wrong username or password, ended session, or unusable invite |
-| `Forbidden` | Your role does not allow this |
-| `NotFound` | No such channel |
-| `InvalidInput` | Malformed request or a value outside the rules above |
-| `Conflict` | Name taken, or the connection is already logged in |
-| `RateLimited` | Too many login attempts from this address; wait a minute |
-| `Internal` | Server-side failure; details are in the server log only |
-
-## Events
-
-After login the server opens one unidirectional stream and writes frames: a
-4-byte big-endian length, then an encoded `Event`. Frames are at most 256 KiB.
-
-| Event | When |
-| --- | --- |
-| `MessageCreated(Message)` | Someone posted, including you |
-| `ChannelCreated(Channel)` | A channel was added |
-| `MemberJoined(User)` | Someone registered with an invite |
-| `PresenceChanged { user, online }` | A member's first connection logged in, or their last one closed. A connection gets no event about itself |
-| `Resync` | You fell behind and events were dropped: fetch `Snapshot` and history again |
-
-Events can arrive just before or after the response to the request that caused
-them, so apps should de-duplicate by id.
-
-## Close codes
-
-When the server closes a connection it uses one of these application codes:
-
-| Code | Name | Meaning |
-| --- | --- | --- |
-| 0 | `NORMAL` | Ordinary close |
-| 1 | `SERVER_SHUTDOWN` | The server is stopping; reconnect later |
-| 2 | `SESSION_ENDED` | This session was logged out, possibly from another device |
-| 3 | `AUTH_TIMEOUT` | The connection did not log in within 30 seconds |
+| Logins, registrations, and resumes per IP address | 10 per minute |
+| Messages per member, across channels | 20 per 10 seconds |
+| Upload size | 16 MB |
+| Images decoded at once | 2 |
+| Open connections | 256 |
+| Concurrent requests per connection | 32 |
