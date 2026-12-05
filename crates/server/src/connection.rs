@@ -12,7 +12,7 @@ use quinn::VarInt;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::handlers::{Payload, Reply};
-use crate::{Broadcast, SessionTarget, State, handlers};
+use crate::{Broadcast, State, handlers};
 
 /// How long a fresh connection may stay open without logging in.
 const AUTH_DEADLINE: Duration = Duration::from_secs(30);
@@ -69,6 +69,7 @@ impl Conn {
     /// already lists it as online, so it gets no event about itself.
     pub fn finish_auth(self: &Arc<Self>, session_hash: [u8; 32], user: UserId) {
         *self.phase() = Phase::Authed { session_hash, user };
+        self.state.live().insert(self.id, Arc::downgrade(self));
         self.state.came_online(user);
         tokio::spawn(pump_events(
             self.clone(),
@@ -86,8 +87,13 @@ impl Conn {
     }
 
     fn user(&self) -> Option<UserId> {
+        self.login().map(|(_, user)| user)
+    }
+
+    /// The session and member this connection is logged in as.
+    pub fn login(&self) -> Option<([u8; 32], UserId)> {
         match *self.phase() {
-            Phase::Authed { user, .. } => Some(user),
+            Phase::Authed { session_hash, user } => Some((session_hash, user)),
             _ => None,
         }
     }
@@ -95,6 +101,7 @@ impl Conn {
     /// Stop treating this connection as logged in. It cannot log in again.
     pub fn end(&self) {
         let previous = std::mem::replace(&mut *self.phase(), Phase::Ended);
+        self.state.live().remove(&self.id);
         if let Phase::Authed { user, .. } = previous {
             if let Some(changed) = self.state.calls.leave(self.id) {
                 self.state.call_changed(changed);
@@ -207,28 +214,8 @@ async fn pump_events(
         }
         let Some(user) = conn.user() else { return };
         let event = match received {
-            Ok(item) => match &*item {
-                Broadcast::Event { event, audience } if audience.includes(user, conn.id) => {
-                    event.clone()
-                }
-                Broadcast::Event { .. } => continue,
-                Broadcast::EndSessions { target, code } => {
-                    let ends = match target {
-                        SessionTarget::One(hash) => *hash == session_hash,
-                        SessionTarget::User {
-                            user: ended,
-                            except,
-                        } => *ended == user && *except != Some(session_hash),
-                    };
-                    if ends {
-                        conn.end();
-                        conn.connection
-                            .close(VarInt::from_u32(*code), b"session ended");
-                        return;
-                    }
-                    continue;
-                }
-            },
+            Ok(item) if item.audience.includes(user, conn.id) => item.event.clone(),
+            Ok(_) => continue,
             Err(RecvError::Lagged(_)) => Event::Resync,
             Err(RecvError::Closed) => return,
         };

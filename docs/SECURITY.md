@@ -49,7 +49,9 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   or changed role applies immediately.
 - Logout deletes the session and closes every other connection using it.
   Revoking a session from the device list does the same for that session.
-  Changing the password ends every other session.
+  Changing the password ends every other session. The server closes these
+  connections itself, and takes them out of any call, so an app that stops
+  reading can't stay connected.
 - Removing or banning a member deletes their sessions, closes their
   connections, resets their role, and deletes invites they made, so a removed
   admin's links stop working. Moving an admin down to a role that can't

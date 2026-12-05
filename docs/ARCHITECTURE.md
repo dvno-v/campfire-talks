@@ -123,8 +123,13 @@ contacted to find the public address.
 The server fans events out through one in-memory broadcast channel. Each
 logged-in connection has a task forwarding events to its event stream. A
 connection that falls more than 1,024 events behind receives `Resync` instead
-of the events it missed, and the app refetches state. Logout travels on the
-same channel, so every connection using the ended session closes.
+of the events it missed, and the app refetches state.
+
+Ending sessions doesn't use that channel. The server keeps a list of
+logged-in connections, and logging out, revoking a session, changing the
+password, removing or banning someone, and deleting an account close the
+affected connections directly and take them out of their calls, whether or
+not they are reading their events.
 
 ## Storage
 

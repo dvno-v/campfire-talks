@@ -940,6 +940,171 @@ async fn deleting_an_account_leaves_other_peoples_images_alone() {
     server.shutdown().await;
 }
 
+/// A bare QUIC client that never accepts the server's event stream, like an
+/// app that stalled or stopped reading: only the server closing the
+/// connection can shut it out.
+mod stalled {
+    use std::sync::Arc;
+
+    use campfire_client::proto::{
+        ALPN, MAX_MESSAGE_BYTES, Request, Response, SERVER_NAME, ServerAddress, read_frame,
+        write_frame,
+    };
+    use rustls::DigitallySignedStruct;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+    /// Trusts any certificate; fine for a test on localhost.
+    #[derive(Debug)]
+    struct AnyCertificate(Arc<CryptoProvider>);
+
+    impl ServerCertVerifier for AnyCertificate {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    pub async fn connect(server: &ServerAddress) -> quinn::Connection {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let mut config = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+        ));
+        let mut transport = quinn::TransportConfig::default();
+        // The server can never open the event stream.
+        transport.max_concurrent_uni_streams(0u8.into());
+        config.transport_config(Arc::new(transport));
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(config);
+        let remote = tokio::net::lookup_host(&server.authority)
+            .await
+            .unwrap()
+            .next()
+            .unwrap();
+        endpoint
+            .connect(remote, SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap()
+    }
+
+    pub async fn request(connection: &quinn::Connection, request: &Request) -> Response {
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        write_frame(&mut send, request).await.unwrap();
+        send.finish().unwrap();
+        read_frame(&mut recv, MAX_MESSAGE_BYTES)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn banned_members_are_shut_out_even_if_they_stop_reading() {
+    use campfire_client::proto::{Request, Response};
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, mut owner_events, _) = server_with_owner(dir.path()).await;
+    let voice = owner.create_channel("hangout", true).await.unwrap();
+    let invite = server
+        .create_invite(1, Duration::from_secs(3600))
+        .await
+        .unwrap();
+
+    let mallory = stalled::connect(server.address()).await;
+    let Response::Session { user, .. } = stalled::request(
+        &mallory,
+        &Request::Register {
+            invite: invite.code.clone(),
+            username: "mallory".into(),
+            password: PASSWORD.into(),
+            device: DEVICE.into(),
+        },
+    )
+    .await
+    else {
+        panic!("mallory registers");
+    };
+    let joined = stalled::request(
+        &mallory,
+        &Request::JoinCall {
+            channel: voice.id,
+            public_key: [9; 32],
+        },
+    )
+    .await;
+    assert!(matches!(joined, Response::Call { .. }));
+    wait_for(&mut owner_events, |event| match event {
+        Event::CallChanged { participants, .. } if participants.len() == 1 => Some(()),
+        _ => None,
+    })
+    .await;
+
+    owner.remove_member(user.id, true).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), mallory.closed())
+        .await
+        .expect("the server closes the connection");
+    match closed {
+        quinn::ConnectionError::ApplicationClosed(reason) => {
+            assert_eq!(reason.error_code.into_inner(), u64::from(close::BANNED));
+        }
+        other => panic!("expected a close from the server, got {other:?}"),
+    }
+    // And takes the connection out of its call.
+    wait_for(&mut owner_events, |event| match event {
+        Event::CallChanged { participants, .. } if participants.is_empty() => Some(()),
+        _ => None,
+    })
+    .await;
+    assert!(owner.snapshot().await.unwrap().calls.is_empty());
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn data_and_identity_survive_restart() {
     let dir = tempfile::tempdir().unwrap();

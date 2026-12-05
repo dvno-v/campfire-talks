@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -101,9 +101,10 @@ pub(crate) enum SessionTarget {
     },
 }
 
-pub(crate) enum Broadcast {
-    Event { event: Event, audience: Audience },
-    EndSessions { target: SessionTarget, code: u32 },
+/// One event and who receives it.
+pub(crate) struct Broadcast {
+    pub event: Event,
+    pub audience: Audience,
 }
 
 pub(crate) struct State {
@@ -120,6 +121,10 @@ pub(crate) struct State {
     pub calls: calls::Calls,
     next_connection: AtomicU64,
     open_connections: AtomicUsize,
+    /// Logged-in connections by id, so ending a session closes them directly
+    /// instead of relying on their event streams, which a stalled app might
+    /// never read.
+    live: Mutex<HashMap<u64, Weak<connection::Conn>>>,
     /// Logged-in connection count per member. Memory only, never stored.
     presence: Mutex<HashMap<UserId, usize>>,
 }
@@ -132,9 +137,7 @@ impl State {
 
     pub fn publish_to(&self, audience: Audience, event: Event) {
         // An error only means nobody is connected.
-        let _ = self
-            .hub
-            .send(Arc::new(Broadcast::Event { event, audience }));
+        let _ = self.hub.send(Arc::new(Broadcast { event, audience }));
     }
 
     /// Send an event to everyone who can read `channel`.
@@ -166,10 +169,35 @@ impl State {
         self.next_connection.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub fn live(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Weak<connection::Conn>>> {
+        self.live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Close every connection logged in with an ended session, taking each
+    /// out of its call. This doesn't depend on the connection reading its
+    /// events, so an app that stalls or stops reading can't stay connected.
     pub fn end_sessions(&self, target: SessionTarget, code: u32) {
-        let _ = self
-            .hub
-            .send(Arc::new(Broadcast::EndSessions { target, code }));
+        let live: Vec<Arc<connection::Conn>> =
+            self.live().values().filter_map(Weak::upgrade).collect();
+        for conn in live {
+            let Some((session, user)) = conn.login() else {
+                continue;
+            };
+            let ends = match &target {
+                SessionTarget::One(hash) => *hash == session,
+                SessionTarget::User {
+                    user: ended,
+                    except,
+                } => *ended == user && *except != Some(session),
+            };
+            if ends {
+                conn.end();
+                conn.connection
+                    .close(VarInt::from_u32(code), b"session ended");
+            }
+        }
     }
 
     pub fn media_path(&self, id: campfire_proto::MediaId, thumbnail: bool) -> PathBuf {
@@ -482,6 +510,7 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         calls: calls::Calls::default(),
         next_connection: AtomicU64::new(1),
         open_connections: AtomicUsize::new(0),
+        live: Mutex::new(HashMap::new()),
         presence: Mutex::new(HashMap::new()),
     });
     let housekeeping = tokio::spawn(housekeeping(state.clone()));

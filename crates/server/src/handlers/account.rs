@@ -32,7 +32,25 @@ pub(super) async fn authenticate(
     }
     match attempt.await {
         Ok((token, user)) => {
-            conn.finish_auth(auth::digest(&token), user.id);
+            let hash = auth::digest(&token);
+            conn.finish_auth(hash, user.id);
+            // A removal, ban, or logout between saving the session and the
+            // line above could not find this connection to close it.
+            let current = state
+                .db
+                .call(move |db| db::session_user(db, &hash, now()))
+                .await;
+            if let Ok(None) = current {
+                conn.end();
+                conn.connection.close(
+                    quinn::VarInt::from_u32(close::SESSION_ENDED),
+                    b"session ended",
+                );
+                return Err(fail(
+                    ErrorCode::InvalidCredentials,
+                    "your session has ended; log in again",
+                ));
+            }
             Ok(Response::Session { token, user })
         }
         Err(failure) => {
