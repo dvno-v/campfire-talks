@@ -63,6 +63,8 @@ Notes:
   stream. A connection can log in once; another attempt gets `Conflict`.
 - `Session { token, user }`: save `token` to reconnect later with `Resume`.
   Sessions last 30 days from the last login or resume.
+- `Snapshot` includes the server name, your account, all members, all channels,
+  and which members are online right now.
 - `History` returns up to `limit` messages (clamped to 1–100), newest first, all
   older than `before` when it is set. Page backwards by passing the oldest id
   received.
@@ -106,6 +108,7 @@ After login the server opens one unidirectional stream and writes frames: a
 | `MessageCreated(Message)` | Someone posted, including you |
 | `ChannelCreated(Channel)` | A channel was added |
 | `MemberJoined(User)` | Someone registered with an invite |
+| `PresenceChanged { user, online }` | A member's first connection logged in, or their last one closed. A connection gets no event about itself |
 | `Resync` | You fell behind and events were dropped: fetch `Snapshot` and history again |
 
 Events can arrive just before or after the response to the request that caused

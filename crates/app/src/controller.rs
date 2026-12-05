@@ -601,6 +601,14 @@ impl Controller {
                     snapshot.members.push(user);
                 }
             }
+            Event::PresenceChanged { user, online } => {
+                if let Some(snapshot) = &mut server.snapshot {
+                    snapshot.online.retain(|id| *id != user);
+                    if online {
+                        snapshot.online.push(user);
+                    }
+                }
+            }
             Event::Resync => {
                 let Some(client) = server.client.clone() else {
                     return;
@@ -692,6 +700,7 @@ impl Controller {
             members
                 .iter()
                 .map(|member| MemberItem {
+                    online: snapshot.is_some_and(|s| s.online.contains(&member.id)),
                     name: member.username.clone().into(),
                     role: match member.role {
                         Role::Owner => "owner",

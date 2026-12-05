@@ -26,6 +26,7 @@ export struct MessageItem {
 export struct MemberItem {
     name: string,
     role: string,
+    online: bool,
 }
 
 export global Palette {
@@ -623,11 +624,20 @@ export component AppWindow inherits Window {
                     font-weight: 700;
                 }
                 for member in root.members: HorizontalLayout {
-                    spacing: 6px;
+                    spacing: 8px;
                     height: 28px;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 4px;
+                        background: member.online ? Palette.online : transparent;
+                        border-width: member.online ? 0 : 1px;
+                        border-color: Palette.faint;
+                    }
                     Text {
                         text: member.name;
-                        color: Palette.text;
+                        color: member.online ? Palette.text : Palette.faint;
                         vertical-alignment: center;
                         overflow: elide;
                         horizontal-stretch: 1;

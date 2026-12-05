@@ -76,6 +76,13 @@ async fn friends_join_and_chat() {
         next_event(&mut owner_events).await,
         Event::MemberJoined(joined.user.clone())
     );
+    assert_eq!(
+        next_event(&mut owner_events).await,
+        Event::PresenceChanged {
+            user: joined.user.id,
+            online: true
+        }
+    );
 
     let snapshot = friend.snapshot().await.unwrap();
     assert_eq!(snapshot.server_name, "Test Fire");
@@ -223,5 +230,55 @@ async fn data_and_identity_survive_restart() {
     client.login("ash", PASSWORD).await.unwrap();
     let history = client.history(general, None, 10).await.unwrap();
     assert_eq!(history[0].body, "still here?");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn presence_and_operator_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, owner, mut owner_events, _) = server_with_owner(dir.path()).await;
+    let status = server.status().await.unwrap();
+    assert_eq!(
+        (status.members, status.online.clone()),
+        (1, vec!["ash".to_string()])
+    );
+
+    // The operator can invite without logging in, and links follow the
+    // advertised host.
+    server.set_advertise_host("localhost").unwrap();
+    let invite = server
+        .create_invite(1, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert!(invite.server.authority.starts_with("localhost:"));
+    assert!(
+        server
+            .create_invite(0, Duration::from_secs(3600))
+            .await
+            .is_err()
+    );
+
+    let (friend, _) = Client::connect(server.address()).await.unwrap();
+    let joined = friend.register(&invite, "birch", PASSWORD).await.unwrap();
+    assert_eq!(
+        next_event(&mut owner_events).await,
+        Event::MemberJoined(joined.user.clone())
+    );
+    let online = Event::PresenceChanged {
+        user: joined.user.id,
+        online: true,
+    };
+    assert_eq!(next_event(&mut owner_events).await, online);
+    let snapshot = owner.snapshot().await.unwrap();
+    assert_eq!(snapshot.online.len(), 2);
+    assert_eq!(server.status().await.unwrap().online, vec!["ash", "birch"]);
+
+    friend.close().await;
+    let offline = Event::PresenceChanged {
+        user: joined.user.id,
+        online: false,
+    };
+    assert_eq!(next_event(&mut owner_events).await, offline);
+    assert_eq!(server.status().await.unwrap().online, vec!["ash"]);
     server.shutdown().await;
 }

@@ -107,6 +107,8 @@ pub struct Snapshot {
     pub me: User,
     pub members: Vec<User>,
     pub channels: Vec<Channel>,
+    /// Members with at least one logged-in connection right now.
+    pub online: Vec<UserId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +199,11 @@ pub enum Event {
     MessageCreated(Message),
     ChannelCreated(Channel),
     MemberJoined(User),
+    /// A member's first connection logged in, or their last one closed.
+    PresenceChanged {
+        user: UserId,
+        online: bool,
+    },
     /// The server dropped events for this connection; refetch state.
     Resync,
 }

@@ -205,6 +205,31 @@ pub fn prepare_owner_invite(
     Ok(code)
 }
 
+/// Create a member invite and return its code and expiry. Only the digest of
+/// the code is stored.
+pub fn insert_invite(
+    connection: &Connection,
+    created_by: Option<i64>,
+    max_uses: u32,
+    ttl_secs: u64,
+    now: i64,
+) -> rusqlite::Result<(String, i64)> {
+    let code = auth::random_code();
+    let expires_at = now + ttl_secs as i64;
+    connection.execute(
+        "INSERT INTO invites(code_hash, role, created_by, created_at, expires_at, max_uses)
+         VALUES (?1, 'member', ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            auth::digest(&code).as_slice(),
+            created_by,
+            now,
+            expires_at,
+            max_uses
+        ],
+    )?;
+    Ok((code, expires_at))
+}
+
 /// Delete sessions past their expiry and invites that are expired or used up.
 /// Owner invites never expire and are replaced at startup instead.
 pub fn delete_expired(connection: &Connection, now: i64) -> rusqlite::Result<()> {

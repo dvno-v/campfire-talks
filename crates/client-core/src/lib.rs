@@ -18,6 +18,8 @@ use tokio::sync::mpsc;
 pub use campfire_proto as proto;
 
 const EVENT_QUEUE: usize = 256;
+/// How long one address may take to complete the QUIC handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -93,28 +95,41 @@ impl Client {
     /// Connect to a server, refusing it unless its certificate matches the
     /// pinned fingerprint.
     pub async fn connect(server: &ServerAddress) -> Result<(Client, Events), ClientError> {
-        let remote: SocketAddr = tokio::net::lookup_host(&server.authority)
-            .await?
-            .next()
-            .ok_or_else(|| ClientError::Resolve(server.authority.clone()))?;
-        let bind: SocketAddr = if remote.is_ipv6() {
-            (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
-        } else {
-            (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
-        };
-        let mut endpoint = quinn::Endpoint::client(bind)?;
-        endpoint.set_default_client_config(client_config(server)?);
-        let connection = endpoint.connect(remote, SERVER_NAME)?.await?;
+        let mut remotes: Vec<SocketAddr> =
+            tokio::net::lookup_host(&server.authority).await?.collect();
+        remotes.dedup();
+        if remotes.is_empty() {
+            return Err(ClientError::Resolve(server.authority.clone()));
+        }
+        let config = client_config(server)?;
 
-        let (sender, events) = mpsc::channel(EVENT_QUEUE);
-        tokio::spawn(read_events(connection.clone(), sender));
-        Ok((
-            Client {
-                endpoint,
-                connection,
-            },
-            events,
-        ))
+        // A name often resolves to both IPv6 and IPv4 while the server listens
+        // on only one, so try every address at once and keep the first that
+        // completes a handshake.
+        let mut attempts = tokio::task::JoinSet::new();
+        for remote in remotes {
+            attempts.spawn(connect_to(remote, config.clone()));
+        }
+        let mut failure = None;
+        while let Some(attempt) = attempts.join_next().await {
+            match attempt {
+                Ok(Ok((endpoint, connection))) => {
+                    attempts.abort_all();
+                    let (sender, events) = mpsc::channel(EVENT_QUEUE);
+                    tokio::spawn(read_events(connection.clone(), sender));
+                    return Ok((
+                        Client {
+                            endpoint,
+                            connection,
+                        },
+                        events,
+                    ));
+                }
+                Ok(Err(error)) => failure = Some(error),
+                Err(_) => {}
+            }
+        }
+        Err(failure.unwrap_or_else(|| ClientError::Resolve(server.authority.clone())))
     }
 
     /// Send one request on its own stream and wait for the answer.
@@ -269,6 +284,24 @@ impl Client {
         self.connection
             .close(VarInt::from_u32(close::NORMAL), b"bye");
         self.endpoint.wait_idle().await;
+    }
+}
+
+async fn connect_to(
+    remote: SocketAddr,
+    config: quinn::ClientConfig,
+) -> Result<(quinn::Endpoint, quinn::Connection), ClientError> {
+    let bind: SocketAddr = if remote.is_ipv6() {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+    let mut endpoint = quinn::Endpoint::client(bind)?;
+    endpoint.set_default_client_config(config);
+    let connecting = endpoint.connect(remote, SERVER_NAME)?;
+    match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+        Ok(connection) => Ok((endpoint, connection?)),
+        Err(_) => Err(ClientError::Connection(quinn::ConnectionError::TimedOut)),
     }
 }
 

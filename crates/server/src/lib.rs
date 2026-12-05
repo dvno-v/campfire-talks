@@ -7,14 +7,18 @@ mod db;
 mod handlers;
 mod identity;
 
+use std::collections::HashMap;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use campfire_proto::{ALPN, Event, Fingerprint, InviteLink, ServerAddress, close};
+use campfire_proto::{
+    ALPN, Event, Fingerprint, INVITE_MAX_USES, INVITE_TTL_MAX_SECS, INVITE_TTL_MIN_SECS,
+    InviteLink, ServerAddress, UserId, close,
+};
 use quinn::VarInt;
 use rustls::pki_types::PrivateKeyDer;
 use tokio::sync::broadcast;
@@ -50,6 +54,8 @@ pub(crate) struct State {
     pub hub: broadcast::Sender<Arc<Broadcast>>,
     pub auth_limiter: auth::RateLimiter,
     open_connections: AtomicUsize,
+    /// Logged-in connection count per member. Memory only, never stored.
+    presence: Mutex<HashMap<UserId, usize>>,
 }
 
 impl State {
@@ -57,6 +63,64 @@ impl State {
         // An error only means nobody is connected.
         let _ = self.hub.send(Arc::new(Broadcast::Event(event)));
     }
+
+    fn presence(&self) -> std::sync::MutexGuard<'_, HashMap<UserId, usize>> {
+        self.presence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn came_online(&self, user: UserId) {
+        let first = {
+            let mut presence = self.presence();
+            let count = presence.entry(user).or_insert(0);
+            *count += 1;
+            *count == 1
+        };
+        if first {
+            self.publish(Event::PresenceChanged { user, online: true });
+        }
+    }
+
+    pub fn went_offline(&self, user: UserId) {
+        let last = {
+            let mut presence = self.presence();
+            match presence.get_mut(&user) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    presence.remove(&user);
+                    true
+                }
+                None => false,
+            }
+        };
+        if last {
+            self.publish(Event::PresenceChanged {
+                user,
+                online: false,
+            });
+        }
+    }
+
+    pub fn online_users(&self) -> Vec<UserId> {
+        let mut online: Vec<UserId> = self.presence().keys().copied().collect();
+        online.sort_unstable();
+        online
+    }
+}
+
+/// A moment's view of a running server, for the operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerStatus {
+    /// Open connections, logged in or not.
+    pub connections: usize,
+    /// Registered accounts.
+    pub members: usize,
+    /// Usernames with at least one logged-in connection.
+    pub online: Vec<String>,
 }
 
 pub(crate) fn now() -> i64 {
@@ -74,6 +138,7 @@ pub struct ServerHandle {
     /// only while nobody has registered; a restart replaces it.
     pub owner_invite: Option<InviteLink>,
     address: ServerAddress,
+    state: Arc<State>,
     endpoint: quinn::Endpoint,
     accept_task: JoinHandle<()>,
 }
@@ -89,6 +154,63 @@ impl ServerHandle {
             server: self.address.clone(),
             code: code.into(),
         }
+    }
+
+    /// Point invite links at a different host, for example once the public
+    /// address is known. Links handed out earlier keep their old address.
+    pub fn set_advertise_host(&mut self, host: &str) -> anyhow::Result<()> {
+        self.address =
+            ServerAddress::new(authority(host, self.local_addr.port()), self.fingerprint)
+                .context("not a valid host name or IP address")?;
+        if let Some(invite) = &mut self.owner_invite {
+            invite.server = self.address.clone();
+        }
+        Ok(())
+    }
+
+    pub async fn status(&self) -> anyhow::Result<ServerStatus> {
+        let online_ids = self.state.online_users();
+        let (members, online) = self
+            .state
+            .db
+            .call(move |db| -> rusqlite::Result<(usize, Vec<String>)> {
+                let mut statement = db.prepare_cached(
+                    "SELECT id, username FROM users ORDER BY username COLLATE NOCASE",
+                )?;
+                let users = statement
+                    .query_map([], |row| {
+                        Ok((row.get::<_, UserId>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let online = users
+                    .iter()
+                    .filter(|(id, _)| online_ids.binary_search(id).is_ok())
+                    .map(|(_, name)| name.clone())
+                    .collect();
+                Ok((users.len(), online))
+            })
+            .await?;
+        Ok(ServerStatus {
+            connections: self.state.open_connections.load(Ordering::Relaxed),
+            members,
+            online,
+        })
+    }
+
+    /// Create a member invite as the operator, without logging in.
+    pub async fn create_invite(&self, max_uses: u32, ttl: Duration) -> anyhow::Result<InviteLink> {
+        let ttl_secs = ttl.as_secs();
+        anyhow::ensure!(
+            (1..=INVITE_MAX_USES).contains(&max_uses)
+                && (INVITE_TTL_MIN_SECS..=INVITE_TTL_MAX_SECS).contains(&ttl_secs),
+            "invites allow 1–{INVITE_MAX_USES} uses and last 5 minutes to 30 days"
+        );
+        let (code, _) = self
+            .state
+            .db
+            .call(move |db| db::insert_invite(db, None, max_uses, ttl_secs, now()))
+            .await?;
+        Ok(self.invite_link(code))
     }
 
     pub async fn shutdown(self) {
@@ -165,10 +287,12 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         hub: broadcast::channel(EVENT_BUFFER).0,
         auth_limiter: auth::RateLimiter::new(AUTH_ATTEMPTS_PER_MINUTE, Duration::from_secs(60)),
         open_connections: AtomicUsize::new(0),
+        presence: Mutex::new(HashMap::new()),
     });
     let housekeeping = tokio::spawn(housekeeping(state.clone()));
+    let accept_state = state.clone();
     let accept_task = tokio::spawn(async move {
-        accept_loop(endpoint_for_accept, state).await;
+        accept_loop(endpoint_for_accept, accept_state).await;
         housekeeping.abort();
     });
     tracing::info!(%local_addr, "campfire server listening");
@@ -181,6 +305,7 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
             code,
         }),
         address,
+        state,
         endpoint,
         accept_task,
     })

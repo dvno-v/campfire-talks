@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use campfire_proto::{
-    ApiError, ErrorCode, Event, MAX_MESSAGE_BYTES, Request, Response, close, decode, encode,
-    write_frame,
+    ApiError, ErrorCode, Event, MAX_MESSAGE_BYTES, Request, Response, UserId, close, decode,
+    encode, write_frame,
 };
 use quinn::VarInt;
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -19,11 +19,15 @@ const AUTH_DEADLINE: Duration = Duration::from_secs(30);
 enum Phase {
     Fresh,
     Authenticating,
-    Authed { session_hash: [u8; 32] },
+    Authed {
+        session_hash: [u8; 32],
+        user: UserId,
+    },
     Ended,
 }
 
 pub(crate) struct Conn {
+    state: Arc<State>,
     pub connection: quinn::Connection,
     pub remote: IpAddr,
     phase: Mutex<Phase>,
@@ -57,25 +61,32 @@ impl Conn {
     /// Bind the connection to a session and start pushing events. The
     /// subscription is taken before this returns, so nothing published after
     /// the client receives its session is missed.
-    pub fn finish_auth(self: &Arc<Self>, state: &State, session_hash: [u8; 32]) {
-        *self.phase() = Phase::Authed { session_hash };
+    ///
+    /// Presence is announced before subscribing: the connection's own snapshot
+    /// already lists it as online, so it gets no event about itself.
+    pub fn finish_auth(self: &Arc<Self>, session_hash: [u8; 32], user: UserId) {
+        *self.phase() = Phase::Authed { session_hash, user };
+        self.state.came_online(user);
         tokio::spawn(pump_events(
             self.clone(),
-            state.hub.subscribe(),
+            self.state.hub.subscribe(),
             session_hash,
         ));
     }
 
     pub fn session_hash(&self) -> Option<[u8; 32]> {
         match *self.phase() {
-            Phase::Authed { session_hash } => Some(session_hash),
+            Phase::Authed { session_hash, .. } => Some(session_hash),
             _ => None,
         }
     }
 
     /// Stop treating this connection as logged in. It cannot log in again.
     pub fn end(&self) {
-        *self.phase() = Phase::Ended;
+        let previous = std::mem::replace(&mut *self.phase(), Phase::Ended);
+        if let Phase::Authed { user, .. } = previous {
+            self.state.went_offline(user);
+        }
     }
 
     fn is_fresh(&self) -> bool {
@@ -85,6 +96,7 @@ impl Conn {
 
 pub(crate) async fn serve(state: Arc<State>, connection: quinn::Connection) {
     let conn = Arc::new(Conn {
+        state: state.clone(),
         remote: connection.remote_address().ip().to_canonical(),
         connection: connection.clone(),
         phase: Mutex::new(Phase::Fresh),
@@ -103,6 +115,7 @@ pub(crate) async fn serve(state: Arc<State>, connection: quinn::Connection) {
         tokio::spawn(handle_stream(state.clone(), conn.clone(), send, recv));
     }
     watchdog.abort();
+    conn.end();
 }
 
 async fn handle_stream(

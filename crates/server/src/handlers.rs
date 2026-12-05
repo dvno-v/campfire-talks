@@ -5,8 +5,7 @@ use std::sync::Arc;
 use campfire_proto::{
     ApiError, CHANNEL_NAME_MAX, Channel, ChannelId, ErrorCode, Event, HISTORY_PAGE_MAX,
     INVITE_MAX_USES, INVITE_TTL_MAX_SECS, INVITE_TTL_MIN_SECS, MESSAGE_MAX_CHARS, Message,
-    PASSWORD_MAX, PASSWORD_MIN, Request, Response, Role, Snapshot, USERNAME_MAX, USERNAME_MIN,
-    User,
+    PASSWORD_MAX, PASSWORD_MIN, Request, Response, Snapshot, USERNAME_MAX, USERNAME_MIN, User,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -125,7 +124,7 @@ async fn authenticate(
     }
     match attempt.await {
         Ok((token, user)) => {
-            conn.finish_auth(state, auth::digest(&token));
+            conn.finish_auth(auth::digest(&token), user.id);
             Ok(Response::Session { token, user })
         }
         Err(failure) => {
@@ -314,6 +313,7 @@ async fn logout(state: &State, conn: &Conn) -> Outcome {
 }
 
 async fn snapshot(state: &State, me: User) -> Outcome {
+    let online = state.online_users();
     let snapshot = state
         .db
         .call(move |db| -> rusqlite::Result<Snapshot> {
@@ -332,6 +332,7 @@ async fn snapshot(state: &State, me: User) -> Outcome {
                 me,
                 members,
                 channels,
+                online,
             })
         })
         .await?;
@@ -474,27 +475,9 @@ async fn create_invite(state: &State, user: User, max_uses: u32, ttl_secs: u64) 
             "invites allow 1–100 uses and last 5 minutes to 30 days",
         ));
     }
-    let code = auth::random_code();
-    let code_hash = auth::digest(&code);
-    let expires_at = state
+    let (code, expires_at) = state
         .db
-        .call(move |db| -> rusqlite::Result<i64> {
-            let now = now();
-            let expires_at = now + ttl_secs as i64;
-            db.execute(
-                "INSERT INTO invites(code_hash, role, created_by, created_at, expires_at, max_uses)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    code_hash.as_slice(),
-                    db::role_name(Role::Member),
-                    user.id,
-                    now,
-                    expires_at,
-                    max_uses
-                ],
-            )?;
-            Ok(expires_at)
-        })
+        .call(move |db| db::insert_invite(db, Some(user.id), max_uses, ttl_secs, now()))
         .await?;
     Ok(Response::Invite { code, expires_at })
 }

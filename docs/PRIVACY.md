@@ -26,6 +26,8 @@ addresses, device details, locations, or a history of who was online when.
 - IP addresses of recent login attempts, for the rate limit: forgotten within
   about a minute.
 - Which connection belongs to which account: gone when the connection closes.
+- Who is online right now, which every member of the server can see: updated
+  as people connect and disconnect, never written down.
 - The network address of each open connection, which QUIC needs to send
   packets: gone when the connection closes.
 
