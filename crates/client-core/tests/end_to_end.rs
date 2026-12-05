@@ -614,6 +614,31 @@ async fn removed_members_can_return_but_banned_ones_cannot() {
 }
 
 #[tokio::test]
+async fn demoted_admins_invites_stop_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, _owner_events, _) = server_with_owner(dir.path()).await;
+    let (birch, _birch_events, birch_session) = join(&server, "birch").await;
+    owner
+        .set_role(birch_session.user.id, Role::Admin)
+        .await
+        .unwrap();
+    let invite = birch
+        .create_invite(server.address(), 5, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    owner
+        .set_role(birch_session.user.id, Role::Moderator)
+        .await
+        .unwrap();
+    let (stranger, _) = Client::connect(server.address()).await.unwrap();
+    assert_eq!(
+        api_code(stranger.register(&invite, "cedar", PASSWORD, DEVICE).await),
+        ErrorCode::InvalidCredentials
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn images_and_the_gif_library() {
     let dir = tempfile::tempdir().unwrap();
     let (server, owner, _owner_events, _) = server_with_owner(dir.path()).await;

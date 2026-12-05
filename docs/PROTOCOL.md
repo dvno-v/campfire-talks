@@ -141,6 +141,8 @@ lower role than their own (see [roles](#roles)).
 | `RevokeInvite { id }` | admin | `Ok` |
 
 - Only the owner can make someone else owner; they become an admin.
+- A role below admin can't invite, so moving an admin down deletes the
+  invites they made.
 - Removing or banning ends the person's sessions (closed with `REMOVED` or
   `BANNED`), resets their role to member, and deletes invites they made. Their
   messages stay.

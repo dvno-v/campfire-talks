@@ -52,7 +52,9 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   Changing the password ends every other session.
 - Removing or banning a member deletes their sessions, closes their
   connections, resets their role, and deletes invites they made, so a removed
-  admin's links stop working. Banned accounts can't log in or re-register.
+  admin's links stop working. Moving an admin down to a role that can't
+  invite deletes their invites too. Banned accounts can't log in or
+  re-register.
 - A removed member can only rejoin as their old account by proving its
   password; a wrong password gets "username taken", like any other name.
 - At most 10 login, register, or resume attempts per minute per IP address. A
