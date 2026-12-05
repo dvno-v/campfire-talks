@@ -363,9 +363,18 @@ pub fn preview(c: &mut Controller, what: &str) {
 }
 
 /// Run a request with the current server's client, then apply the result.
+/// The person may have switched servers by the time the answer comes; the
+/// form with a third name gives the server the request went to, for answers
+/// that belong to it.
 macro_rules! call {
-    ($c:expr, |$client:ident| $request:expr, |$ctl:ident, $result:ident| $apply:expr) => {{
-        if let Some($client) = $c.current().and_then(|s| s.client.clone()) {
+    ($c:expr, |$client:ident| $request:expr, |$ctl:ident, $result:ident| $apply:expr) => {
+        call!($c, |$client| $request, |$ctl, $result, _asked| $apply)
+    };
+    ($c:expr, |$client:ident| $request:expr, |$ctl:ident, $result:ident, $key:ident| $apply:expr) => {{
+        let found = $c
+            .current
+            .and_then(|key| Some((key, $c.server(key)?.client.clone()?)));
+        if let Some(($key, $client)) = found {
             $c.spawn(async move {
                 let $result = $request.await;
                 move |$ctl: &mut Controller| $apply
@@ -509,6 +518,13 @@ impl Controller {
         self.stash_draft();
         self.current = Some(key);
         self.after_switch();
+        // Results from another server's search would open the wrong thing.
+        self.search_seq += 1;
+        replace(&self.models.search, Vec::new());
+        let ui = self.ui();
+        let state = ui.global::<AppState>();
+        state.set_search_status(SharedString::new());
+        state.set_searching(false);
         if let Some(channel) = self.current().and_then(|s| s.channel) {
             self.open_marker(key, channel);
         }
@@ -1107,23 +1123,24 @@ impl Controller {
     }
 
     fn save_image(&mut self) {
-        let Some((_, attachment)) = self.viewing.clone() else {
+        let Some((key, attachment)) = self.viewing.clone() else {
             return;
         };
-        call!(
-            self,
-            |client| async move {
-                match client.download(attachment.id, false).await {
-                    Ok(bytes) => platform::save_file(&attachment.name, bytes).await,
-                    Err(_) => None,
-                }
-            },
-            |c, saved| {
+        let Some(client) = self.server(key).and_then(|s| s.client.clone()) else {
+            self.notice("Not connected right now.");
+            return;
+        };
+        self.spawn(async move {
+            let saved = match client.download(attachment.id, false).await {
+                Ok(bytes) => platform::save_file(&attachment.name, bytes).await,
+                Err(_) => None,
+            };
+            move |c: &mut Controller| {
                 if let Some(path) = saved {
                     c.notice(format!("Saved to {path}"));
                 }
             }
-        );
+        });
     }
 
     fn open_gifs(&mut self) {
@@ -1131,6 +1148,8 @@ impl Controller {
         let state = ui.global::<AppState>();
         state.set_gif_query(SharedString::new());
         state.set_overlay("gifs".into());
+        // Another server's library may still be here.
+        self.gifs.clear();
         self.search_gifs("");
     }
 
@@ -1139,19 +1158,23 @@ impl Controller {
         let ticket = self.gif_search;
         self.ui().global::<AppState>().set_gifs_loading(true);
         let query = query.to_owned();
-        call!(self, |client| client.search_gifs(&query), |c, result| {
-            if ticket != c.gif_search {
-                return;
-            }
-            c.ui().global::<AppState>().set_gifs_loading(false);
-            match result {
-                Ok(gifs) => {
-                    c.gifs = gifs;
-                    c.load_gif_thumbnails();
+        call!(
+            self,
+            |client| client.search_gifs(&query),
+            |c, result, key| {
+                if ticket != c.gif_search || c.current != Some(key) {
+                    return;
                 }
-                Err(error) => c.notice(describe(&error)),
+                c.ui().global::<AppState>().set_gifs_loading(false);
+                match result {
+                    Ok(gifs) => {
+                        c.gifs = gifs;
+                        c.load_gif_thumbnails();
+                    }
+                    Err(error) => c.notice(describe(&error)),
+                }
             }
-        });
+        );
     }
 
     fn send_gif(&mut self, media_id: i64) {
@@ -1177,9 +1200,11 @@ impl Controller {
         call!(
             self,
             |client| client.remove_gif(id),
-            |c, result| match result {
+            |c, result, key| match result {
                 Ok(()) => {
-                    c.gifs.retain(|gif| gif.id != id);
+                    if c.current == Some(key) {
+                        c.gifs.retain(|gif| gif.id != id);
+                    }
                     c.notice("Removed from the library.");
                 }
                 Err(error) => c.notice(describe(&error)),
@@ -1236,7 +1261,8 @@ impl Controller {
         call!(
             self,
             |client| client.create_invite(&address, uses, Duration::from_secs(days * 86_400)),
-            |c, result| match result {
+            |c, result, key| match result {
+                Ok(_) if c.current != Some(key) => {}
                 Ok(link) => {
                     let link = link.to_string();
                     let ui = c.ui();
@@ -1259,9 +1285,9 @@ impl Controller {
         call!(
             self,
             |client| client.open_direct(people),
-            |c, result| match result {
+            |c, result, key| match result {
                 Ok(channel) => {
-                    if let Some(server) = c.current_mut()
+                    if let Some(server) = c.server_mut(key)
                         && let Some(snapshot) = &mut server.snapshot
                         && !snapshot.channels.iter().any(|ch| ch.id == channel.id)
                     {
@@ -1275,7 +1301,9 @@ impl Controller {
                         });
                         snapshot.channels.push(channel.clone());
                     }
-                    c.select_channel(channel.id);
+                    if c.current == Some(key) {
+                        c.select_channel(channel.id);
+                    }
                 }
                 Err(error) => c.notice(describe(&error)),
             }
@@ -1513,8 +1541,8 @@ impl Controller {
         call!(
             self,
             |client| client.search(&query, None, None),
-            |c, result| {
-                if ticket != c.search_seq {
+            |c, result, key| {
+                if ticket != c.search_seq || c.current != Some(key) {
                     return;
                 }
                 let ui = c.ui();
@@ -1602,7 +1630,8 @@ impl Controller {
         call!(
             self,
             |client| client.list_sessions(),
-            |c, result| match result {
+            |c, result, key| match result {
+                Ok(_) if c.current != Some(key) => {}
                 Ok(sessions) => {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -1801,7 +1830,8 @@ impl Controller {
         call!(
             self,
             |client| client.list_invites(),
-            |c, result| match result {
+            |c, result, key| match result {
+                Ok(_) if c.current != Some(key) => {}
                 Ok(invites) => {
                     let Some(server) = c.current() else { return };
                     let now = std::time::SystemTime::now()
@@ -1956,17 +1986,19 @@ impl Controller {
                 };
                 client.update_channel(channel, changes).await
             },
-            |c, result| match result {
+            |c, result, key| match result {
                 Ok(channel) => {
                     c.overlay("");
                     if existing.is_none() {
-                        if let Some(server) = c.current_mut()
+                        if let Some(server) = c.server_mut(key)
                             && let Some(snapshot) = &mut server.snapshot
                             && !snapshot.channels.iter().any(|ch| ch.id == channel.id)
                         {
                             snapshot.channels.push(channel.clone());
                         }
-                        c.select_channel(channel.id);
+                        if c.current == Some(key) {
+                            c.select_channel(channel.id);
+                        }
                     }
                 }
                 Err(error) => c
