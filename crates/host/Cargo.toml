@@ -1,0 +1,24 @@
+[package]
+name = "campfire-host"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "Host a Campfire server from your own computer"
+
+[[bin]]
+name = "campfire-host"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+campfire-server = { version = "0.1.0", path = "../server" }
+dirs = "7.0.0"
+igd-next = { version = "0.18.0", default-features = false, features = ["aio_tokio"] }
+qrcode = { version = "0.15.0", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+slint = "1.19.1"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "net", "macros"] }
+
+[build-dependencies]
+slint-build = "1.19.1"

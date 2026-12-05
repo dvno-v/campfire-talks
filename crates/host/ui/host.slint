@@ -1,0 +1,328 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Palette, Divider, ActionButton } from "theme.slint";
+
+component Card inherits Rectangle {
+    in property <string> title;
+    background: Palette.panel;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Palette.border;
+    VerticalLayout {
+        padding: 18px;
+        spacing: 10px;
+        Text {
+            text: root.title;
+            color: Palette.faint;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        @children
+    }
+}
+
+component Muted inherits Text {
+    color: Palette.muted;
+    wrap: word-wrap;
+}
+
+// A link with copy and QR code.
+component LinkBox inherits VerticalLayout {
+    in property <string> link;
+    in property <image> qr;
+    in property <bool> narrow;
+    spacing: 12px;
+    field := LineEdit {
+        text: root.link;
+        read-only: true;
+    }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 16px;
+        Rectangle {
+            width: 168px;
+            height: 168px;
+            background: white;
+            border-radius: 8px;
+            Image {
+                x: 8px;
+                y: 8px;
+                width: 152px;
+                height: 152px;
+                source: root.qr;
+                image-rendering: pixelated;
+            }
+        }
+        VerticalLayout {
+            alignment: start;
+            spacing: 10px;
+            ActionButton {
+                text: "Copy link";
+                primary: true;
+                clicked => {
+                    field.select-all();
+                    field.copy();
+                }
+            }
+            Muted {
+                text: "Send it over something you trust: whoever has the link can join.";
+                max-width: 260px;
+            }
+        }
+    }
+}
+
+export component HostWindow inherits Window {
+    title: "Campfire Host";
+    preferred-width: 760px;
+    preferred-height: 860px;
+    min-width: 360px;
+    min-height: 520px;
+    background: Palette.bg;
+    default-font-size: 14px;
+
+    // "setup" or "hosting"
+    in-out property <string> screen: "setup";
+
+    in-out property <string> setup-name;
+    in-out property <string> setup-port: "7443";
+    in property <string> setup-error;
+    callback create(string, string);
+
+    in property <string> server-name;
+    // "starting", "running", "stopped", or "failed"
+    in property <string> state: "stopped";
+    in property <string> state-detail;
+    in property <string> owner-link;
+    in property <image> owner-qr;
+    in property <string> invite-link;
+    in property <image> invite-qr;
+    in property <string> local-address;
+    in property <string> public-address;
+    in property <bool> port-ok;
+    in property <string> port-summary;
+    in property <string> port-advice;
+    in property <string> people;
+    in property <string> online-names;
+    in property <string> notice;
+    in-out property <string> advertise-override;
+    callback start-server();
+    callback stop-server();
+    callback new-invite();
+    callback set-advertise(string);
+
+    if root.screen == "setup": VerticalLayout {
+        alignment: center;
+        padding: 24px;
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                width: min(420px, root.width - 48px);
+                spacing: 12px;
+                Text {
+                    text: "🔥 Host a Campfire";
+                    font-size: 28px;
+                    font-weight: 800;
+                    color: Palette.text;
+                    horizontal-alignment: center;
+                }
+                Muted {
+                    text: "This computer becomes the server. Keep the app open while friends chat.";
+                    horizontal-alignment: center;
+                }
+                Rectangle { height: 4px; }
+                LineEdit {
+                    placeholder-text: "Server name, like Friday Night";
+                    text <=> root.setup-name;
+                    accepted => {
+                        root.create(root.setup-name, root.setup-port);
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Muted {
+                        text: "UDP port";
+                        vertical-alignment: center;
+                    }
+                    LineEdit {
+                        text <=> root.setup-port;
+                        input-type: InputType.number;
+                    }
+                }
+                if root.setup-error != "": Text {
+                    text: root.setup-error;
+                    color: Palette.danger;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+                ActionButton {
+                    text: "Start hosting";
+                    primary: true;
+                    clicked => {
+                        root.create(root.setup-name, root.setup-port);
+                    }
+                }
+            }
+        }
+    }
+
+    if root.screen == "hosting": ScrollView {
+        VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+            alignment: start;
+
+            HorizontalLayout {
+                spacing: 12px;
+                Rectangle {
+                    width: 12px;
+                    height: 12px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: root.state == "running" ? Palette.online : root.state == "failed" ? Palette.danger : Palette.faint;
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Text {
+                        text: root.server-name;
+                        color: Palette.text;
+                        font-size: 22px;
+                        font-weight: 800;
+                        overflow: elide;
+                    }
+                    Muted {
+                        text: root.state == "running" ? "Running" : root.state == "starting" ? root.state-detail : root.state == "failed" ? "Couldn't start: " + root.state-detail : "Stopped";
+                        color: root.state == "failed" ? Palette.danger : Palette.muted;
+                    }
+                }
+                if root.state == "running" || root.state == "starting": ActionButton {
+                    text: "Stop";
+                    enabled: root.state == "running";
+                    clicked => {
+                        root.stop-server();
+                    }
+                }
+                if root.state == "stopped" || root.state == "failed": ActionButton {
+                    text: "Start";
+                    primary: true;
+                    clicked => {
+                        root.start-server();
+                    }
+                }
+            }
+
+            if root.state == "running" && root.owner-link != "": Card {
+                title: "STEP 1 · BECOME THE OWNER";
+                Muted {
+                    text: "Open this one-time link in the Campfire app and create your account. It stops working once used.";
+                }
+                LinkBox {
+                    link: root.owner-link;
+                    qr: root.owner-qr;
+                }
+            }
+
+            if root.state == "running": Card {
+                title: "INVITE FRIENDS";
+                if root.invite-link == "": Muted {
+                    text: "Each link works for 10 people over 7 days.";
+                }
+                if root.invite-link != "": LinkBox {
+                    link: root.invite-link;
+                    qr: root.invite-qr;
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    ActionButton {
+                        text: root.invite-link == "" ? "Create invite link" : "Create another";
+                        primary: root.invite-link == "";
+                        clicked => {
+                            root.new-invite();
+                        }
+                    }
+                }
+            }
+
+            if root.state == "running": Card {
+                title: "PEOPLE";
+                Text {
+                    text: root.people;
+                    color: Palette.text;
+                }
+                if root.online-names != "": Muted {
+                    text: root.online-names;
+                }
+            }
+
+            if root.state == "running": Card {
+                title: "NETWORK";
+                Text {
+                    text: (root.port-ok ? "✓ " : "⚠ ") + root.port-summary;
+                    color: root.port-ok ? Palette.online : Palette.accent;
+                    wrap: word-wrap;
+                }
+                Muted {
+                    text: root.port-advice;
+                }
+                Divider { }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Muted {
+                        text: "This computer";
+                        width: 130px;
+                    }
+                    Text {
+                        text: root.local-address;
+                        color: Palette.text;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Muted {
+                        text: "Router reports";
+                        width: 130px;
+                    }
+                    Text {
+                        text: root.public-address;
+                        color: Palette.text;
+                    }
+                }
+                Muted {
+                    text: "Address used in invite links (leave empty to detect):";
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        placeholder-text: "e.g. 203.0.113.5 or myhome.example.net";
+                        text <=> root.advertise-override;
+                        accepted => {
+                            root.set-advertise(root.advertise-override);
+                        }
+                    }
+                    ActionButton {
+                        text: "Use";
+                        clicked => {
+                            root.set-advertise(root.advertise-override);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.notice != "": Rectangle {
+        y: root.height - self.height - 24px;
+        x: (root.width - self.width) / 2;
+        width: min(notice-text.preferred-width + 32px, root.width - 32px);
+        height: notice-text.preferred-height + 20px;
+        border-radius: 8px;
+        background: Palette.raised;
+        notice-text := Text {
+            x: 16px;
+            width: parent.width - 32px;
+            text: root.notice;
+            color: Palette.text;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+    }
+}

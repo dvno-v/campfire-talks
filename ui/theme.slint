@@ -1,0 +1,76 @@
+// Colours and controls shared by the chat app and the server manager.
+
+export global Palette {
+    out property <color> bg: #15110e;
+    out property <color> panel: #1c1713;
+    out property <color> rail: #100d0a;
+    out property <color> raised: #2a231d;
+    out property <color> hover: #231d18;
+    out property <color> border: #30271f;
+    out property <color> text: #efe6dc;
+    out property <color> muted: #a3968a;
+    out property <color> faint: #6f655b;
+    out property <color> accent: #f08a3c;
+    out property <color> accent-text: #1a120b;
+    out property <color> danger: #e5675a;
+    out property <color> online: #7cc47f;
+}
+
+export component Divider inherits Rectangle {
+    height: 1px;
+    background: Palette.border;
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 40px;
+    preferred-width: label.preferred-width + 32px;
+    min-width: self.preferred-width;
+    border-radius: 8px;
+    background: !root.enabled ? Palette.raised.with-alpha(0.5)
+        : root.primary ? (touch.pressed ? Palette.accent.darker(0.15) : touch.has-hover ? Palette.accent.brighter(0.08) : Palette.accent)
+        : (touch.pressed ? Palette.hover : touch.has-hover ? Palette.raised.brighter(0.15) : Palette.raised);
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    label := Text {
+        text: root.text;
+        color: !root.enabled ? Palette.faint : root.primary ? Palette.accent-text : Palette.text;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> tooltip;
+    callback clicked;
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    background: touch.has-hover ? Palette.raised : transparent;
+    accessible-role: button;
+    accessible-label: root.tooltip;
+    Text {
+        text: root.icon;
+        color: touch.has-hover ? Palette.text : Palette.muted;
+        font-size: 17px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
