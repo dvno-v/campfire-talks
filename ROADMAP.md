@@ -1,135 +1,111 @@
 # Campfire roadmap
 
-Campfire is being built for a small, trusted, self-hosted friend group. Privacy,
-operator clarity, and recoverability take priority over growth features.
+Campfire is for a small, trusted group of friends who want their own chat
+server without becoming system administrators. Privacy, easy hosting, and
+recoverability come before growth features.
 
 ## Product principles
 
-1. No advertising, analytics, behavioral telemetry, public discovery, or remote
-   assets.
-2. Collect only data required to deliver a user-requested feature.
-3. Default to invite-only communities and least privilege.
-4. Make retention, backups, and administrator visibility explicit.
-5. Prefer a boring, operable single-host deployment before distributed scale.
-6. Treat voice/screen sharing and end-to-end encryption as security projects,
-   not UI checkboxes.
+1. No advertising, analytics, behavioural telemetry, public discovery, or
+   third-party services in the path between friends.
+2. Collect only data required to deliver a feature someone asked for.
+3. Invite-only and least privilege by default.
+4. Hosting must be easy enough for someone who is not an administrator: one
+   binary, one port, no domain name, and eventually no terminal at all.
+5. Make retention, backups, and what the owner can see explicit.
+6. Treat voice, screen sharing, and encryption as security projects, not UI
+   checkboxes.
 
-## Milestone 1 — Private text community
+## Why the rewrite
 
-Status: complete
+The first Campfire was a Python web app behind Caddy and LiveKit. It worked,
+but hosting it took two domain names, five open ports, Docker, and an 870-line
+runbook. The rewrite replaces it with native Rust apps talking to a
+single-binary server over QUIC. Nothing is carried over from the old version;
+its code remains in git history (`94b5155`) as a reference when porting
+features.
 
-- [x] Accounts, hardened sessions, and rate-limited login
-- [x] WebAuthn passkeys with password-confirmed credential management
-- [x] Invite-only onboarding with expiring hashed codes
-- [x] Communities, owner-managed channels, and membership authorization
-- [x] Persistent text chat and authorized live delivery
-- [x] Authorized PNG/JPEG/GIF/WebP sharing with bounded private storage
-- [x] Member list with owner indicators
-- [x] Online presence
-- [x] Message edit/delete with clear ownership rules
-- [x] Owner invite list and immediate invite revocation
-- [x] Unread markers and basic notification preferences
+Platforms: desktop (Linux, Windows, macOS) and Android. iOS is out of scope
+unless someone needs it.
 
-Exit criteria: two browser profiles can safely join, chat, and share images;
-users cannot read another community’s content by changing identifiers; restart
-does not lose data; all persistent data is documented.
-
-## Milestone 2 — Community control and data lifecycle
+## Milestone 1 — Server core
 
 Status: complete
 
-- [x] Roles: owner, administrator, moderator, member
-- [x] Kick/ban with role hierarchy and invite re-entry prevention
-- [x] Channel permissions, slow mode, and upload controls *(contribution
-      rules; per-channel read restrictions are deferred to a later milestone)*
-- [x] Account password change, active-session list, and remote session revocation
-- [x] Per-community message and attachment retention settings
-- [x] User account deletion and self-service data export *(export is
-      self-service rather than operator-assisted; no operator step is needed)*
-- [x] Attachment deletion when its message is removed *(delivered with message
-  deletion in Milestone 1)*
-- [x] Storage quota and visible disk-usage reporting
+- [x] QUIC on one UDP port; TLS 1.3 with post-quantum key exchange
+- [x] Self-signed server identity pinned by invite links; no domain or CA
+- [x] One-time owner invite on a fresh server
+- [x] Accounts with Argon2id, digest-only session tokens, login rate limit
+- [x] Expiring, limited-use invites stored only as digests
+- [x] Channels, messages, paged history, live events
+- [x] Logout that ends the session on every device
+- [x] Expired sessions, spent invites, and rate-limit entries are deleted
+- [x] Headless `campfire-server` binary
+- [x] End-to-end tests over real QUIC connections
 
-Exit criteria: a community owner can manage abuse and retention without editing
-SQLite manually, and deletion behavior is covered by integration tests.
+## Milestone 2 — Chat app
 
-## Milestone 3 — Reproducible self-hosting
+Status: next
 
-Status: complete
+- [ ] Slint app for desktop and Android from one codebase
+- [ ] Join with an invite link, log in, stay logged in with a saved session
+- [ ] Server list, channel list, message view with history paging, composer
+- [ ] Reconnect automatically and resync after a dropped connection
+- [ ] Android APK built in CI
 
-- [x] Versioned database migrations and transactional encrypted backup/restore commands
-- [x] Docker image and isolated, resource-bounded Compose deployment
-- [x] HTTPS reverse-proxy example with metadata-minimized logs
-- [x] Bounded production ASGI HTTP layer with proxy/request timeouts
-- [x] Health/readiness endpoints and storage-capacity warnings
-- [x] Configuration validation that fails closed for unsafe public deployments
-- [x] Signed releases, dependency scanning, and a vulnerability-reporting policy
+## Milestone 3 — Server manager
 
-SQLite remains the preferred small-instance database. PostgreSQL is considered
-only when operational needs justify it.
+Status: planned
 
-Exit criteria: a new operator can deploy, upgrade, back up, restore, and roll
-back from the documentation without losing messages or files.
+- [ ] Desktop app that runs the server in-process: "host on this PC"
+- [ ] Automatic router port forwarding (UPnP / NAT-PMP), with a plain
+      explanation when the connection is behind carrier-grade NAT
+- [ ] Invite links with QR codes for phones
+- [ ] Start/stop, tray icon, start on login
+- [ ] Who is online, storage used, logs
+- [ ] One-click and scheduled encrypted backups, and restore
 
-## Milestone 4 — Voice and screen sharing
+## Milestone 4 — Community features
 
-Status: implemented; deployment field verification required
+Status: planned. These existed in the old version and need porting.
 
-- [x] Self-hosted LiveKit proof of concept and documented firewall/TURN requirements
-- [x] Voice channels with device selection, mute/deafen, and connection indicators
-- [x] User-initiated screen/window/tab sharing with an always-visible stop control
-  that ends video and audio together
-- [x] Optional capture of shared-application audio, published as a track separate
-  from the microphone, with capture-side processing disabled
-- [x] Media quality controls suitable for home upload bandwidth
-- [x] E2EE for media with an explicit room-key distribution design
-- [x] No recording, transcription, or media telemetry by default
+- [ ] Roles: owner, admin, moderator, member; kick and ban
+- [ ] Message edit and delete
+- [ ] Image sharing with metadata stripping and a storage ceiling
+- [ ] Unread markers and notification preferences
+- [ ] Per-channel posting rules and slow mode
+- [ ] Retention windows for messages and images
+- [ ] Password change, session list, and remote session revocation
+- [ ] Account export and deletion
+- [ ] Invite list and revocation
 
-Shared-application audio depends on the browser and operating system, not on
-Campfire. Full desktop audio is available on Chromium-based browsers on
-Windows; other platforms are limited to tab audio or no audio at all, and
-Firefox and Safari cannot capture it. The client advertises what the current
-browser supports rather than failing silently, and a share with no audio track
-remains a valid share.
+## Milestone 5 — Voice and screen sharing
 
-The upload ceiling is the server's, not the sharer's. A self-hosted SFU on a
-home connection sends one copy of the stream per viewer, so the constraint is
-viewers multiplied by bitrate. Screen share is therefore capped by default at
-1080p30, simulcast is enabled so constrained viewers receive a lower layer, and
-voice channels have a documented participant limit.
+Status: planned
 
-Exit criteria: a small group can sustain voice and one screen share through both
-direct UDP and TURN fallback within a measured upstream budget, a share with
-audio survives the same path on a supported browser, and the documented
-encryption claims are verified.
+- [ ] Voice channels carried over the same QUIC connection, no separate media
+      server
+- [ ] Opus audio with echo cancellation and noise suppression on desktop and
+      Android
+- [ ] Screen sharing from desktop; watching shares on desktop and Android
+- [ ] End-to-end encrypted media with a written key-distribution design
+- [ ] Measured bandwidth budget for a home upload connection
 
-The implementation and reproducible static checks are complete. The direct-UDP,
-forced-TURN, browser-audio, and WAN-budget measurements are necessarily
-deployment-specific and remain an operator acceptance step; the exact procedure
-and evidence to record are in [docs/MEDIA.md](docs/MEDIA.md).
+## Milestone 6 — Hosting anywhere and releases
 
-## Milestone 5 — Friend-group polish
+Status: planned
 
-Status: in progress
+- [ ] Server manager installs and manages a server on a VPS over SSH
+- [ ] Signed release builds: desktop apps, Android APK, server binaries
 
-- [x] Paged channel history, so a conversation past one page stays readable
-- [x] Campfire's own question and confirmation dialogs, replacing every
-      `window.prompt`/`confirm`/`alert`. A browser may suppress those, and an
-      invite code is shown exactly once
-- [x] Author grouping, day dividers, and a view that stays where it is being
-      read instead of following every arrival
-- [x] Keyboard focus states and `prefers-reduced-motion` throughout
-- [x] A live region on the message list, so an arriving message is announced
-- [ ] Direct messages and small group chats
-- [ ] Emoji reactions, replies, search, and spoiler markup
-- [ ] Optional push notifications with an honest third-party metadata warning
-- [ ] Installable PWA — needs a service worker, and therefore a decision about
-      what may be cached and how an upgrade invalidates it
-- [ ] A full screen-reader pass over the dialogs, member list, and voice dock
-- [ ] Import/export format with no dependency on Campfire infrastructure
+## Later
+
+- Direct messages and small group chats
+- Reactions, replies, search, spoiler markup
 
 ## Security gate for every feature
 
 Before a feature is marked complete, document its stored data, authorization
-rules, size/rate limits, deletion path, backup effect, hostile-input handling,
-and tests. Any cryptographic claim needs a written protocol and external review.
+rules, size and rate limits, deletion path, backup effect, hostile-input
+handling, and tests. Any cryptographic claim needs a written protocol and
+external review.
