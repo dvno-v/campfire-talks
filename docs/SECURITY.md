@@ -29,8 +29,11 @@ end-to-end encrypted. A compromised server, app, or device can read them.
 - The server's certificate is self-signed. Apps accept only the certificate
   whose SHA-256 fingerprint matches the invite link, refuse chains with
   intermediates, and still verify the handshake signature.
-- The private key and certificate are created with mode 0600 inside a data
-  directory set to 0700.
+- On Linux and macOS, the private key and certificate are created with mode
+  0600 inside a data directory set to 0700. Windows has no such modes; there
+  they get the permissions of the folder they are in. Each file is written
+  in full before it takes its name, and the certificate last, so a crash on
+  first start can't leave a half-made identity.
 
 ### Accounts and sessions
 

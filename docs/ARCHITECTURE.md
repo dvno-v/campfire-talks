@@ -145,6 +145,9 @@ data directory (0700)
 └── server-key.der  (0600)
 ```
 
+The modes apply on Linux and macOS; on Windows the files get the
+permissions of the folder they are in.
+
 A housekeeping task runs every minute: it deletes expired sessions and spent or
 expired invites, and forgets rate-limited addresses whose window has passed.
 
