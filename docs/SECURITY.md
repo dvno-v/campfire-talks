@@ -262,12 +262,14 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   app.
 - Image decoding uses the `image` and `gif` crates. A flaw in a decoder could
   affect the server, which is why decoding is limited as above.
-- Release APKs are signed with the project's key. APKs from CI runs fall back
-  to a throwaway key when the repository has no key configured, and such a
-  build cannot prove it came from the same place as the last one.
-- The Android signing key is a GitHub Actions secret. It is available to the
-  APK build, including the build scripts of every dependency, so it is only as
-  safe as the GitHub account and those dependencies.
+- Release APKs are signed with the project's key. APKs from ordinary CI runs
+  are signed with a key made for that run alone, so they can't install as an
+  update to a release, and can't prove they came from the same place as the
+  last one.
+- The Android signing key is a GitHub Actions secret that only the release
+  workflow uses. It is available to that APK build, including the build
+  scripts of every dependency, so it is only as safe as the GitHub account and
+  those dependencies.
 - Windows and macOS builds are not signed with a Microsoft or Apple
   certificate. Their origin can be checked with `gh attestation verify`, but
   both systems may warn before running them.

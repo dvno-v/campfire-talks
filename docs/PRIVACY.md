@@ -34,8 +34,10 @@ and the GIFs it added. Messages someone else wrote in reply to you stay.
 
 ## Held only in memory
 
-- IP addresses of recent login attempts, for the rate limit: forgotten within
-  about a minute.
+- IP addresses (IPv6 by their /64 block) of recent logins, sign-ups, and
+  reconnections, for the rate limits: forgotten within about a minute.
+- How many times each account's password was checked in the last ten minutes
+  (changing the password or deleting the account), for that rate limit.
 - Which connection belongs to which account: gone when the connection closes.
 - Who is online right now, which every member of the server can see: updated
   as people connect and disconnect, never written down.
