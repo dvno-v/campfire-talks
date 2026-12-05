@@ -278,12 +278,22 @@ fn run(
     let captured: Queue = Arc::default();
     let playback: Queue = Arc::default();
     let mut problems = Vec::new();
-    let input = open_input(&captured)
-        .map_err(|error| problems.push(error))
-        .ok();
-    let output = open_output(&playback)
-        .map_err(|error| problems.push(error))
-        .ok();
+    // For trying the app out without touching the real microphone.
+    let devices = std::env::var_os("CAMPFIRE_CALL_NO_DEVICES").is_none();
+    let input = devices
+        .then(|| {
+            open_input(&captured)
+                .map_err(|error| problems.push(error))
+                .ok()
+        })
+        .flatten();
+    let output = devices
+        .then(|| {
+            open_output(&playback)
+                .map_err(|error| problems.push(error))
+                .ok()
+        })
+        .flatten();
     if !problems.is_empty() {
         *lock(&problem) = Some(problems.join(" "));
     }

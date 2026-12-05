@@ -144,6 +144,29 @@ fn reacted_by(names: &[String], emoji: &str) -> String {
 }
 
 impl Controller {
+    /// Put the newest picture of the watched screen on show.
+    pub fn show_screen(&mut self) {
+        let Some(picture) = self.call.as_mut().and_then(|call| call.picture()) else {
+            return;
+        };
+        let ui = self.ui();
+        let state = ui.global::<AppState>();
+        match picture {
+            Some(picture) => {
+                let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                    picture.as_raw(),
+                    picture.width(),
+                    picture.height(),
+                );
+                state.set_screen_picture(slint::Image::from_rgba8(pixels));
+                state.set_screen_waiting(false);
+            }
+            None => {
+                state.set_screen_waiting(self.call.as_ref().is_some_and(|c| c.watched.is_some()))
+            }
+        }
+    }
+
     pub fn render(&mut self) {
         let ui = self.ui();
         let state = ui.global::<AppState>();
@@ -217,6 +240,11 @@ impl Controller {
                     let me = mine.is_some_and(|call| call.slot == p.slot);
                     CallPerson {
                         slot: i32::from(p.slot),
+                        sharing: if me {
+                            my_call.is_some_and(|c| c.sharing)
+                        } else {
+                            p.sharing_screen
+                        },
                         initials: text::initials(&name).into(),
                         tone: text::tone(&name),
                         name: name.into(),
@@ -408,6 +436,23 @@ impl Controller {
             })
             .unwrap_or_default();
         state.set_call_place(place.into());
+        state.set_can_share_screen(cfg!(not(target_os = "android")));
+        state.set_call_sharing(any_call.is_some_and(|c| c.sharing));
+        state.set_share_starting(any_call.is_some_and(|c| c.share_starting));
+        let watched = any_call.and_then(|call| {
+            let slot = call.watched?;
+            let user = call.participants.iter().find(|p| p.slot == slot)?.user;
+            let snapshot = self.server(call.key)?.snapshot.as_ref()?;
+            Some(
+                snapshot
+                    .members
+                    .iter()
+                    .find(|m| m.id == user)
+                    .map_or_else(|| "Someone".to_string(), |m| m.username.clone()),
+            )
+        });
+        state.set_watching_screen(watched.is_some());
+        state.set_watching_name(watched.unwrap_or_default().into());
         replace(
             &self.models.directs,
             directs.into_iter().map(|(_, item)| item).collect(),

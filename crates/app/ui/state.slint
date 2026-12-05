@@ -20,6 +20,7 @@ export struct CallPerson {
     speaking: bool,
     muted: bool,
     deafened: bool,
+    sharing: bool,
     me: bool,
 }
 
@@ -244,6 +245,17 @@ export global AppState {
     callback leave-call();
     callback toggle-call-mute();
     callback toggle-call-deafen();
+    // Screens.
+    in property <bool> can-share-screen;
+    in property <bool> call-sharing;
+    in property <bool> share-starting;
+    in property <bool> watching-screen;
+    in property <string> watching-name;
+    in property <image> screen-picture;
+    in property <bool> screen-waiting;
+    callback toggle-share-screen();
+    callback watch-screen(int);
+    callback stop-watching();
 
     // ----- The open conversation -----
     in property <int> channel-id;

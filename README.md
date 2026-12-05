@@ -198,8 +198,10 @@ cargo fmt --all
 | `crates/host` | Campfire Host, the desktop server manager |
 | `ui/` | The design system shared by both apps: colours, the Inter font, Lucide icons, controls |
 
-On Linux the apps need the fontconfig and ALSA development packages to build
-(`libfontconfig-dev` and `libasound2-dev` on Debian and Ubuntu). Building the
+On Linux the chat app needs a few development packages to build: fontconfig
+and ALSA, plus PipeWire, libclang, GBM, XCB, and Wayland for screen sharing
+(`libfontconfig-dev libasound2-dev libpipewire-0.3-dev libclang-dev
+libgbm-dev libxcb1-dev libwayland-dev` on Debian and Ubuntu). Building the
 Android APK needs the Android SDK and NDK, a JDK, and `cargo install
 cargo-apk2`; see the `android` job in `.github/workflows/rust.yml`.
 

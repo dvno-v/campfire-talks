@@ -44,6 +44,14 @@ pub fn wire(ui: &AppWindow) {
 
     state.on_join_call(|channel| with(|c| c.join_call(i64::from(channel))));
     state.on_leave_call(|| with(Controller::leave_call));
+    state.on_toggle_share_screen(|| {
+        with(|c| {
+            c.toggle_share_screen();
+            c.render();
+        })
+    });
+    state.on_watch_screen(|slot| with(|c| c.watch_screen(u16::try_from(slot).ok())));
+    state.on_stop_watching(|| with(|c| c.watch_screen(None)));
     state.on_toggle_call_mute(|| {
         with(|c| {
             if let Some(call) = c.call.as_mut() {
@@ -283,6 +291,32 @@ pub fn preview(c: &mut Controller, what: &str) {
             }
         }
         "menu" => c.overlay("server-menu"),
+        // call:NAME joins the call there; watch:NAME also watches whoever
+        // shares. Set CAMPFIRE_CALL_NO_DEVICES to leave the microphone alone.
+        "call" | "watch" => {
+            let found = c
+                .current()
+                .and_then(|s| s.snapshot.as_ref())
+                .and_then(|s| s.channels.iter().find(|ch| ch.name == argument))
+                .map(|ch| ch.id);
+            if let Some(channel) = found {
+                c.select_channel(channel);
+                c.join_call(channel);
+            }
+            if view == "watch" {
+                slint::Timer::single_shot(std::time::Duration::from_millis(1500), || {
+                    with(|c| {
+                        let sharer = c.call.as_ref().and_then(|call| {
+                            call.participants
+                                .iter()
+                                .find(|p| p.sharing_screen && p.slot != call.slot)
+                                .map(|p| p.slot)
+                        });
+                        c.watch_screen(sharer);
+                    })
+                });
+            }
+        }
         "open" => {
             let found = c
                 .current()

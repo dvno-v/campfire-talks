@@ -1,6 +1,21 @@
 import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton } from "theme.slint";
 import { AppState, CallPerson } from "state.slint";
 
+// A small red "LIVE" tag for someone sharing their screen.
+export component LiveTag inherits Rectangle {
+    height: 18px;
+    width: live.preferred-width + 10px;
+    border-radius: 4px;
+    background: Palette.danger;
+    live := Text {
+        text: "LIVE";
+        color: #ffffff;
+        font-size: 10px;
+        font-weight: 800;
+        letter-spacing: 0.5px;
+    }
+}
+
 component CallTile inherits Rectangle {
     in property <CallPerson> person;
     height: 168px;
@@ -37,6 +52,29 @@ component CallTile inherits Rectangle {
                 tint: Palette.danger;
             }
         }
+        if root.person.sharing && root.person.me: Text {
+            text: "Sharing your screen";
+            color: Palette.muted;
+            font-size: Type.small;
+            horizontal-alignment: center;
+        }
+        if root.person.sharing && !root.person.me && AppState.channel-in-call: HorizontalLayout {
+            alignment: center;
+            ActionButton {
+                text: "Watch screen";
+                kind: "primary";
+                small: true;
+                has-icon: true;
+                icon: Icons.screen-share;
+                clicked => {
+                    AppState.watch-screen(root.person.slot);
+                }
+            }
+        }
+    }
+    if root.person.sharing: LiveTag {
+        x: 12px;
+        y: 12px;
     }
 }
 
@@ -62,6 +100,16 @@ export component CallControls inherits HorizontalLayout {
         active: AppState.call-muted;
         clicked => {
             AppState.toggle-call-mute();
+        }
+    }
+    if AppState.channel-in-call && AppState.can-share-screen: IconButton {
+        size: 44px;
+        icon-size: 20px;
+        icon: Icons.screen-share;
+        tooltip: AppState.call-sharing ? "Stop sharing your screen" : AppState.share-starting ? "Starting…" : "Share your screen";
+        active: AppState.call-sharing;
+        clicked => {
+            AppState.toggle-share-screen();
         }
     }
     if AppState.channel-in-call: IconButton {
@@ -188,6 +236,12 @@ export component CallStrip inherits Rectangle {
             y: (parent.height - self.height) / 2;
             width: 34px;
             height: 34px;
+            if person.sharing && !person.me && AppState.channel-in-call: TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    AppState.watch-screen(person.slot);
+                }
+            }
             border-radius: 17px;
             border-width: person.speaking ? 2px : 0px;
             border-color: Palette.online;
@@ -207,5 +261,78 @@ export component CallStrip inherits Rectangle {
             horizontal-stretch: 1;
         }
         CallControls { }
+    }
+}
+
+// Someone's shared screen, filling the window.
+export component ScreenViewer inherits Rectangle {
+    in property <bool> narrow;
+    background: #0b0908;
+    // Swallow clicks so nothing behind reacts.
+    TouchArea { }
+    VerticalLayout {
+        HorizontalLayout {
+            height: 52px;
+            padding-left: 16px;
+            padding-right: 12px;
+            spacing: 10px;
+            LiveTag {
+                y: (parent.height - self.height) / 2;
+            }
+            Text {
+                text: AppState.watching-name + "'s screen";
+                color: #ffffff;
+                font-weight: 700;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                icon: AppState.call-muted ? Icons.mic-off : Icons.mic;
+                tooltip: AppState.call-muted ? "Unmute" : "Mute";
+                active: AppState.call-muted;
+                clicked => {
+                    AppState.toggle-call-mute();
+                }
+            }
+            ActionButton {
+                y: (parent.height - self.height) / 2;
+                text: root.narrow ? "Close" : "Stop watching";
+                has-icon: true;
+                icon: Icons.close;
+                clicked => {
+                    AppState.stop-watching();
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            Image {
+                x: 8px;
+                y: 0px;
+                width: parent.width - 16px;
+                height: parent.height - 8px;
+                source: AppState.screen-picture;
+                image-fit: contain;
+                image-rendering: smooth;
+            }
+            if AppState.screen-waiting: VerticalLayout {
+                alignment: center;
+                spacing: 8px;
+                Text {
+                    text: "Connecting to " + AppState.watching-name + "'s screen…";
+                    color: #ffffff;
+                    font-size: Type.title;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "The picture appears in a moment.";
+                    color: #ffffffa0;
+                    horizontal-alignment: center;
+                }
+            }
+        }
     }
 }

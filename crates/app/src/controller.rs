@@ -379,11 +379,12 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
     // Speaking indicators move while in a call.
     controller
         .call_timer
-        .start(TimerMode::Repeated, Duration::from_millis(150), || {
+        .start(TimerMode::Repeated, Duration::from_millis(100), || {
             CONTROLLER.with(|cell| {
                 if let Some(controller) = cell.borrow_mut().as_mut()
                     && controller.call.is_some()
                 {
+                    controller.show_screen();
                     controller.render();
                 }
             });
@@ -654,7 +655,13 @@ impl Controller {
         let Some(client) = server.client.clone() else {
             return;
         };
-        if !server.loading.insert(channel) {
+        // Voice channels have a call, not messages.
+        let voice = server.snapshot.as_ref().is_some_and(|s| {
+            s.channels
+                .iter()
+                .any(|c| c.id == channel && c.kind == ChannelKind::Voice)
+        });
+        if voice || !server.loading.insert(channel) {
             return;
         }
         // Create the entry now so live messages arriving meanwhile are kept.

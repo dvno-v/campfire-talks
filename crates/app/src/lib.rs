@@ -4,6 +4,8 @@
 mod actions;
 mod android;
 mod call;
+#[cfg(not(target_os = "android"))]
+mod capture;
 mod controller;
 mod emoji;
 #[cfg(not(target_os = "android"))]

@@ -1,13 +1,18 @@
 //! Being in a call: joining, handing out and rotating media keys, mute and
-//! deafen, and leaving. The audio itself runs in `campfire_voice::Engine`.
+//! deafen, sharing and watching screens, and leaving. The audio runs in
+//! `campfire_voice::engine`, screens in `campfire_voice::share`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, Mutex, mpsc};
 
 use campfire_client::Client;
-use campfire_client::proto::{ChannelId, SealedKey, VoiceParticipant};
+use campfire_client::proto::{ChannelId, SealedKey, VoiceParticipant, media};
 use campfire_voice::crypto::{self, CallIdentity, MediaKey, Route};
 use campfire_voice::engine::{Control, Engine};
+use campfire_voice::share::{ShareControl, WatchControl, Watching};
+use image::RgbaImage;
+use slint::ComponentHandle;
 
 use crate::controller::Controller;
 use crate::worker::{ServerKey, describe};
@@ -26,6 +31,19 @@ pub struct Call {
     shared: HashMap<u16, [u8; 32]>,
     pub muted: bool,
     pub deafened: bool,
+    // Screens.
+    watching: Watching,
+    /// Whose screen is being watched.
+    pub watched: Option<u16>,
+    picture_seen: u64,
+    /// Numbers screen datagrams across shares, so none repeats under a key.
+    video_sequence: Arc<AtomicU32>,
+    /// Where keyframe requests go while sharing.
+    share_controls: Arc<Mutex<Option<mpsc::Sender<ShareControl>>>>,
+    #[cfg(not(target_os = "android"))]
+    share: Option<(campfire_voice::share::Sharing, crate::capture::Capture)>,
+    pub sharing: bool,
+    pub share_starting: bool,
 }
 
 impl Call {
@@ -93,14 +111,79 @@ impl Call {
         if !departed.is_empty() {
             for slot in &departed {
                 self.engine.control(Control::Forget(*slot));
+                self.watching.control(WatchControl::Forget(*slot));
             }
             if let Ok(next) = self.media_key.next() {
                 self.media_key = next.clone();
-                self.engine.control(Control::SetKey(next));
+                self.engine.control(Control::SetKey(next.clone()));
+                if let Some(share) = lock(&self.share_controls).as_ref() {
+                    let _ = share.send(ShareControl::SetKey(next));
+                }
                 self.shared.clear();
             }
         }
+        // Stop watching a screen that's no longer shared.
+        if let Some(watched) = self.watched
+            && !self
+                .participants
+                .iter()
+                .any(|p| p.slot == watched && p.sharing_screen)
+        {
+            self.watch(None);
+        }
         self.share();
+    }
+
+    /// Watch the screen shared from `slot`, or stop.
+    pub fn watch(&mut self, slot: Option<u16>) {
+        if self.watched == slot {
+            return;
+        }
+        self.watched = slot;
+        self.watching.control(WatchControl::Watch(slot));
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            let _ = client.watch_screen(slot).await;
+        });
+    }
+
+    /// The watched screen's newest picture, when it changed: `Some(None)`
+    /// means nothing has arrived yet.
+    pub fn picture(&mut self) -> Option<Option<RgbaImage>> {
+        let (number, picture) = self.watching.picture_since(self.picture_seen)?;
+        self.picture_seen = number;
+        Some(picture)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn start_sharing(&mut self, capture: crate::capture::Capture) {
+        use campfire_voice::share::{Sharer, Sharing};
+        let sharer = Sharer::new(
+            self.channel,
+            self.slot,
+            self.media_key.clone(),
+            self.video_sequence.clone(),
+        );
+        let client = self.client.clone();
+        let sharing = Sharing::start(sharer, capture.frames(), move |datagram| {
+            let _ = client.send_media(datagram);
+        });
+        *lock(&self.share_controls) = Some(sharing.controls());
+        self.share = Some((sharing, capture));
+        self.sharing = true;
+        self.report();
+    }
+
+    pub fn stop_sharing(&mut self) {
+        *lock(&self.share_controls) = None;
+        #[cfg(not(target_os = "android"))]
+        {
+            self.share = None;
+        }
+        if self.sharing {
+            self.sharing = false;
+            self.report();
+        }
     }
 
     /// Someone handed us their media key.
@@ -114,7 +197,8 @@ impl Call {
             to_slot: self.slot,
         };
         if let Ok(key) = self.identity.open(sealed, &sender.public_key, route) {
-            self.engine.control(Control::AddKey(from_slot, key));
+            self.engine.control(Control::AddKey(from_slot, key.clone()));
+            self.watching.control(WatchControl::AddKey(from_slot, key));
         }
     }
 
@@ -136,9 +220,10 @@ impl Call {
     }
 
     fn report(&self) {
-        let (client, muted, deafened) = (self.client.clone(), self.muted, self.deafened);
+        let (client, muted, deafened, sharing) =
+            (self.client.clone(), self.muted, self.deafened, self.sharing);
         self.runtime.spawn(async move {
-            let _ = client.call_state(muted, deafened, false).await;
+            let _ = client.call_state(muted, deafened, sharing).await;
         });
     }
 
@@ -149,6 +234,12 @@ impl Call {
         });
         // Dropping the engine stops the audio.
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Controller {
@@ -211,12 +302,36 @@ impl Controller {
             // Late or dropped audio is better than queued audio.
             let _ = sender.send_media(datagram);
         });
-        // Forward what the server passes on to the audio thread.
-        let controls = engine.controls();
-        let mut media = client.media();
+        let asker = client.clone();
+        let watching = Watching::start(channel, move |request| {
+            let _ = asker.send_media(request);
+        });
+        let share_controls: Arc<Mutex<Option<mpsc::Sender<ShareControl>>>> = Arc::default();
+        // Sort what the server passes on: sound to the audio thread,
+        // screens to the watcher, requests for a whole picture to the share.
+        let (audio, video, share) = (
+            engine.controls(),
+            watching.controls(),
+            share_controls.clone(),
+        );
+        let receiver = client.clone();
         self.runtime.spawn(async move {
+            // Made here: it needs the runtime, which the interface thread lacks.
+            let mut media = receiver.media();
             while let Some(datagram) = media.recv().await {
-                if controls.send(Control::Datagram(datagram.to_vec())).is_err() {
+                let gone = match datagram.get(1).copied() {
+                    Some(media::VIDEO) => video
+                        .send(WatchControl::Datagram(datagram.to_vec()))
+                        .is_err(),
+                    Some(media::KEYFRAME_REQUEST) => {
+                        if let Some(share) = lock(&share).as_ref() {
+                            let _ = share.send(ShareControl::Refresh);
+                        }
+                        false
+                    }
+                    _ => audio.send(Control::Datagram(datagram.to_vec())).is_err(),
+                };
+                if gone {
                     return;
                 }
             }
@@ -234,6 +349,15 @@ impl Controller {
             shared: HashMap::new(),
             muted: false,
             deafened: false,
+            watching,
+            watched: None,
+            picture_seen: 0,
+            video_sequence: Arc::default(),
+            share_controls,
+            #[cfg(not(target_os = "android"))]
+            share: None,
+            sharing: false,
+            share_starting: false,
         };
         call.update(participants);
         self.call = Some(call);
@@ -241,6 +365,60 @@ impl Controller {
             && let Some(snapshot) = &mut server.snapshot
         {
             snapshot.calls.retain(|(id, _)| *id != channel);
+        }
+    }
+
+    /// Start sharing this computer's screen in the call, or stop.
+    pub fn toggle_share_screen(&mut self) {
+        let Some(call) = self.call.as_mut() else {
+            return;
+        };
+        if call.sharing {
+            call.stop_sharing();
+            return;
+        }
+        if call.share_starting {
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            call.share_starting = true;
+            let (key, channel) = (call.key, call.channel);
+            self.spawn(async move {
+                let started = tokio::task::spawn_blocking(crate::capture::Capture::start).await;
+                move |c: &mut Controller| {
+                    let Some(call) = c
+                        .call
+                        .as_mut()
+                        .filter(|call| call.key == key && call.channel == channel)
+                    else {
+                        return;
+                    };
+                    call.share_starting = false;
+                    match started {
+                        Ok(Ok(capture)) => call.start_sharing(capture),
+                        Ok(Err(crate::capture::Failure::Cancelled)) => {}
+                        Ok(Err(crate::capture::Failure::Problem(problem))) => {
+                            c.notice(format!("Couldn't share your screen: {problem}"));
+                        }
+                        Err(_) => c.notice("Couldn't share your screen."),
+                    }
+                    c.render();
+                }
+            });
+        }
+    }
+
+    pub fn watch_screen(&mut self, slot: Option<u16>) {
+        if let Some(call) = self.call.as_mut() {
+            call.watch(slot);
+            let ui = self.ui();
+            let state = ui.global::<crate::AppState>();
+            state.set_screen_waiting(slot.is_some());
+            if slot.is_none() {
+                state.set_screen_picture(Default::default());
+            }
+            self.render();
         }
     }
 
