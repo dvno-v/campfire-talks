@@ -23,6 +23,14 @@ use crate::crypto::MediaKey;
 const TICK: Duration = Duration::from_millis(5);
 /// How much mixed audio waits for the speaker.
 const PLAYBACK_AHEAD: Duration = Duration::from_millis(60);
+/// Forwarded datagrams waiting for the audio thread, at most: well over a
+/// tick's worth from a full call. More are dropped, since late audio is
+/// useless anyway.
+const MEDIA_QUEUE: usize = 256;
+/// A device silent this long has stopped working, error or not.
+const STALLED: Duration = Duration::from_secs(2);
+/// How often to try opening a device again after it failed.
+const RETRY: Duration = Duration::from_secs(2);
 
 /// Linear resampling, enough for speech.
 pub struct Resampler {
@@ -71,8 +79,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Changes for a running call, applied on its audio thread.
 pub enum Control {
-    /// Media forwarded by the server.
-    Datagram(Vec<u8>),
     /// Encrypt what this device sends under a new key.
     SetKey(MediaKey),
     /// A key someone else sends under.
@@ -95,6 +101,16 @@ pub enum Control {
 pub struct Devices {
     pub microphone: Option<String>,
     pub speaker: Option<String>,
+}
+
+/// How a call starts.
+#[derive(Debug, Clone, Default)]
+pub struct Setup {
+    pub devices: Devices,
+    /// Muted or deafened from the first moment, such as when joining again
+    /// after the connection dropped.
+    pub muted: bool,
+    pub deafened: bool,
 }
 
 /// A device to offer: its id and a name for people.
@@ -147,6 +163,7 @@ fn pick(choice: Option<&str>, input: bool) -> Option<cpal::Device> {
 /// A call's audio, running on its own thread.
 pub struct Engine {
     controls: mpsc::Sender<Control>,
+    datagrams: mpsc::SyncSender<Vec<u8>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     problem: Arc<Mutex<Option<String>>>,
@@ -159,10 +176,11 @@ impl Engine {
         channel: ChannelId,
         slot: u16,
         key: MediaKey,
-        devices: Devices,
+        setup: Setup,
         send: impl Fn(Vec<u8>) + Send + 'static,
     ) -> Self {
         let (controls, receiver) = mpsc::channel();
+        let (datagrams, arriving) = mpsc::sync_channel(MEDIA_QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
         let problem = Arc::new(Mutex::new(None));
         let levels = Arc::new(Mutex::new(Vec::new()));
@@ -173,13 +191,20 @@ impl Engine {
                 .spawn(move || {
                     // The echo canceller must stay on one thread, so the core
                     // is made here.
-                    let core = Core::new(channel, slot, key);
-                    run(core, &devices, receiver, stop, problem, levels, send);
+                    let mut core = Core::new(channel, slot, key);
+                    core.muted = setup.muted || setup.deafened;
+                    core.deafened = setup.deafened;
+                    let queues = Queues {
+                        controls: receiver,
+                        datagrams: arriving,
+                    };
+                    run(core, &setup.devices, queues, stop, problem, levels, send);
                 })
                 .ok()
         };
         Self {
             controls,
+            datagrams,
             stop,
             worker,
             problem,
@@ -191,9 +216,10 @@ impl Engine {
         let _ = self.controls.send(control);
     }
 
-    /// A handle for sending controls from another thread.
-    pub fn controls(&self) -> mpsc::Sender<Control> {
-        self.controls.clone()
+    /// Where forwarded datagrams go. The queue is bounded: send with
+    /// `try_send`, and drop what doesn't fit.
+    pub fn datagrams(&self) -> mpsc::SyncSender<Vec<u8>> {
+        self.datagrams.clone()
     }
 
     /// How loud each slot is right now, 0 to 1.
@@ -217,10 +243,31 @@ impl Drop for Engine {
     }
 }
 
+/// Set when a stream reports that it stopped working.
+type Failed = Arc<AtomicBool>;
+
+/// A stream error callback: note errors that mean the stream stopped, such
+/// as its device being unplugged, so the audio thread can open another.
+fn on_error(what: &'static str, failed: Failed) -> impl FnMut(cpal::Error) + Send + 'static {
+    move |error: cpal::Error| {
+        eprintln!("{what}: {error}");
+        // These leave the stream running.
+        if !matches!(
+            error.kind(),
+            cpal::ErrorKind::Xrun
+                | cpal::ErrorKind::DeviceChanged
+                | cpal::ErrorKind::RealtimeDenied
+        ) {
+            failed.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 fn input_stream<T: SizedSample + Send + 'static>(
     device: &cpal::Device,
     config: StreamConfig,
     queue: Queue,
+    failed: Failed,
     to_f32: fn(T) -> f32,
 ) -> Result<cpal::Stream, cpal::Error> {
     let channels = usize::from(config.channels).max(1);
@@ -236,7 +283,7 @@ fn input_stream<T: SizedSample + Send + 'static>(
             let excess = queue.len().saturating_sub(RATE as usize);
             queue.drain(..excess);
         },
-        |error| eprintln!("microphone: {error}"),
+        on_error("microphone", failed),
         None,
     )
 }
@@ -247,6 +294,7 @@ fn output_stream<T: SizedSample + Send + 'static>(
     device: &cpal::Device,
     config: StreamConfig,
     queue: Queue,
+    failed: Failed,
     from_f32: fn(f32) -> T,
 ) -> Result<cpal::Stream, cpal::Error> {
     let channels = usize::from(config.channels).max(1);
@@ -265,24 +313,29 @@ fn output_stream<T: SizedSample + Send + 'static>(
                 }
             }
         },
-        |error| eprintln!("speaker: {error}"),
+        on_error("speaker", failed),
         None,
     )
 }
 
-fn open_input(queue: &Queue, choice: Option<&str>) -> Result<(cpal::Stream, u32), String> {
+fn open_input(
+    queue: &Queue,
+    failed: &Failed,
+    choice: Option<&str>,
+) -> Result<(cpal::Stream, u32), String> {
     let device = pick(choice, true).ok_or("No microphone found; others can't hear you.")?;
     let supported = device
         .default_input_config()
         .map_err(|error| format!("The microphone can't be used: {error}"))?;
     let rate = supported.sample_rate();
     let config = supported.config();
+    let (queue, failed) = (queue.clone(), failed.clone());
     let stream = match supported.sample_format() {
-        SampleFormat::F32 => input_stream::<f32>(&device, config, queue.clone(), |s| s),
+        SampleFormat::F32 => input_stream::<f32>(&device, config, queue, failed, |s| s),
         SampleFormat::I16 => {
-            input_stream::<i16>(&device, config, queue.clone(), |s| f32::from(s) / 32768.0)
+            input_stream::<i16>(&device, config, queue, failed, |s| f32::from(s) / 32768.0)
         }
-        SampleFormat::U16 => input_stream::<u16>(&device, config, queue.clone(), |s| {
+        SampleFormat::U16 => input_stream::<u16>(&device, config, queue, failed, |s| {
             (f32::from(s) - 32768.0) / 32768.0
         }),
         other => {
@@ -298,7 +351,11 @@ fn open_input(queue: &Queue, choice: Option<&str>) -> Result<(cpal::Stream, u32)
     Ok((stream, rate))
 }
 
-fn open_output(queue: &Queue, choice: Option<&str>) -> Result<(cpal::Stream, u32), String> {
+fn open_output(
+    queue: &Queue,
+    failed: &Failed,
+    choice: Option<&str>,
+) -> Result<(cpal::Stream, u32), String> {
     let device =
         pick(choice, false).ok_or("No speaker or headphones found; you can't hear the others.")?;
     let supported = device
@@ -306,12 +363,13 @@ fn open_output(queue: &Queue, choice: Option<&str>) -> Result<(cpal::Stream, u32
         .map_err(|error| format!("The speaker can't be used: {error}"))?;
     let rate = supported.sample_rate();
     let config = supported.config();
+    let (queue, failed) = (queue.clone(), failed.clone());
     let stream = match supported.sample_format() {
-        SampleFormat::F32 => output_stream::<f32>(&device, config, queue.clone(), |s| s),
-        SampleFormat::I16 => output_stream::<i16>(&device, config, queue.clone(), |s| {
+        SampleFormat::F32 => output_stream::<f32>(&device, config, queue, failed, |s| s),
+        SampleFormat::I16 => output_stream::<i16>(&device, config, queue, failed, |s| {
             (s.clamp(-1.0, 1.0) * 32767.0) as i16
         }),
-        SampleFormat::U16 => output_stream::<u16>(&device, config, queue.clone(), |s| {
+        SampleFormat::U16 => output_stream::<u16>(&device, config, queue, failed, |s| {
             ((s.clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16
         }),
         other => return Err(format!("The speaker's format ({other}) isn't supported.")),
@@ -325,9 +383,10 @@ fn open_output(queue: &Queue, choice: Option<&str>) -> Result<(cpal::Stream, u32
 
 fn apply(core: &mut Core, control: Control) {
     match control {
-        Control::Datagram(datagram) => core.receive(&datagram),
         Control::SetKey(key) => core.set_key(key),
-        Control::AddKey(slot, key) => core.add_key(slot, key),
+        Control::AddKey(slot, key) => {
+            core.add_key(slot, key);
+        }
         Control::Forget(slot) => core.forget(slot),
         Control::Muted(muted) => core.muted = muted,
         Control::Deafened(deafened) => core.deafened = deafened,
@@ -337,10 +396,84 @@ fn apply(core: &mut Core, control: Control) {
     }
 }
 
+struct Queues {
+    controls: mpsc::Receiver<Control>,
+    datagrams: mpsc::Receiver<Vec<u8>>,
+}
+
+/// One direction of sound hardware: the open stream, what's wrong with it,
+/// and when to try again.
+struct Device {
+    stream: Option<(cpal::Stream, u32)>,
+    failed: Failed,
+    problem: Option<String>,
+    retry: Instant,
+    /// When the stream last showed signs of life.
+    working_at: Instant,
+}
+
+impl Device {
+    fn new() -> Self {
+        Self {
+            stream: None,
+            failed: Arc::default(),
+            problem: None,
+            retry: Instant::now(),
+            working_at: Instant::now(),
+        }
+    }
+
+    /// Open the device if it isn't, and it's time to try. Returns its rate
+    /// when it opened just now.
+    fn open(
+        &mut self,
+        opener: impl FnOnce(&Failed) -> Result<(cpal::Stream, u32), String>,
+    ) -> Option<u32> {
+        let now = Instant::now();
+        if self.stream.is_some() || now < self.retry {
+            return None;
+        }
+        self.failed = Arc::default();
+        match opener(&self.failed) {
+            Ok((stream, rate)) => {
+                // Any problem shown stays until sound actually flows.
+                self.stream = Some((stream, rate));
+                self.working_at = now;
+                Some(rate)
+            }
+            Err(problem) => {
+                self.problem = Some(problem);
+                self.retry = now + RETRY;
+                None
+            }
+        }
+    }
+
+    /// The stream is working.
+    fn alive(&mut self) {
+        self.working_at = Instant::now();
+        self.problem = None;
+    }
+
+    /// Close the stream if it reported an error or went quiet, saying so.
+    fn check(&mut self, stopped: &str) {
+        let now = Instant::now();
+        if self.stream.is_some()
+            && (self.failed.load(Ordering::Relaxed)
+                || now.duration_since(self.working_at) > STALLED)
+        {
+            self.stream = None;
+            self.problem = Some(stopped.into());
+            // Give an unplugged device's replacement a moment to appear.
+            self.retry = now + TICK * 20;
+        }
+    }
+}
+
 fn run(
     mut core: Core,
     choice: &Devices,
-    controls: mpsc::Receiver<Control>,
+    queues: Queues,
     stop: Arc<AtomicBool>,
     problem: Arc<Mutex<Option<String>>>,
     levels: Arc<Mutex<Vec<(u16, f32)>>>,
@@ -348,44 +481,69 @@ fn run(
 ) {
     let captured: Queue = Arc::default();
     let playback: Queue = Arc::default();
-    let mut problems = Vec::new();
     // For trying the app out without touching the real microphone.
     let devices = std::env::var_os("CAMPFIRE_CALL_NO_DEVICES").is_none();
-    let input = devices
-        .then(|| {
-            open_input(&captured, choice.microphone.as_deref())
-                .map_err(|error| problems.push(error))
-                .ok()
-        })
-        .flatten();
-    let output = devices
-        .then(|| {
-            open_output(&playback, choice.speaker.as_deref())
-                .map_err(|error| problems.push(error))
-                .ok()
-        })
-        .flatten();
-    if !problems.is_empty() {
-        *lock(&problem) = Some(problems.join(" "));
-    }
-    let mut upsample = input.as_ref().map(|(_, rate)| Resampler::new(*rate, RATE));
-    let out_rate = output.as_ref().map(|(_, rate)| *rate);
-    let mut downsample =
-        out_rate.map(|rate| (Resampler::new(RATE, rate), Resampler::new(RATE, rate)));
-    // Samples of both sides together.
-    let ahead = out_rate.map(|rate| 2 * (f64::from(rate) * PLAYBACK_AHEAD.as_secs_f64()) as usize);
+    let mut input = Device::new();
+    let mut output = Device::new();
+    let mut upsample: Option<Resampler> = None;
+    let mut downsample: Option<(Resampler, Resampler)> = None;
+    // Samples of both sides together waiting for the speaker, at most.
+    let mut ahead = 0;
     let mut pending: Vec<f32> = Vec::with_capacity(STEP * 4);
     // Without a speaker, keep time by the clock instead.
-    let started = Instant::now();
+    let mut started = Instant::now();
     let mut frames_played: u64 = 0;
+    let mut shown: Option<String> = None;
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(TICK);
-        while let Ok(control) = controls.try_recv() {
+        while let Ok(control) = queues.controls.try_recv() {
             apply(&mut core, control);
         }
-        if let Some(upsample) = upsample.as_mut() {
+        while let Ok(datagram) = queues.datagrams.try_recv() {
+            core.receive(&datagram);
+        }
+        if devices {
+            // A device that stops, such as headphones being unplugged, is
+            // closed and opened again: the chosen one if it's back, otherwise
+            // the system's default.
+            input.check("The microphone stopped working, so others can't hear you. Trying again…");
+            output.check(
+                "The speaker or headphones stopped working, so you can't hear the others. \
+                 Trying again…",
+            );
+            if let Some(rate) =
+                input.open(|failed| open_input(&captured, failed, choice.microphone.as_deref()))
+            {
+                lock(&captured).clear();
+                pending.clear();
+                upsample = Some(Resampler::new(rate, RATE));
+            }
+            if let Some(rate) =
+                output.open(|failed| open_output(&playback, failed, choice.speaker.as_deref()))
+            {
+                lock(&playback).clear();
+                downsample = Some((Resampler::new(RATE, rate), Resampler::new(RATE, rate)));
+                ahead = 2 * (f64::from(rate) * PLAYBACK_AHEAD.as_secs_f64()) as usize;
+            }
+            let problems: Vec<&str> = [&input.problem, &output.problem]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let now = (!problems.is_empty()).then(|| problems.join(" "));
+            if now != shown {
+                lock(&problem).clone_from(&now);
+                shown = now;
+            }
+        }
+        if input.stream.is_some()
+            && let Some(upsample) = upsample.as_mut()
+        {
             let raw: Vec<f32> = lock(&captured).drain(..).collect();
+            if !raw.is_empty() {
+                input.alive();
+            }
             pending.extend(upsample.process(&raw));
             while pending.len() >= STEP {
                 let frame: Vec<f32> = pending.drain(..STEP).collect();
@@ -394,8 +552,12 @@ fn run(
                 }
             }
         }
-        match (downsample.as_mut(), ahead) {
-            (Some((left, right)), Some(ahead)) => {
+        match (output.stream.is_some(), downsample.as_mut()) {
+            (true, Some((left, right))) => {
+                if lock(&playback).len() < ahead {
+                    // The speaker took what it had: it's working.
+                    output.alive();
+                }
                 while lock(&playback).len() < ahead {
                     let mixed = core.playout_stereo();
                     let (l, r): (Vec<f32>, Vec<f32>) = mixed
@@ -408,6 +570,8 @@ fn run(
                     let (l, r) = (left.process(&l), right.process(&r));
                     lock(&playback).extend(l.into_iter().zip(r).flat_map(|(l, r)| [l, r]));
                 }
+                started = Instant::now();
+                frames_played = 0;
             }
             _ => {
                 let due = started.elapsed().as_millis() as u64 / 20;
@@ -419,8 +583,6 @@ fn run(
         }
         *lock(&levels) = core.levels();
     }
-    drop(input);
-    drop(output);
 }
 
 /// Listening to the microphone to show how loud it is, for checking it
@@ -443,7 +605,8 @@ impl MicTest {
                 .name("campfire-mic-test".into())
                 .spawn(move || {
                     let captured: Queue = Arc::default();
-                    let input = match open_input(&captured, microphone.as_deref()) {
+                    let failed = Failed::default();
+                    let input = match open_input(&captured, &failed, microphone.as_deref()) {
                         Ok(input) => input,
                         Err(error) => {
                             *lock(&problem) = Some(error);
