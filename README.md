@@ -10,9 +10,9 @@ It collects only the data a feature actually needs.
 
 > **Status: early rewrite.** Campfire is being rebuilt from a Python web app
 > into native Rust apps. The server, the desktop chat app, and the server
-> manager work for text chat; the Android app builds but is untested on phones. Nothing is
-> compatible with the old version, which lives on in git history at
-> `94b5155`. See the [roadmap](ROADMAP.md).
+> manager work for text chat; the Android app builds but is untested on
+> phones. Nothing is compatible with the old version, which lives on in git
+> history at `94b5155`. See the [roadmap](ROADMAP.md).
 
 ## The pieces
 
