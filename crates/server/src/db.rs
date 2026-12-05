@@ -204,3 +204,64 @@ pub fn prepare_owner_invite(
     transaction.commit()?;
     Ok(code)
 }
+
+/// Delete sessions past their expiry and invites that are expired or used up.
+/// Owner invites never expire and are replaced at startup instead.
+pub fn delete_expired(connection: &Connection, now: i64) -> rusqlite::Result<()> {
+    connection.execute("DELETE FROM sessions WHERE expires_at <= ?1", [now])?;
+    connection.execute(
+        "DELETE FROM invites WHERE uses >= max_uses OR (expires_at IS NOT NULL AND expires_at <= ?1)",
+        [now],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_sessions_and_spent_invites_are_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("test.db"), "Test").unwrap();
+        let connection = db.0.lock().unwrap();
+        connection
+            .execute(
+                "INSERT INTO users(username, password_hash, role, created_at) VALUES ('a', 'x', 'owner', 0)",
+                [],
+            )
+            .unwrap();
+        for (hash, expires) in [(1u8, 99i64), (2, 101)] {
+            connection
+                .execute(
+                    "INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES (?1, 1, 0, ?2)",
+                    rusqlite::params![[hash; 32].as_slice(), expires],
+                )
+                .unwrap();
+        }
+        for (hash, expires, uses) in [
+            (1u8, Some(99i64), 0),
+            (2, Some(101), 1),
+            (3, Some(101), 0),
+            (4, None, 0),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO invites(code_hash, role, created_at, expires_at, max_uses, uses)
+                     VALUES (?1, 'member', 0, ?2, 1, ?3)",
+                    rusqlite::params![[hash; 32].as_slice(), expires, uses],
+                )
+                .unwrap();
+        }
+        delete_expired(&connection, 100).unwrap();
+        let count = |table: &str| -> i64 {
+            connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count("sessions"), 1, "only the unexpired session remains");
+        assert_eq!(count("invites"), 2, "unexpired unused invites remain");
+    }
+}

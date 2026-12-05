@@ -4,6 +4,10 @@ edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "campfire-server"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1.0.105"
 campfire-server = { version = "0.1.0", path = "../server" }

@@ -27,6 +27,7 @@ const DATABASE_FILE: &str = "campfire.db";
 const MAX_CONNECTIONS: usize = 256;
 const EVENT_BUFFER: usize = 1024;
 const AUTH_ATTEMPTS_PER_MINUTE: u32 = 10;
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct Config {
     /// Holds the database and the server's TLS identity. Created if missing.
@@ -97,7 +98,7 @@ impl ServerHandle {
         );
         self.endpoint.wait_idle().await;
         // Closing the endpoint ends the accept loop, which also stops the
-        // rate-limit pruner.
+        // housekeeping task.
         let _ = self.accept_task.await;
     }
 }
@@ -165,10 +166,10 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         auth_limiter: auth::RateLimiter::new(AUTH_ATTEMPTS_PER_MINUTE, Duration::from_secs(60)),
         open_connections: AtomicUsize::new(0),
     });
-    let pruner = tokio::spawn(prune_rate_limits(state.clone()));
+    let housekeeping = tokio::spawn(housekeeping(state.clone()));
     let accept_task = tokio::spawn(async move {
         accept_loop(endpoint_for_accept, state).await;
-        pruner.abort();
+        housekeeping.abort();
     });
     tracing::info!(%local_addr, "campfire server listening");
 
@@ -185,11 +186,16 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
     })
 }
 
-async fn prune_rate_limits(state: Arc<State>) {
-    let mut interval = tokio::time::interval(state.auth_limiter.window());
+/// Once a minute (and once at startup): forget rate-limited addresses and
+/// delete expired sessions and spent invites.
+async fn housekeeping(state: Arc<State>) {
+    let mut interval = tokio::time::interval(HOUSEKEEPING_INTERVAL);
     loop {
         interval.tick().await;
         state.auth_limiter.prune();
+        if let Err(error) = state.db.call(|db| db::delete_expired(db, now())).await {
+            tracing::error!("deleting expired sessions and invites failed: {error}");
+        }
     }
 }
 

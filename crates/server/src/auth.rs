@@ -77,10 +77,6 @@ impl RateLimiter {
         }
     }
 
-    pub fn window(&self) -> Duration {
-        self.window
-    }
-
     fn attempts(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, (Instant, u32)>> {
         self.attempts
             .lock()
