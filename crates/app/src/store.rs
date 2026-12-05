@@ -243,21 +243,24 @@ impl Store {
             std::thread::Builder::new()
                 .name("campfire-store".into())
                 .spawn(move || {
-                    while let Ok(mut job) = jobs.recv() {
-                        // Only the newest list of servers matters.
-                        while let Ok(newer @ StoreJob::Save(..)) = jobs.try_recv() {
-                            job = newer;
+                    while let Ok(first) = jobs.recv() {
+                        // Only the newest list of servers matters; flushes
+                        // wait for it.
+                        let mut newest = None;
+                        let mut flushes = Vec::new();
+                        for job in std::iter::once(first).chain(jobs.try_iter()) {
+                            match job {
+                                StoreJob::Save(servers, failed) => newest = Some((servers, failed)),
+                                StoreJob::Flush(done) => flushes.push(done),
+                            }
                         }
-                        match job {
-                            StoreJob::Save(servers, failed) => {
-                                if let Err(error) = save(&dir, vault.as_deref(), &vaulted, &servers)
-                                {
-                                    failed(error.to_string());
-                                }
-                            }
-                            StoreJob::Flush(done) => {
-                                let _ = done.send(());
-                            }
+                        if let Some((servers, failed)) = newest
+                            && let Err(error) = save(&dir, vault.as_deref(), &vaulted, &servers)
+                        {
+                            failed(error.to_string());
+                        }
+                        for done in flushes {
+                            let _ = done.send(());
                         }
                     }
                 })
