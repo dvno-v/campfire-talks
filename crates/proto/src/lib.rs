@@ -57,6 +57,12 @@ pub const DEVICE_LABEL_MAX: usize = 64;
 pub const UPLOAD_MAX_BYTES: u64 = 16 * 1024 * 1024;
 pub const GIF_TAGS_MAX: usize = 8;
 pub const GIF_TAG_MAX_CHARS: usize = 24;
+/// Most people in one call.
+pub const VOICE_MAX_PARTICIPANTS: usize = 16;
+/// Largest media datagram an app may send.
+pub const MEDIA_MAX_BYTES: usize = 1200;
+/// The first byte of every media datagram.
+pub const MEDIA_VERSION: u8 = 1;
 
 /// QUIC application close codes the server uses, so a client can explain why
 /// it was disconnected.
@@ -154,6 +160,8 @@ pub enum ChannelKind {
     Text,
     /// A private conversation between up to [`DIRECT_MAX_MEMBERS`] people.
     Direct,
+    /// A place to talk: people join and leave a call. It has no messages.
+    Voice,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +283,8 @@ pub struct Snapshot {
     pub default_notify: NotifyMode,
     /// Members with at least one logged-in connection right now.
     pub online: Vec<UserId>,
+    /// Who is in each call happening now.
+    pub calls: Vec<(ChannelId, Vec<VoiceParticipant>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +316,27 @@ pub struct Gif {
     pub added_by: Option<UserId>,
     pub added_at: Timestamp,
     pub uses: u32,
+}
+
+/// Someone in a call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceParticipant {
+    pub user: UserId,
+    /// Identifies this device's place in the call; media datagrams carry it.
+    pub slot: u16,
+    pub muted: bool,
+    pub deafened: bool,
+    pub sharing_screen: bool,
+    /// X25519 public key for this call, for sealing media keys to them.
+    pub public_key: [u8; 32],
+}
+
+/// A media key sealed to one participant. The server passes it on without
+/// being able to open it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedKey {
+    pub to_slot: u16,
+    pub sealed: Vec<u8>,
 }
 
 /// What deleting the account would do, shown before asking to confirm.
@@ -367,6 +398,8 @@ pub enum Request {
     // ----- Channels -----
     CreateChannel {
         name: String,
+        /// A voice channel instead of a text channel.
+        voice: bool,
     },
     UpdateChannel {
         channel: ChannelId,
@@ -495,6 +528,24 @@ pub enum Request {
         thumbnail: bool,
     },
 
+    // ----- Calls -----
+    /// Join the call in a voice channel or direct conversation. A connection
+    /// is in at most one call; joining another leaves the first.
+    JoinCall {
+        channel: ChannelId,
+        public_key: [u8; 32],
+    },
+    LeaveCall,
+    CallState {
+        muted: bool,
+        deafened: bool,
+        sharing_screen: bool,
+    },
+    /// Hand this device's media key to others in the call.
+    ShareKeys {
+        keys: Vec<SealedKey>,
+    },
+
     // ----- GIF library -----
     /// Library entries matching every word of `query` against their tags,
     /// most used first. An empty query lists the most used.
@@ -538,6 +589,11 @@ pub enum Response {
     Gif(Gif),
     DeletionPlan(DeletionPlan),
     Server(ServerInfo),
+    /// You joined: your slot, and who was already there.
+    Call {
+        slot: u16,
+        participants: Vec<VoiceParticipant>,
+    },
     Ok,
     Error(ApiError),
 }
@@ -619,6 +675,86 @@ pub enum Event {
     ServerUpdated(ServerInfo),
     GifAdded(Gif),
     GifRemoved(GifId),
+    /// Who is in a call changed, or someone muted or started sharing.
+    CallChanged {
+        channel: ChannelId,
+        participants: Vec<VoiceParticipant>,
+    },
+    /// A media key sealed to you by someone in your call.
+    KeyShared {
+        from_slot: u16,
+        sealed: Vec<u8>,
+    },
     /// The server dropped events for this connection; refetch state.
     Resync,
+}
+
+/// Media datagrams. Apps send `[MEDIA_VERSION, kind, sequence (u32 BE),
+/// payload…]`; the server forwards them to everyone else in the call as
+/// `[MEDIA_VERSION, kind, sender slot (u16 BE), sequence, payload…]`. The
+/// payload is encrypted end to end and opaque to the server.
+pub mod media {
+    use super::MEDIA_VERSION;
+
+    pub const AUDIO: u8 = 1;
+    pub const VIDEO: u8 = 2;
+    /// Ask a sender for a fresh keyframe; the payload is the sender's slot.
+    pub const KEYFRAME_REQUEST: u8 = 3;
+
+    pub const SENT_HEADER: usize = 6;
+    pub const FORWARDED_HEADER: usize = 8;
+
+    /// The header an app puts in front of a payload.
+    pub fn sent(kind: u8, sequence: u32) -> [u8; SENT_HEADER] {
+        let s = sequence.to_be_bytes();
+        [MEDIA_VERSION, kind, s[0], s[1], s[2], s[3]]
+    }
+
+    /// Read an app's datagram: (kind, sequence, payload).
+    pub fn parse_sent(datagram: &[u8]) -> Option<(u8, u32, &[u8])> {
+        if datagram.len() < SENT_HEADER || datagram[0] != MEDIA_VERSION {
+            return None;
+        }
+        let sequence = u32::from_be_bytes(datagram[2..6].try_into().ok()?);
+        Some((datagram[1], sequence, &datagram[SENT_HEADER..]))
+    }
+
+    /// The forwarded form of an app's datagram from `slot`.
+    pub fn forward(datagram: &[u8], slot: u16) -> Option<Vec<u8>> {
+        let (kind, sequence, payload) = parse_sent(datagram)?;
+        let mut out = Vec::with_capacity(FORWARDED_HEADER + payload.len());
+        out.extend_from_slice(&[MEDIA_VERSION, kind]);
+        out.extend_from_slice(&slot.to_be_bytes());
+        out.extend_from_slice(&sequence.to_be_bytes());
+        out.extend_from_slice(payload);
+        Some(out)
+    }
+
+    /// Read a forwarded datagram: (kind, sender slot, sequence, payload).
+    pub fn parse_forwarded(datagram: &[u8]) -> Option<(u8, u16, u32, &[u8])> {
+        if datagram.len() < FORWARDED_HEADER || datagram[0] != MEDIA_VERSION {
+            return None;
+        }
+        let slot = u16::from_be_bytes(datagram[2..4].try_into().ok()?);
+        let sequence = u32::from_be_bytes(datagram[4..8].try_into().ok()?);
+        Some((datagram[1], slot, sequence, &datagram[FORWARDED_HEADER..]))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn forwarding_adds_the_sender() {
+            let mut sent = sent(AUDIO, 7).to_vec();
+            sent.extend_from_slice(b"opus");
+            let forwarded = forward(&sent, 3).unwrap();
+            assert_eq!(
+                parse_forwarded(&forwarded),
+                Some((AUDIO, 3, 7, &b"opus"[..]))
+            );
+            assert!(parse_sent(&[9, 1, 0, 0, 0, 0]).is_none(), "wrong version");
+            assert!(parse_sent(&[1, 1, 0]).is_none(), "too short");
+        }
+    }
 }

@@ -28,15 +28,16 @@ fn name_taken(error: rusqlite::Error) -> super::Failure {
     }
 }
 
-pub(super) async fn create(state: &State, user: User, name: String) -> Outcome {
+pub(super) async fn create(state: &State, user: User, name: String, voice: bool) -> Outcome {
     require_admin(&user)?;
     let name = validate::channel_name(&name)?;
+    let kind = if voice { "voice" } else { "text" };
     let channel = state
         .db
         .call(move |db| -> Outcome<Channel> {
             db.execute(
-                "INSERT INTO channels(kind, name, created_at) VALUES ('text', ?1, ?2)",
-                params![name, now()],
+                "INSERT INTO channels(kind, name, created_at) VALUES (?3, ?1, ?2)",
+                params![name, now(), kind],
             )
             .map_err(name_taken)?;
             let id = db.last_insert_rowid();
@@ -58,7 +59,7 @@ pub(super) async fn update(
         .call(move |db| -> Outcome<Channel> {
             let channel = readable(db, channel, user.id)?;
             match channel.kind {
-                ChannelKind::Text => {
+                ChannelKind::Text | ChannelKind::Voice => {
                     require_admin(&user)?;
                     if let Some(name) = &changes.name {
                         let name = validate::channel_name(name)?;
@@ -132,7 +133,7 @@ pub(super) async fn delete(state: &State, user: User, channel: ChannelId) -> Out
         .db
         .call(move |db| -> Outcome<Vec<i64>> {
             let channel = readable(db, channel, user.id)?;
-            if channel.kind != ChannelKind::Text {
+            if channel.kind == ChannelKind::Direct {
                 return Err(fail(
                     ErrorCode::InvalidInput,
                     "direct conversations can't be deleted",
@@ -144,7 +145,7 @@ pub(super) async fn delete(state: &State, user: User, channel: ChannelId) -> Out
                 [],
                 |row| row.get(0),
             )?;
-            if texts <= 1 {
+            if channel.kind == ChannelKind::Text && texts <= 1 {
                 return Err(fail(
                     ErrorCode::InvalidInput,
                     "a server needs at least one channel",
@@ -162,6 +163,8 @@ pub(super) async fn delete(state: &State, user: User, channel: ChannelId) -> Out
         })
         .await?;
     state.remove_media_files(&removed);
+    // Anyone in a call there is dropped from it.
+    state.calls.end(channel);
     state.publish(Event::ChannelDeleted(channel));
     Ok(Response::Ok)
 }

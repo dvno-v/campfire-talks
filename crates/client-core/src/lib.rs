@@ -10,8 +10,9 @@ use std::time::Duration;
 use campfire_proto::{
     ALPN, ApiError, Attachment, Channel, ChannelChanges, ChannelId, DeletionPlan, Event, Gif,
     GifId, InviteInfo, InviteLink, MAX_EVENT_BYTES, MAX_MESSAGE_BYTES, MediaId, Message, MessageId,
-    NotifyMode, Request, Response, Role, SERVER_NAME, ServerAddress, ServerChanges, ServerInfo,
-    SessionInfo, Snapshot, User, UserId, WireError, close, read_frame, write_frame,
+    NotifyMode, Request, Response, Role, SERVER_NAME, SealedKey, ServerAddress, ServerChanges,
+    ServerInfo, SessionInfo, Snapshot, User, UserId, VoiceParticipant, WireError, close,
+    read_frame, write_frame,
 };
 use quinn::VarInt;
 use tokio::sync::mpsc;
@@ -48,6 +49,8 @@ pub enum ClientError {
     Unexpected,
     #[error("TLS setup failed: {0}")]
     Tls(String),
+    #[error("couldn't send call media: {0}")]
+    Datagram(#[from] quinn::SendDatagramError),
 }
 
 /// A logged-in session's credentials, worth saving so the app can reconnect
@@ -60,6 +63,11 @@ pub struct Session {
 
 /// Events pushed by the server once the connection has logged in.
 pub type Events = mpsc::Receiver<Event>;
+
+/// Call media forwarded by the server, as raw datagrams.
+pub type Media = mpsc::Receiver<bytes::Bytes>;
+
+const MEDIA_QUEUE: usize = 512;
 
 pub struct Client {
     endpoint: quinn::Endpoint,
@@ -89,7 +97,9 @@ fn client_config(server: &ServerAddress) -> Result<quinn::ClientConfig, ClientEr
             Duration::from_secs(30)
                 .try_into()
                 .expect("30s is a valid idle timeout"),
-        ));
+        ))
+        .datagram_receive_buffer_size(Some(512 * 1024))
+        .datagram_send_buffer_size(256 * 1024);
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
@@ -262,9 +272,12 @@ impl Client {
 
     // ----- Channels -----
 
-    pub async fn create_channel(&self, name: &str) -> Result<Channel, ClientError> {
-        self.channel(Request::CreateChannel { name: name.into() })
-            .await
+    pub async fn create_channel(&self, name: &str, voice: bool) -> Result<Channel, ClientError> {
+        self.channel(Request::CreateChannel {
+            name: name.into(),
+            voice,
+        })
+        .await
     }
 
     pub async fn update_channel(
@@ -503,6 +516,69 @@ impl Client {
             .exchange(&Request::Download { media, thumbnail }, None, true)
             .await?;
         Ok(bytes)
+    }
+
+    // ----- Calls -----
+
+    /// Join a call; returns this device's slot and everyone in the call.
+    pub async fn join_call(
+        &self,
+        channel: ChannelId,
+        public_key: [u8; 32],
+    ) -> Result<(u16, Vec<VoiceParticipant>), ClientError> {
+        match self
+            .request(&Request::JoinCall {
+                channel,
+                public_key,
+            })
+            .await?
+        {
+            Response::Call { slot, participants } => Ok((slot, participants)),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    pub async fn leave_call(&self) -> Result<(), ClientError> {
+        self.ok(Request::LeaveCall).await
+    }
+
+    pub async fn call_state(
+        &self,
+        muted: bool,
+        deafened: bool,
+        sharing_screen: bool,
+    ) -> Result<(), ClientError> {
+        self.ok(Request::CallState {
+            muted,
+            deafened,
+            sharing_screen,
+        })
+        .await
+    }
+
+    pub async fn share_keys(&self, keys: Vec<SealedKey>) -> Result<(), ClientError> {
+        self.ok(Request::ShareKeys { keys }).await
+    }
+
+    /// Send one media datagram. It may be lost; that's expected for media.
+    pub fn send_media(&self, datagram: Vec<u8>) -> Result<(), ClientError> {
+        self.connection.send_datagram(datagram.into())?;
+        Ok(())
+    }
+
+    /// Start receiving forwarded media. Call once per connection.
+    pub fn media(&self) -> Media {
+        let (sender, receiver) = mpsc::channel(MEDIA_QUEUE);
+        let connection = self.connection.clone();
+        tokio::spawn(async move {
+            while let Ok(datagram) = connection.read_datagram().await {
+                // A full queue means playback is behind: drop, don't wait.
+                if let Err(mpsc::error::TrySendError::Closed(_)) = sender.try_send(datagram) {
+                    return;
+                }
+            }
+        });
+        receiver
     }
 
     pub async fn search_gifs(&self, query: &str) -> Result<Vec<Gif>, ClientError> {

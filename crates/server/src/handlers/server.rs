@@ -16,6 +16,7 @@ const STORAGE_LIMIT_MIN: u64 = 64 * 1024 * 1024;
 
 pub(super) async fn snapshot(state: &State, me: User) -> Outcome {
     let online = state.online_users();
+    let calls = state.calls.all();
     let snapshot = state
         .db
         .call(move |db| -> rusqlite::Result<Snapshot> {
@@ -77,7 +78,13 @@ pub(super) async fn snapshot(state: &State, me: User) -> Outcome {
                 [me.id],
                 |row| row.get::<_, String>(0),
             )?)?;
+            let visible: Vec<_> = channels.iter().map(|c| c.id).collect();
+            let calls = calls
+                .into_iter()
+                .filter(|(channel, _)| visible.contains(channel))
+                .collect();
             Ok(Snapshot {
+                calls,
                 server: db::server_info(db)?,
                 members: db::users(db)?,
                 channels,

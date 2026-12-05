@@ -9,6 +9,7 @@ age = { version = "0.13.0", default-features = false }
 anyhow = "1.0.105"
 argon2 = "0.6.0"
 base64 = "0.23.1"
+bytes = "1"
 campfire-proto = { version = "0.1.0", path = "../proto" }
 getrandom = "0.4.3"
 gif = "0.14.2"

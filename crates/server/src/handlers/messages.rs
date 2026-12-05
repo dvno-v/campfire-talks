@@ -6,7 +6,7 @@ use campfire_proto::{
 };
 use rusqlite::{OptionalExtension, params};
 
-use super::{Outcome, fail, readable};
+use super::{Outcome, fail, with_messages};
 use crate::{Audience, State, db, now};
 
 pub(super) async fn history(
@@ -20,7 +20,7 @@ pub(super) async fn history(
     let messages = state
         .db
         .call(move |db| -> Outcome<Vec<Message>> {
-            readable(db, channel, user.id)?;
+            with_messages(db, channel, user.id)?;
             Ok(db::messages_by(
                 db,
                 "SELECT id FROM messages WHERE channel_id = ?1 AND (?2 IS NULL OR id < ?2)
@@ -57,7 +57,7 @@ pub(super) async fn send(
     let (channel, message) = state
         .db
         .call(move |db| -> Outcome<_> {
-            let channel = readable(db, channel, user.id)?;
+            let channel = with_messages(db, channel, user.id)?;
             if user.role < channel.post_role {
                 return Err(fail(
                     ErrorCode::Forbidden,
@@ -155,7 +155,7 @@ pub(super) async fn edit(state: &State, user: User, message: MessageId, body: St
         .call(move |db| -> Outcome<_> {
             let existing = db::message(db, message)?
                 .ok_or_else(|| fail(ErrorCode::NotFound, "no such message"))?;
-            let channel = readable(db, existing.channel, user.id)?;
+            let channel = with_messages(db, existing.channel, user.id)?;
             if existing.author != Some(user.id) {
                 return Err(fail(
                     ErrorCode::Forbidden,
@@ -183,7 +183,7 @@ pub(super) async fn delete(state: &State, user: User, message: MessageId) -> Out
         .call(move |db| -> Outcome<_> {
             let existing = db::message(db, message)?
                 .ok_or_else(|| fail(ErrorCode::NotFound, "no such message"))?;
-            let channel = readable(db, existing.channel, user.id)?;
+            let channel = with_messages(db, existing.channel, user.id)?;
             if existing.author != Some(user.id) {
                 let author_role = match existing.author {
                     Some(author) => db::user(db, author)?.map_or(Role::Member, |a| a.role),
@@ -232,7 +232,7 @@ pub(super) async fn react(
                 )
                 .optional()?
                 .ok_or_else(|| fail(ErrorCode::NotFound, "no such message"))?;
-            let channel = readable(db, channel_id, user.id)?;
+            let channel = with_messages(db, channel_id, user.id)?;
             let changed = if add {
                 let present: bool = db.query_row(
                     "SELECT EXISTS (SELECT 1 FROM reactions WHERE message_id = ?1 AND emoji = ?2)",
@@ -287,7 +287,7 @@ pub(super) async fn typing(state: &State, user: User, channel: ChannelId) -> Out
     }
     let channel = state
         .db
-        .call(move |db| readable(db, channel, user.id))
+        .call(move |db| with_messages(db, channel, user.id))
         .await?;
     if user.role >= channel.post_role {
         state.publish_in(
@@ -310,7 +310,7 @@ pub(super) async fn mark_read(
     let last_read = state
         .db
         .call(move |db| -> Outcome<MessageId> {
-            readable(db, channel, user.id)?;
+            with_messages(db, channel, user.id)?;
             let newest: MessageId = db.query_row(
                 "SELECT coalesce(max(id), 0) FROM messages WHERE channel_id = ?1",
                 [channel],
@@ -358,7 +358,7 @@ pub(super) async fn search(
         .db
         .call(move |db| -> Outcome<Vec<Message>> {
             if let Some(channel) = channel {
-                readable(db, channel, user.id)?;
+                with_messages(db, channel, user.id)?;
             }
             Ok(db::messages_by(
                 db,

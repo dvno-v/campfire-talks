@@ -188,6 +188,24 @@ CREATE TRIGGER messages_fts_update AFTER UPDATE OF body ON messages BEGIN
     INSERT INTO messages_fts(rowid, body) VALUES (new.id, new.body);
 END;
 "#,
+    // Version 3: voice channels.
+    r#"
+CREATE TABLE channels3 (
+    id             INTEGER PRIMARY KEY,
+    kind           TEXT NOT NULL DEFAULT 'text' CHECK (kind IN ('text', 'direct', 'voice')),
+    name           TEXT NOT NULL,
+    topic          TEXT NOT NULL DEFAULT '',
+    post_role      TEXT NOT NULL DEFAULT 'member'
+                   CHECK (post_role IN ('owner', 'admin', 'moderator', 'member')),
+    slow_mode_secs INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL
+);
+INSERT INTO channels3(id, kind, name, topic, post_role, slow_mode_secs, created_at)
+    SELECT id, kind, name, topic, post_role, slow_mode_secs, created_at FROM channels;
+DROP TABLE channels;
+ALTER TABLE channels3 RENAME TO channels;
+CREATE UNIQUE INDEX channels_name ON channels(name) WHERE kind != 'direct';
+"#,
 ];
 
 /// Default ceiling for uploaded images, changeable by the owner.
@@ -355,6 +373,7 @@ fn channel_row(row: &Row<'_>) -> rusqlite::Result<Channel> {
         id: row.get(0)?,
         kind: match row.get::<_, String>(1)?.as_str() {
             "direct" => ChannelKind::Direct,
+            "voice" => ChannelKind::Voice,
             _ => ChannelKind::Text,
         },
         name: row.get(2)?,
@@ -396,9 +415,9 @@ pub fn channel(connection: &Connection, id: ChannelId) -> rusqlite::Result<Optio
 pub fn visible_channels(connection: &Connection, reader: UserId) -> rusqlite::Result<Vec<Channel>> {
     let mut channels: Vec<Channel> = connection
         .prepare_cached(&format!(
-            "SELECT {CHANNEL_COLUMNS} FROM channels WHERE kind = 'text'
+            "SELECT {CHANNEL_COLUMNS} FROM channels WHERE kind != 'direct'
              OR id IN (SELECT channel_id FROM channel_members WHERE user_id = ?1)
-             ORDER BY kind DESC, id"
+             ORDER BY kind = 'direct', id"
         ))?
         .query_map([reader], channel_row)?
         .collect::<Result<_, _>>()?;
@@ -410,7 +429,7 @@ pub fn visible_channels(connection: &Connection, reader: UserId) -> rusqlite::Re
 
 /// Whether `reader` may see a channel's messages.
 pub fn can_read(channel: &Channel, reader: UserId) -> bool {
-    channel.kind == ChannelKind::Text || channel.members.contains(&reader)
+    channel.kind != ChannelKind::Direct || channel.members.contains(&reader)
 }
 
 pub const MEDIA_COLUMNS: &str = "id, kind, mime, name, size, width, height";

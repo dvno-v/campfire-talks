@@ -29,6 +29,8 @@ enum Phase {
 
 pub(crate) struct Conn {
     state: Arc<State>,
+    /// Unique among this server's connections.
+    pub id: u64,
     pub connection: quinn::Connection,
     pub remote: IpAddr,
     phase: Mutex<Phase>,
@@ -73,6 +75,7 @@ impl Conn {
             self.state.hub.subscribe(),
             session_hash,
         ));
+        tokio::spawn(forward_media(self.clone()));
     }
 
     pub fn session_hash(&self) -> Option<[u8; 32]> {
@@ -93,6 +96,9 @@ impl Conn {
     pub fn end(&self) {
         let previous = std::mem::replace(&mut *self.phase(), Phase::Ended);
         if let Phase::Authed { user, .. } = previous {
+            if let Some(changed) = self.state.calls.leave(self.id) {
+                self.state.call_changed(changed);
+            }
             self.state.went_offline(user);
         }
     }
@@ -104,6 +110,7 @@ impl Conn {
 
 pub(crate) async fn serve(state: Arc<State>, connection: quinn::Connection) {
     let conn = Arc::new(Conn {
+        id: state.connection_id(),
         state: state.clone(),
         remote: connection.remote_address().ip().to_canonical(),
         connection: connection.clone(),
@@ -201,7 +208,9 @@ async fn pump_events(
         let Some(user) = conn.user() else { return };
         let event = match received {
             Ok(item) => match &*item {
-                Broadcast::Event { event, audience } if audience.includes(user) => event.clone(),
+                Broadcast::Event { event, audience } if audience.includes(user, conn.id) => {
+                    event.clone()
+                }
                 Broadcast::Event { .. } => continue,
                 Broadcast::EndSessions { target, code } => {
                     let ends = match target {
@@ -225,6 +234,36 @@ async fn pump_events(
         };
         if write_frame(&mut stream, &event).await.is_err() {
             return;
+        }
+    }
+}
+
+/// Pass this connection's call media on to the others in its call, within a
+/// per-connection byte budget. Datagrams outside a call are dropped.
+async fn forward_media(conn: Arc<Conn>) {
+    let mut budget = crate::calls::Budget::new();
+    loop {
+        let datagram = tokio::select! {
+            datagram = conn.connection.read_datagram() => match datagram {
+                Ok(datagram) => datagram,
+                Err(_) => return,
+            },
+            _ = conn.connection.closed() => return,
+        };
+        if conn.session_hash().is_none() {
+            return;
+        }
+        if !budget.spend(datagram.len()) {
+            continue;
+        }
+        let Some((targets, forwarded)) = conn.state.calls.route(conn.id, &datagram) else {
+            continue;
+        };
+        let forwarded = bytes::Bytes::from(forwarded);
+        for target in targets {
+            // A full send buffer means that member is behind; drop rather
+            // than queue, since late audio is useless.
+            let _ = target.send_datagram(forwarded.clone());
         }
     }
 }

@@ -3,6 +3,7 @@
 
 mod auth;
 pub mod backup;
+mod calls;
 mod connection;
 mod db;
 mod handlers;
@@ -12,7 +13,7 @@ mod media;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -53,16 +54,28 @@ pub struct Config {
 }
 
 /// Who receives an event.
+#[derive(Clone)]
 pub(crate) enum Audience {
     Everyone,
     Users(Vec<UserId>),
+    /// One connection, such as a device in a call.
+    Connection(u64),
 }
 
 impl Audience {
-    fn includes(&self, user: UserId) -> bool {
+    fn includes(&self, user: UserId, connection: u64) -> bool {
         match self {
             Audience::Everyone => true,
             Audience::Users(users) => users.contains(&user),
+            Audience::Connection(id) => *id == connection,
+        }
+    }
+
+    /// Who may see a channel and what happens in it.
+    pub fn of(channel: &Channel) -> Self {
+        match channel.kind {
+            ChannelKind::Text | ChannelKind::Voice => Audience::Everyone,
+            ChannelKind::Direct => Audience::Users(channel.members.clone()),
         }
     }
 }
@@ -90,6 +103,8 @@ pub(crate) struct State {
     pub typing_limiter: auth::RateLimiter<UserId>,
     pub media_dir: PathBuf,
     pub media_jobs: tokio::sync::Semaphore,
+    pub calls: calls::Calls,
+    next_connection: AtomicU64,
     open_connections: AtomicUsize,
     /// Logged-in connection count per member. Memory only, never stored.
     presence: Mutex<HashMap<UserId, usize>>,
@@ -110,11 +125,22 @@ impl State {
 
     /// Send an event to everyone who can read `channel`.
     pub fn publish_in(&self, channel: &Channel, event: Event) {
-        let audience = match channel.kind {
-            ChannelKind::Text => Audience::Everyone,
-            ChannelKind::Direct => Audience::Users(channel.members.clone()),
-        };
-        self.publish_to(audience, event);
+        self.publish_to(Audience::of(channel), event);
+    }
+
+    /// Tell everyone who can see a call that it changed.
+    pub fn call_changed(&self, changed: calls::Changed) {
+        self.publish_to(
+            changed.audience,
+            Event::CallChanged {
+                channel: changed.channel,
+                participants: changed.participants,
+            },
+        );
+    }
+
+    pub fn connection_id(&self) -> u64 {
+        self.next_connection.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn end_sessions(&self, target: SessionTarget, code: u32) {
@@ -381,7 +407,10 @@ fn quic_config(identity: &identity::Identity) -> anyhow::Result<quinn::ServerCon
         .max_concurrent_bidi_streams(VarInt::from_u32(32))
         // Only the server opens unidirectional streams.
         .max_concurrent_uni_streams(VarInt::from_u32(0))
-        .max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
+        .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
+        // Call media travels as datagrams.
+        .datagram_receive_buffer_size(Some(256 * 1024))
+        .datagram_send_buffer_size(1024 * 1024);
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
@@ -413,6 +442,8 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         typing_limiter: auth::RateLimiter::new(MESSAGES_PER_WINDOW, MESSAGE_WINDOW),
         media_dir,
         media_jobs: tokio::sync::Semaphore::new(MEDIA_JOBS),
+        calls: calls::Calls::default(),
+        next_connection: AtomicU64::new(1),
         open_connections: AtomicUsize::new(0),
         presence: Mutex::new(HashMap::new()),
     });

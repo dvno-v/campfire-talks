@@ -888,6 +888,19 @@ impl Controller {
             Event::GifRemoved(id) => {
                 self.gifs.retain(|gif| gif.id != id);
             }
+            Event::CallChanged {
+                channel,
+                participants,
+            } => {
+                if let Some(snapshot) = &mut server.snapshot {
+                    snapshot.calls.retain(|(id, _)| *id != channel);
+                    if !participants.is_empty() {
+                        snapshot.calls.push((channel, participants));
+                    }
+                }
+            }
+            // Calls come in the next step.
+            Event::KeyShared { .. } => {}
             Event::Resync => {
                 let Some(client) = server.client.clone() else {
                     return;

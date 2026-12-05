@@ -1777,7 +1777,7 @@ impl Controller {
             |client| async move {
                 let channel = match existing {
                     Some(id) => id,
-                    None => client.create_channel(&name).await?.id,
+                    None => client.create_channel(&name, false).await?.id,
                 };
                 client.update_channel(channel, changes).await
             },

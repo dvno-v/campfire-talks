@@ -200,7 +200,7 @@ async fn friends_join_and_chat() {
     );
 
     assert_eq!(
-        api_code(friend.create_channel("mine").await),
+        api_code(friend.create_channel("mine", false).await),
         ErrorCode::Forbidden
     );
     assert_eq!(
@@ -212,14 +212,14 @@ async fn friends_join_and_chat() {
         ErrorCode::NotFound
     );
 
-    let channel = owner.create_channel("  Game Night ").await.unwrap();
+    let channel = owner.create_channel("  Game Night ", false).await.unwrap();
     assert_eq!(channel.name, "game-night");
     assert_eq!(
         next_change(&mut friend_events).await,
         Event::ChannelUpdated(channel.clone())
     );
     assert_eq!(
-        api_code(owner.create_channel("game-night").await),
+        api_code(owner.create_channel("game-night", false).await),
         ErrorCode::Conflict
     );
 
@@ -869,5 +869,109 @@ async fn presence_and_operator_controls() {
         next_event(&mut owner_events).await,
         Event::ServerUpdated(renamed)
     );
+    server.shutdown().await;
+}
+
+/// Wait for an event that `wanted` picks out, skipping others.
+async fn wait_for<T>(events: &mut Events, mut wanted: impl FnMut(Event) -> Option<T>) -> T {
+    loop {
+        if let Some(found) = wanted(next_event(events).await) {
+            return found;
+        }
+    }
+}
+
+async fn next_media(media: &mut campfire_client::Media) -> Option<bytes::Bytes> {
+    tokio::time::timeout(Duration::from_millis(500), media.recv())
+        .await
+        .ok()
+        .flatten()
+}
+
+#[tokio::test]
+async fn calls_forward_media_only_within_the_call() {
+    use campfire_client::proto::{SealedKey, media};
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, mut owner_events, _) = server_with_owner(dir.path()).await;
+    let (birch, mut birch_events, birch_session) = join(&server, "birch").await;
+    let (cedar, _cedar_events, _) = join(&server, "cedar").await;
+    let general = general(&owner).await;
+    let voice = owner.create_channel("hangout", true).await.unwrap();
+    assert_eq!(voice.kind, ChannelKind::Voice);
+    assert_eq!(
+        api_code(owner.history(voice.id, None, 10).await),
+        ErrorCode::InvalidInput,
+        "voice channels have no messages"
+    );
+    assert_eq!(
+        api_code(owner.join_call(general, [0; 32]).await),
+        ErrorCode::InvalidInput,
+        "text channels have no calls"
+    );
+
+    let mut owner_media = owner.media();
+    let mut birch_media = birch.media();
+    let mut cedar_media = cedar.media();
+    let (owner_slot, present) = owner.join_call(voice.id, [1; 32]).await.unwrap();
+    assert_eq!((owner_slot, present.len()), (0, 1));
+    let (birch_slot, present) = birch.join_call(voice.id, [2; 32]).await.unwrap();
+    assert_eq!((birch_slot, present.len()), (1, 2));
+    let seen = wait_for(&mut owner_events, |event| match event {
+        Event::CallChanged { participants, .. } if participants.len() == 2 => Some(participants),
+        _ => None,
+    })
+    .await;
+    assert_eq!(seen[1].user, birch_session.user.id);
+    assert_eq!(seen[1].public_key, [2; 32]);
+    let calls = cedar.snapshot().await.unwrap().calls;
+    assert_eq!(calls[0].1.len(), 2, "everyone sees who's in the call");
+
+    // Media reaches the others in the call, stamped with the sender's slot.
+    let mut audio = media::sent(media::AUDIO, 5).to_vec();
+    audio.extend_from_slice(b"sealed opus");
+    owner.send_media(audio.clone()).unwrap();
+    let received = next_media(&mut birch_media).await.expect("birch hears it");
+    assert_eq!(
+        media::parse_forwarded(&received),
+        Some((media::AUDIO, owner_slot, 5, &b"sealed opus"[..]))
+    );
+    assert!(
+        next_media(&mut cedar_media).await.is_none(),
+        "not in the call"
+    );
+    assert!(
+        next_media(&mut owner_media).await.is_none(),
+        "no echo to the sender"
+    );
+
+    // Keys go to exactly one member.
+    birch
+        .share_keys(vec![SealedKey {
+            to_slot: owner_slot,
+            sealed: vec![7; 48],
+        }])
+        .await
+        .unwrap();
+    let (from, sealed) = wait_for(&mut owner_events, |event| match event {
+        Event::KeyShared { from_slot, sealed } => Some((from_slot, sealed)),
+        _ => None,
+    })
+    .await;
+    assert_eq!((from, sealed.len()), (birch_slot, 48));
+
+    // Deafened members get no media.
+    birch.call_state(false, true, false).await.unwrap();
+    owner.send_media(audio).unwrap();
+    assert!(next_media(&mut birch_media).await.is_none());
+
+    // Leaving, including by disconnecting, updates everyone.
+    birch.close().await;
+    let left = wait_for(&mut owner_events, |event| match event {
+        Event::CallChanged { participants, .. } if participants.len() == 1 => Some(participants),
+        _ => None,
+    })
+    .await;
+    assert_eq!(left[0].slot, owner_slot);
+    let _ = birch_events.try_recv();
     server.shutdown().await;
 }

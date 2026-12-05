@@ -1,6 +1,7 @@
 //! Request handling: validation, authorization, and persistence.
 
 mod account;
+mod calls;
 mod channels;
 mod media;
 mod members;
@@ -150,7 +151,7 @@ async fn authed_request(
         R::Snapshot => server::snapshot(state, user).await?,
         R::UpdateServer { changes } => server::update_server(state, user, changes).await?,
 
-        R::CreateChannel { name } => channels::create(state, user, name).await?,
+        R::CreateChannel { name, voice } => channels::create(state, user, name, voice).await?,
         R::UpdateChannel { channel, changes } => {
             channels::update(state, user, channel, changes).await?
         }
@@ -212,6 +213,17 @@ async fn authed_request(
         R::Download { media, thumbnail } => {
             return media::download(state, user, media, thumbnail).await;
         }
+        R::JoinCall {
+            channel,
+            public_key,
+        } => calls::join(state, conn, user, channel, public_key).await?,
+        R::LeaveCall => calls::leave(state, conn)?,
+        R::CallState {
+            muted,
+            deafened,
+            sharing_screen,
+        } => calls::set_state(state, conn, muted, deafened, sharing_screen)?,
+        R::ShareKeys { keys } => calls::share_keys(state, conn, keys)?,
         R::SearchGifs { query } => media::search_gifs(state, query).await?,
         R::AddGif { media, tags } => media::add_gif(state, user, media, tags).await?,
         R::RemoveGif { id } => media::remove_gif(state, user, id).await?,
@@ -244,6 +256,18 @@ fn readable(db: &Connection, channel: ChannelId, reader: UserId) -> Outcome<Chan
         Some(channel) if db::can_read(&channel, reader) => Ok(channel),
         _ => Err(fail(ErrorCode::NotFound, "no such channel")),
     }
+}
+
+/// A readable channel that holds messages (not a voice channel).
+fn with_messages(db: &Connection, channel: ChannelId, reader: UserId) -> Outcome<Channel> {
+    let channel = readable(db, channel, reader)?;
+    if channel.kind == campfire_proto::ChannelKind::Voice {
+        return Err(fail(
+            ErrorCode::InvalidInput,
+            "voice channels have no messages",
+        ));
+    }
+    Ok(channel)
 }
 
 fn is_unique_violation(error: &rusqlite::Error) -> bool {
