@@ -32,6 +32,8 @@ anything, and it cannot read the audio.
 | Codec | Opus (`mousiki`, a Rust port of libopus) in wideband speech mode, 24 kbit/s, 20 ms frames, in-band forward error correction |
 | Cues | Two soft notes going up when someone joins (or you do), down when someone leaves; they go through the echo canceller, so only you hear them |
 | Loss and jitter | A buffer per speaker starts after 3 packets (60 ms), conceals or rebuilds lost packets, and skips ahead if it falls more than 12 packets behind |
+| Unplugged devices | A microphone or speaker that reports an error, or goes quiet for two seconds, is closed and opened again: the chosen one if it's back, otherwise the system's default. The call panel says so until sound flows again |
+| Reconnecting | When the connection drops, the app joins the call again on the new one, as muted or deafened as before, and goes back to the screen it was watching. A screen share stops, and the app says so |
 
 Wideband speech mode (16 kHz audio) is what phone networks call "HD voice";
 it keeps Opus in its speech coder.
@@ -56,6 +58,7 @@ Whichever is picked:
 | Picking what to share | On Wayland, the desktop's own picker (the ScreenCast portal), which offers a screen or a window; on X11, Windows, and macOS, Campfire's own picker with a small picture of each screen when there's more than one |
 | Capture | PipeWire on Wayland, `xcap` elsewhere. Each picture is converted and scaled down to the chosen size in one pass (about 4 ms from 1080p to 720p, 10 ms from 1440p to 1080p) |
 | Who gets it | Only the people watching that screen. The server learns who is watching whom but not what's on the screen. It tells a sharer how many are watching, and with nobody watching the app sends nothing |
+| Requests | Only someone watching a screen can ask its sharer for a whole picture or for pieces again; the server drops such requests from anyone else. The sharer takes at most 64 requests waiting at once, gives each viewer a whole picture at most every 250 ms, and sends pieces again for each viewer at up to a quarter of the share's rate, for all of them together at up to half |
 
 Stopping a share on Wayland closes the portal session, so the desktop's
 "being shared" indicator goes away with it.
@@ -125,28 +128,81 @@ For every other member, the device seals its media key:
 The sealed key (61 bytes) goes to the server in `ShareKeys`, which passes it
 to that one connection only. The server can't open it.
 
-Each device seals its key to everyone already present when it joins, and to
-each newcomer as they arrive. When someone leaves, every remaining device
-makes a new media key (the next epoch) and hands it out again, so whoever left
-can't follow what's said afterwards. Receivers keep a sender's previous key
-briefly so packets in flight during the change still play.
+Each device seals its key to everyone already present when it joins. Whenever
+someone joins or leaves, every other device makes a new media key (the next
+epoch) and hands it out again: someone who leaves can't follow what's said
+afterwards, and someone who joins gets only keys made after they arrived, so
+a recording of the call's traffic from before then stays closed to them.
+
+Receivers keep a sender's previous key for three seconds after its next one
+arrives, so packets in flight during the change still play, and then forget
+it. A key numbered before the sender's current one is refused, as is a
+different key under the current number, so a server handing over an old
+sealed key again can't bring the old key back.
 
 ### Media
 
 Each audio datagram's payload is epoch ‖ ChaCha20-Poly1305(media key, Opus
 packet), and each screen datagram's is the same around one piece of a tile,
-one piece of a video picture, or one packet of shared sound. The nonce is the packet's sequence number and kind, unique under
-each key. The associated data is the protocol version, kind, sender slot,
-sequence number, and channel id, so the server can't relabel who sent a
-packet, reorder it as another sequence number, or replay it into another
-call without the receiver noticing.
+one piece of a video picture, or one packet of shared sound. The nonce is the
+packet's sequence number and kind, unique under each key. The associated data
+is the protocol version, kind, sender slot, sequence number, and channel id,
+so the server can't relabel who sent a packet, reorder it as another sequence
+number, or replay it into another call without the receiver noticing.
+
+Each packet opens at most once. For every sender, key, and kind of media, the
+receiver keeps the highest sequence number seen and which of the ones before
+it have arrived: 64 back for audio (about 1.3 seconds), 1,024 for screen
+pictures. Anything already seen, or further back than that, is dropped. This
+record outlasts the jitter buffer, so the server can't play someone's old
+audio again once they go quiet; what it can still do is hold packets back and
+deliver them late, within those windows.
+
+A malformed packet that makes a decoder panic costs that packet and a fresh
+decoder, not the call.
 
 ### Call code
 
-Every member's app shows four words derived from SHA-256 over the call's
-public keys, sorted. Everyone sees the same words exactly when everyone sees
-the same set of people. Reading them out loud at the start of a sensitive call
-catches a server that added a hidden listener or swapped someone's key.
+Every member's app shows four words. Everyone sees the same words when
+everyone sees the same people with the same keys; reading them out loud at
+the start of a sensitive call catches a server that added a hidden listener
+or swapped someone's key.
+
+Four words are 32 bits, few enough that a server could search for keys
+whose words match if the words came from the public keys alone. So the words
+come from a commit-then-reveal exchange, as in ZRTP:
+
+1. The server numbers the call's *rounds* and starts a new one whenever
+   someone joins or leaves (not for muting or sharing). Each member's entry
+   in the member list carries the round.
+2. On seeing a new round *r*, a device makes a fresh random 32-byte value
+   *n* (never used for another round) and sends the commitment
+   SHA-256(`campfire call code commit v2` ‖ channel id ‖ *r* ‖ its slot ‖
+   its public key ‖ *n*). The server keeps each member's latest commitment
+   and value for the current round in the member list, and ignores steps for
+   any other round.
+3. A device reveals *n* only once it holds a round-*r* commitment from every
+   other member it sees. It keeps the first commitment it saw from each slot
+   in a round.
+4. When every other member's value matches the commitment it kept, the
+   device shows the first four bytes of SHA-256(`campfire call code v2` ‖
+   channel id ‖ *r* ‖ slot, public key, and value of every member including
+   itself, sorted by slot) as words from a list of 256.
+
+Until then the app shows that it's working out the code. It shows a warning
+instead of words if, within a round, a member's commitment changes, a value
+doesn't match its commitment, or members appear, vanish, or change keys
+without a new round, since an honest server never does any of these. A
+device starts a new round at most once a second.
+
+Why this holds: everything the server shows a device about the others (their
+keys and commitments) is fixed before that device's own value is revealed.
+To put itself between two honest members, the server must give them
+different views; whichever of them reveals second gets words from a hash
+over a fresh value the server couldn't know when it fixed that view, so the
+two sets of words match by chance only, one time in 2^32 per round. Each new
+round costs the server a real round trip, at most one a second, and visibly
+changes everyone's words.
 
 ### What this protects, and what it doesn't
 
@@ -154,7 +210,16 @@ catches a server that added a hidden listener or swapped someone's key.
   provided it hands out the real public keys.
 - A server that is actively malicious *can* put itself in the middle by
   handing out its own keys. The call code exposes this when people compare
-  it; nothing does if they don't.
+  it out loud; nothing does if they don't. A code check that fails shows a
+  warning instead of words.
+- Every member holds every other member's media key, since that's what lets
+  them hear each other. So which member sent a packet rests only on the slot
+  the server stamps on it: a member working with the server could send
+  audio or a screen that others take as coming from someone else in the
+  call. This is a limit of the design, not something the call code checks.
+- The server can drop, delay (within the replay windows above), or cut off
+  anyone's media, and can refuse to pass on keys or call-code steps; a call
+  code that never appears is a sign of that too.
 - The server sees who is in which call, when, for how long, who is muted,
   who shares and who watches, and roughly when each person talks and how much
   a shared screen changes (from packet sizes and timing).
@@ -187,8 +252,23 @@ A home connection with 10 Mbit/s of upload handles calls of up to about 12
 people with every microphone on; muting when not talking stops a member from
 sending at all. A VPS has far more upload than this.
 
-The server also limits each connection to 1.25 MB/s (10 Mbit/s) of media,
-which leaves room for a 1080p share with its sound.
+The server also limits what it accepts and passes on, dropping what's over:
+
+| Limit | Value |
+| --- | --- |
+| Media each connection may send | 1.25 MB/s (10 Mbit/s): room for a 1080p share with its sound |
+| Voice each member may send | 16 kB/s, about four times what speech needs |
+| Requests for pictures each member may send | 32 kB/s, several times what repairing a lossy 1080p share needs |
+| What the server passes on from one member, counting every copy | 6.25 MB/s (50 Mbit/s): a 720p share to about a dozen people |
+| Events each person's call requests may cause (keys, mute, watching, call code) | 128 a second, 512 at once |
+
+The last one keeps anyone from flooding everyone else's event streams; well
+past what a full call needs as people come and go.
+
+On the receiving side, the app holds at most 256 forwarded datagrams for the
+audio thread and 1,024 for the screen being watched, and at most 16 MB of
+unfinished screen tiles. A device that can't keep up drops what doesn't fit
+and asks again for what it misses, rather than falling further behind.
 
 ### Screen sharing
 

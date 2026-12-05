@@ -54,8 +54,12 @@ async fn no_event(events: &mut Events) {
 }
 
 fn api_code(result: Result<impl std::fmt::Debug, ClientError>) -> ErrorCode {
+    api_error(result).code
+}
+
+fn api_error(result: Result<impl std::fmt::Debug, ClientError>) -> ApiError {
     match result {
-        Err(ClientError::Api(ApiError { code, .. })) => code,
+        Err(ClientError::Api(error)) => error,
         other => panic!("expected an API error, got {other:?}"),
     }
 }
@@ -236,6 +240,24 @@ async fn friends_join_and_chat() {
         .await
         .unwrap();
     assert_eq!(changed.topic, "Fridays at eight");
+    // One bad change refuses the whole request.
+    assert_eq!(
+        api_code(
+            owner
+                .update_channel(
+                    channel.id,
+                    ChannelChanges {
+                        name: Some("renamed".into()),
+                        slow_mode_secs: Some(7 * 60 * 60),
+                        ..Default::default()
+                    },
+                )
+                .await
+        ),
+        ErrorCode::InvalidInput
+    );
+    let unchanged = owner.snapshot().await.unwrap().channels;
+    assert!(unchanged.iter().any(|c| c.name == "game-night"));
     assert_eq!(
         api_code(
             friend
@@ -382,6 +404,20 @@ async fn messages_can_be_edited_replied_to_reacted_and_deleted() {
             .unwrap()
             .is_empty()
     );
+
+    // Reactions have a pace no person reaches, so nobody can flood everyone's
+    // events.
+    let mut refused = None;
+    for round in 0..40 {
+        if let Err(error) = cedar.react(question.id, "🎉", round % 2 == 0).await {
+            refused = Some(error);
+            break;
+        }
+    }
+    assert_eq!(
+        api_code(Err::<(), _>(refused.unwrap())),
+        ErrorCode::RateLimited
+    );
     server.shutdown().await;
 }
 
@@ -435,6 +471,15 @@ async fn direct_conversations_stay_private() {
     assert_eq!(
         api_code(cedar.history(direct.id, None, 10).await),
         ErrorCode::NotFound
+    );
+    // A message in someone else's conversation looks like no message at all.
+    let missing = api_error(cedar.edit_message(secret.id + 1000, "x").await);
+    assert_eq!(missing.code, ErrorCode::NotFound);
+    assert_eq!(api_error(cedar.edit_message(secret.id, "x").await), missing);
+    assert_eq!(api_error(cedar.delete_message(secret.id).await), missing);
+    assert_eq!(
+        api_error(cedar.react(secret.id, "👍", true).await),
+        api_error(cedar.react(secret.id + 1000, "👍", true).await)
     );
     assert!(
         cedar
@@ -569,6 +614,73 @@ async fn removed_members_can_return_but_banned_ones_cannot() {
 }
 
 #[tokio::test]
+async fn demoted_admins_invites_stop_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, _owner_events, _) = server_with_owner(dir.path()).await;
+    let (birch, _birch_events, birch_session) = join(&server, "birch").await;
+    owner
+        .set_role(birch_session.user.id, Role::Admin)
+        .await
+        .unwrap();
+    let invite = birch
+        .create_invite(server.address(), 5, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    owner
+        .set_role(birch_session.user.id, Role::Moderator)
+        .await
+        .unwrap();
+    let (stranger, _) = Client::connect(server.address()).await.unwrap();
+    assert_eq!(
+        api_code(stranger.register(&invite, "cedar", PASSWORD, DEVICE).await),
+        ErrorCode::InvalidCredentials
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn registering_without_an_invite_reveals_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, _owner_events, _) = server_with_owner(dir.path()).await;
+    join(&server, "birch").await;
+    let (_cedar, _, cedar) = join(&server, "cedar").await;
+    owner.remove_member(cedar.user.id, true).await.unwrap();
+
+    let invite = server
+        .create_invite(1, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let mut bogus = invite.clone();
+    bogus.code = "NotAnInviteNotAnInvite".into();
+    let (snoop, _) = Client::connect(server.address()).await.unwrap();
+    for name in ["birch", "cedar", "dawn"] {
+        assert_eq!(
+            api_code(snoop.register(&bogus, name, PASSWORD, DEVICE).await),
+            ErrorCode::InvalidCredentials,
+            "without an invite, {name} looks like any other name"
+        );
+    }
+    // With an invite, a banned name looks taken unless you know its password.
+    assert_eq!(
+        api_code(
+            snoop
+                .register(&invite, "cedar", "somebody else's password", DEVICE)
+                .await
+        ),
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        api_code(snoop.register(&invite, "cedar", PASSWORD, DEVICE).await),
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        api_code(snoop.register(&invite, "birch", PASSWORD, DEVICE).await),
+        ErrorCode::Conflict
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn images_and_the_gif_library() {
     let dir = tempfile::tempdir().unwrap();
     let (server, owner, _owner_events, _) = server_with_owner(dir.path()).await;
@@ -597,6 +709,18 @@ async fn images_and_the_gif_library() {
     assert_eq!(image::load_from_memory(&full).unwrap().width(), 640);
     let thumb = birch.download(photo.id, true).await.unwrap();
     assert_eq!(image::load_from_memory(&thumb).unwrap().width(), 480);
+    // A photo far bigger than what a connection may send before logging in.
+    let mut seed = 7u32;
+    let noisy = image::RgbImage::from_fn(800, 800, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let [r, g, b, _] = seed.to_le_bytes();
+        image::Rgb([r, g, b])
+    });
+    let mut big = std::io::Cursor::new(Vec::new());
+    noisy.write_to(&mut big, image::ImageFormat::Png).unwrap();
+    assert!(big.get_ref().len() > 1024 * 1024);
+    let uploaded = owner.upload("noise.png", big.get_ref()).await.unwrap();
+    assert_eq!(uploaded.width, 800);
     assert!(
         owner.upload("notes.txt", b"just text").await.is_err(),
         "only images"
@@ -608,6 +732,25 @@ async fn images_and_the_gif_library() {
         ErrorCode::NotFound
     );
     assert!(!dir.path().join("media").join(photo.id.to_string()).exists());
+
+    // A GIF shared in a private conversation stays out of the library,
+    // unless whoever uploaded it adds it.
+    let owner_id = owner.snapshot().await.unwrap().me.id;
+    let direct = birch.open_direct(vec![owner_id]).await.unwrap();
+    let private = birch.upload("private.gif", &gif()).await.unwrap();
+    birch
+        .send_message(direct.id, "just for you", None, vec![private.id])
+        .await
+        .unwrap();
+    assert!(owner.download(private.id, false).await.is_ok());
+    assert_eq!(
+        api_code(owner.add_gif(private.id, vec!["mine".into()]).await),
+        ErrorCode::Forbidden
+    );
+    birch
+        .add_gif(private.id, vec!["shared".into()])
+        .await
+        .unwrap();
 
     // GIF library: add once, find by tag, send again from anyone.
     let animation = birch.upload("dance.gif", &gif()).await.unwrap();
@@ -675,6 +818,89 @@ async fn requests_need_login() {
         api_code(client.upload("x.png", &png()).await),
         ErrorCode::Unauthenticated
     );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_address_gets_a_share_of_the_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let mut open = Vec::new();
+    for _ in 0..16 {
+        open.push(Client::connect(server.address()).await.unwrap());
+    }
+    assert!(
+        Client::connect(server.address()).await.is_err(),
+        "the 17th from one address is refused"
+    );
+    let (first, _) = open.remove(0);
+    first.close().await;
+    let mut again = None;
+    for _ in 0..50 {
+        if let Ok(connected) = Client::connect(server.address()).await {
+            again = Some(connected);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(again.is_some(), "a closed connection frees its place");
+
+    // Before logging in, requests must be small.
+    let (client, _) = &open[0];
+    let huge = client
+        .login("ash", &"x".repeat(100_000), DEVICE)
+        .await
+        .unwrap_err();
+    assert!(
+        !matches!(
+            huge,
+            ClientError::Api(ApiError {
+                code: ErrorCode::InvalidCredentials,
+                ..
+            })
+        ),
+        "refused before it is read, got {huge:?}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconnecting_apps_are_not_mistaken_for_password_guessing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _owner, _owner_events, _) = server_with_owner(dir.path()).await;
+    let (birch, _, _) = join(&server, "birch").await;
+    let (client, _) = Client::connect(server.address()).await.unwrap();
+    let session = client.login("ash", PASSWORD, DEVICE).await.unwrap();
+    client.close().await;
+
+    // Many devices behind one address come back after a restart.
+    for _ in 0..15 {
+        let (device, _) = Client::connect(server.address()).await.unwrap();
+        device.resume(&session.token).await.unwrap();
+        device.close().await;
+    }
+
+    // Password logins keep their own, strict limit.
+    let (guesser, _) = Client::connect(server.address()).await.unwrap();
+    let mut codes = Vec::new();
+    for _ in 0..10 {
+        codes.push(api_code(
+            guesser.login("ash", "not the password", DEVICE).await,
+        ));
+    }
+    assert_eq!(codes.last(), Some(&ErrorCode::RateLimited));
+
+    // Checking the password with a session is paced per account too.
+    let mut codes = Vec::new();
+    for _ in 0..6 {
+        codes.push(api_code(
+            birch
+                .change_password("not the password", "another long password")
+                .await,
+        ));
+    }
+    assert_eq!(codes[0], ErrorCode::InvalidCredentials);
+    assert_eq!(codes[5], ErrorCode::RateLimited);
     server.shutdown().await;
 }
 
@@ -774,6 +1000,245 @@ async fn account_controls() {
     let plan = owner.deletion_plan().await.unwrap();
     assert_eq!(plan.new_owner, Some(cedar.user.id));
     owner.delete_account(PASSWORD).await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn deleting_an_account_leaves_other_peoples_images_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, mut owner_events, _) = server_with_owner(dir.path()).await;
+    let (birch, _birch_events, _) = join(&server, "birch").await;
+    let (cedar, _cedar_events, cedar_session) = join(&server, "cedar").await;
+    let general = general(&owner).await;
+    let file = |id: i64| dir.path().join("media").join(id.to_string());
+
+    // Birch's GIF goes in the library and gets used by everyone.
+    let dance = birch.upload("dance.gif", &gif()).await.unwrap();
+    let gif = birch.add_gif(dance.id, vec!["dance".into()]).await.unwrap();
+    let from_birch = birch
+        .send_message(general, "look", None, vec![dance.id])
+        .await
+        .unwrap();
+    let from_owner = owner
+        .send_message(general, "ha", None, vec![dance.id])
+        .await
+        .unwrap();
+    cedar
+        .send_message(general, "me too", None, vec![dance.id])
+        .await
+        .unwrap();
+    // Cedar's own picture, and a call in a conversation with the owner.
+    let photo = cedar.upload("cedar.png", &png()).await.unwrap();
+    cedar
+        .send_message(general, "", None, vec![photo.id])
+        .await
+        .unwrap();
+    let owner_id = owner.snapshot().await.unwrap().me.id;
+    let direct = cedar.open_direct(vec![owner_id]).await.unwrap();
+    let shared = owner.upload("for-cedar.png", &png()).await.unwrap();
+    owner
+        .send_message(direct.id, "", None, vec![shared.id])
+        .await
+        .unwrap();
+    owner.join_call(direct.id, [1; 32]).await.unwrap();
+    cedar.join_call(direct.id, [2; 32]).await.unwrap();
+
+    cedar.delete_account(PASSWORD).await.unwrap();
+    wait_for(&mut owner_events, |event| match event {
+        Event::MemberDeleted(id) if id == cedar_session.user.id => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // The GIF is still in the library and on everyone else's messages.
+    let library = owner.search_gifs("dance").await.unwrap();
+    assert_eq!(
+        library.iter().map(|g| g.id).collect::<Vec<_>>(),
+        vec![gif.id]
+    );
+    let history = owner.history(general, None, 10).await.unwrap();
+    for sent in [&from_birch, &from_owner] {
+        let kept = history.iter().find(|m| m.id == sent.id).unwrap();
+        assert_eq!(kept.attachments, vec![dance.clone()]);
+    }
+    assert!(owner.download(dance.id, false).await.is_ok());
+    assert!(file(dance.id).exists());
+    // Cedar's own picture is gone, and so is the emptied conversation with
+    // its images and its call.
+    assert_eq!(
+        api_code(owner.download(photo.id, false).await),
+        ErrorCode::NotFound
+    );
+    assert!(!file(photo.id).exists());
+    assert!(!file(shared.id).exists());
+    let snapshot = owner.snapshot().await.unwrap();
+    assert!(!snapshot.channels.iter().any(|c| c.id == direct.id));
+    assert!(snapshot.calls.is_empty());
+    server.shutdown().await;
+}
+
+/// A bare QUIC client that never accepts the server's event stream, like an
+/// app that stalled or stopped reading: only the server closing the
+/// connection can shut it out.
+mod stalled {
+    use std::sync::Arc;
+
+    use campfire_client::proto::{
+        ALPN, MAX_MESSAGE_BYTES, Request, Response, SERVER_NAME, ServerAddress, read_frame,
+        write_frame,
+    };
+    use rustls::DigitallySignedStruct;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+    /// Trusts any certificate; fine for a test on localhost.
+    #[derive(Debug)]
+    struct AnyCertificate(Arc<CryptoProvider>);
+
+    impl ServerCertVerifier for AnyCertificate {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    pub async fn connect(server: &ServerAddress) -> quinn::Connection {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let mut config = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+        ));
+        let mut transport = quinn::TransportConfig::default();
+        // The server can never open the event stream.
+        transport.max_concurrent_uni_streams(0u8.into());
+        config.transport_config(Arc::new(transport));
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(config);
+        let remote = tokio::net::lookup_host(&server.authority)
+            .await
+            .unwrap()
+            .next()
+            .unwrap();
+        endpoint
+            .connect(remote, SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap()
+    }
+
+    pub async fn request(connection: &quinn::Connection, request: &Request) -> Response {
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        write_frame(&mut send, request).await.unwrap();
+        send.finish().unwrap();
+        read_frame(&mut recv, MAX_MESSAGE_BYTES)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn banned_members_are_shut_out_even_if_they_stop_reading() {
+    use campfire_client::proto::{Request, Response};
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, mut owner_events, _) = server_with_owner(dir.path()).await;
+    let voice = owner.create_channel("hangout", true).await.unwrap();
+    let invite = server
+        .create_invite(1, Duration::from_secs(3600))
+        .await
+        .unwrap();
+
+    let mallory = stalled::connect(server.address()).await;
+    let Response::Session { user, .. } = stalled::request(
+        &mallory,
+        &Request::Register {
+            invite: invite.code.clone(),
+            username: "mallory".into(),
+            password: PASSWORD.into(),
+            device: DEVICE.into(),
+        },
+    )
+    .await
+    else {
+        panic!("mallory registers");
+    };
+    let joined = stalled::request(
+        &mallory,
+        &Request::JoinCall {
+            channel: voice.id,
+            public_key: [9; 32],
+        },
+    )
+    .await;
+    assert!(matches!(joined, Response::Call { .. }));
+    wait_for(&mut owner_events, |event| match event {
+        Event::CallChanged { participants, .. } if participants.len() == 1 => Some(()),
+        _ => None,
+    })
+    .await;
+
+    owner.remove_member(user.id, true).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), mallory.closed())
+        .await
+        .expect("the server closes the connection");
+    match closed {
+        quinn::ConnectionError::ApplicationClosed(reason) => {
+            assert_eq!(reason.error_code.into_inner(), u64::from(close::BANNED));
+        }
+        other => panic!("expected a close from the server, got {other:?}"),
+    }
+    // And takes the connection out of its call.
+    wait_for(&mut owner_events, |event| match event {
+        Event::CallChanged { participants, .. } if participants.is_empty() => Some(()),
+        _ => None,
+    })
+    .await;
+    assert!(owner.snapshot().await.unwrap().calls.is_empty());
     server.shutdown().await;
 }
 

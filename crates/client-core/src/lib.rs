@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use campfire_proto::{
-    ALPN, ApiError, Attachment, Channel, ChannelChanges, ChannelId, DeletionPlan, Event, Gif,
-    GifId, InviteInfo, InviteLink, MAX_EVENT_BYTES, MAX_MESSAGE_BYTES, MediaId, Message, MessageId,
-    NotifyMode, Request, Response, Role, SERVER_NAME, SealedKey, ServerAddress, ServerChanges,
-    ServerInfo, SessionInfo, Snapshot, User, UserId, VoiceParticipant, WireError, close, decode,
-    read_frame, write_frame,
+    ALPN, ApiError, Attachment, Channel, ChannelChanges, ChannelId, CodeStep, DeletionPlan, Event,
+    Gif, GifId, InviteInfo, InviteLink, MAX_EVENT_BYTES, MAX_MESSAGE_BYTES, MediaId, Message,
+    MessageId, NotifyMode, Request, Response, Role, SERVER_NAME, SealedKey, ServerAddress,
+    ServerChanges, ServerInfo, SessionInfo, Snapshot, User, UserId, VoiceParticipant, WireError,
+    close, decode, read_frame, write_frame,
 };
 use quinn::VarInt;
 use tokio::sync::mpsc;
@@ -97,6 +97,7 @@ const MEDIA_QUEUE: usize = 512;
 pub struct Client {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
+    calls: Calls,
 }
 
 fn client_config(
@@ -167,6 +168,7 @@ impl Client {
                         Client {
                             endpoint,
                             connection,
+                            calls: Calls::default(),
                         },
                         events,
                     ));
@@ -575,11 +577,15 @@ impl Client {
     // ----- Calls -----
 
     /// Join a call; returns this device's slot and everyone in the call.
+    /// Joining and leaving reach the server in the order they're called
+    /// (each waits for the one before to be answered), so leaving while a
+    /// join is on its way can't be overtaken by it.
     pub async fn join_call(
         &self,
         channel: ChannelId,
         public_key: [u8; 32],
     ) -> Result<(u16, Vec<VoiceParticipant>), ClientError> {
+        let _turn = self.calls.order.lock().await;
         match self
             .request(&Request::JoinCall {
                 channel,
@@ -593,7 +599,13 @@ impl Client {
     }
 
     pub async fn leave_call(&self) -> Result<(), ClientError> {
+        let _turn = self.calls.order.lock().await;
         self.ok(Request::LeaveCall).await
+    }
+
+    /// Take a step of the call code for `round`.
+    pub async fn call_code(&self, round: u32, step: CodeStep) -> Result<(), ClientError> {
+        self.ok(Request::CallCode { round, step }).await
     }
 
     pub async fn call_state(
@@ -625,18 +637,20 @@ impl Client {
         Ok(())
     }
 
-    /// Start receiving forwarded media. Call once per connection.
+    /// Start receiving forwarded media. One reader serves the connection:
+    /// calling this again (for the next call on the same connection) moves
+    /// everything to the new receiver, and the old one ends.
     pub fn media(&self) -> Media {
         let (sender, receiver) = mpsc::channel(MEDIA_QUEUE);
-        let connection = self.connection.clone();
-        tokio::spawn(async move {
-            while let Ok(datagram) = connection.read_datagram().await {
-                // A full queue means playback is behind: drop, don't wait.
-                if let Err(mpsc::error::TrySendError::Closed(_)) = sender.try_send(datagram) {
-                    return;
-                }
-            }
-        });
+        let mut route = lock(&self.calls.media);
+        route.sender = Some(sender);
+        if !route.reading {
+            route.reading = true;
+            tokio::spawn(read_media(
+                self.connection.clone(),
+                self.calls.media.clone(),
+            ));
+        }
         receiver
     }
 
@@ -782,6 +796,46 @@ where
             Ok(Frame::Skipped)
         }
     }
+}
+
+/// A connection's call bookkeeping.
+#[derive(Default)]
+struct Calls {
+    /// Held while joining or leaving, so those go out one at a time.
+    order: tokio::sync::Mutex<()>,
+    media: Arc<std::sync::Mutex<MediaRoute>>,
+}
+
+/// Where the connection's one media reader puts what arrives.
+#[derive(Default)]
+struct MediaRoute {
+    sender: Option<mpsc::Sender<bytes::Bytes>>,
+    reading: bool,
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Read the connection's datagrams until it closes, or until nobody wants
+/// them any more.
+async fn read_media(connection: quinn::Connection, route: Arc<std::sync::Mutex<MediaRoute>>) {
+    while let Ok(datagram) = connection.read_datagram().await {
+        let mut route = lock(&route);
+        let sent = route
+            .sender
+            .as_ref()
+            .map(|sender| sender.try_send(datagram));
+        // A full queue means playback is behind: drop, don't wait.
+        if let None | Some(Err(mpsc::error::TrySendError::Closed(_))) = sent {
+            route.sender = None;
+            route.reading = false;
+            return;
+        }
+    }
+    lock(&route).reading = false;
 }
 
 async fn read_events(connection: quinn::Connection, sender: mpsc::Sender<Event>) {

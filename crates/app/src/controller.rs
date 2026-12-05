@@ -678,6 +678,7 @@ impl Controller {
     }
 
     pub fn session_ended(&mut self, key: ServerKey, reason: String) {
+        self.end_call_on(key);
         if let Some(server) = self.server_mut(key) {
             server.logged_out = true;
             server.client = None;

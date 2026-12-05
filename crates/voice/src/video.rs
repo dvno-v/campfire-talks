@@ -21,7 +21,7 @@ use openh264::encoder::{
 use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
 
 /// Bytes of picture per datagram, leaving room for headers and encryption.
-const PIECE: usize = 1100;
+pub(crate) const PIECE: usize = 1100;
 /// Picture number (u32), piece index and count (u16 each), flags (u8).
 const HEADER: usize = 9;
 const KEYFRAME: u8 = 1;

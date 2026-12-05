@@ -22,7 +22,7 @@ pub use wire::{WireError, decode, encode, read_frame, write_frame};
 use serde::{Deserialize, Serialize};
 
 /// ALPN identifier; bumped whenever the protocol changes incompatibly.
-pub const ALPN: &[u8] = b"campfire/2";
+pub const ALPN: &[u8] = b"campfire/3";
 /// TLS server name used on every connection. Trust comes from the pinned
 /// fingerprint, not from this name.
 pub const SERVER_NAME: &str = "campfire";
@@ -329,6 +329,24 @@ pub struct VoiceParticipant {
     pub sharing_screen: bool,
     /// X25519 public key for this call, for sealing media keys to them.
     pub public_key: [u8; 32],
+    /// The call code's round: the same for everyone in the call, and new
+    /// whenever someone joins or leaves. See docs/CALLS.md.
+    pub round: u32,
+    /// This member's call-code commitment for `round`, once sent.
+    pub commitment: Option<[u8; 32]>,
+    /// The random value behind `commitment`, once revealed.
+    pub reveal: Option<[u8; 32]>,
+}
+
+/// One step of the call code's commit-then-reveal exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CodeStep {
+    /// A hash binding this device's slot, public key, and a fresh random
+    /// value, sent before seeing anyone else's value.
+    Commit([u8; 32]),
+    /// The random value itself, sent once everyone else's commitment has
+    /// arrived.
+    Reveal([u8; 32]),
 }
 
 /// A media key sealed to one participant. The server passes it on without
@@ -550,6 +568,12 @@ pub enum Request {
     WatchScreen {
         slot: Option<u16>,
     },
+    /// A step of the call code for `round`; one for an earlier round is
+    /// ignored.
+    CallCode {
+        round: u32,
+        step: CodeStep,
+    },
 
     // ----- GIF library -----
     /// Library entries matching every word of `query` against their tags,
@@ -680,7 +704,8 @@ pub enum Event {
     ServerUpdated(ServerInfo),
     GifAdded(Gif),
     GifRemoved(GifId),
-    /// Who is in a call changed, or someone muted or started sharing.
+    /// Who is in a call changed, or someone muted, started sharing, or took
+    /// a step of the call code.
     CallChanged {
         channel: ChannelId,
         participants: Vec<VoiceParticipant>,

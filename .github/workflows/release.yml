@@ -127,7 +127,7 @@ jobs:
       - name: Install NASM
         if: runner.os == 'Windows'
         run: |
-          choco install nasm --no-progress -y
+          choco install nasm --version 3.2.0 --no-progress -y
           echo "C:\Program Files\NASM" >> "$GITHUB_PATH"
       - name: Check NASM
         if: runner.os != 'macOS' && runner.arch == 'X64'
@@ -167,8 +167,9 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # Built the same way as the android job in rust.yml, except that a release
-  # must be signed with the project key: there is no throwaway-key fallback.
+  # Built the same way as the android job in rust.yml, except for the key:
+  # development builds use a throwaway one, and only this job gets the
+  # project key, which every release must be signed with.
   android:
     needs: meta
     runs-on: ubuntu-latest
@@ -193,8 +194,9 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --target aarch64-linux-android
           rustup default stable
+      # Pinned, since it runs with the signing key at hand.
       - name: Install cargo-apk2
-        run: cargo install cargo-apk2 --locked
+        run: cargo install cargo-apk2 --version 1.5.0 --locked
       - name: Build and sign APK
         working-directory: crates/app
         env:

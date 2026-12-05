@@ -169,6 +169,16 @@ pub fn move_to_back() {
     });
 }
 
+/// Whether the question [`ask_for_microphone`] put up has been answered
+/// (or none was needed).
+pub fn microphone_answered() -> bool {
+    call(|env, activity| {
+        env.call_method(activity, "microphoneAnswered", "()Z", &[])?
+            .z()
+    })
+    .unwrap_or(true)
+}
+
 pub fn notify(title: &str, text: &str) {
     call(|env, activity| {
         let title = env.new_string(title)?;

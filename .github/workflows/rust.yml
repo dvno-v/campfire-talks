@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install toolchain
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - name: Install system libraries for the app
@@ -52,31 +54,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install toolchain
         run: |
           rustup toolchain install stable --profile minimal --target aarch64-linux-android
           rustup default stable
       - name: Install cargo-apk2
-        run: cargo install cargo-apk2 --locked
-      - name: Prepare signing key
-        env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: cargo install cargo-apk2 --version 1.5.0 --locked
+      - name: Make a throwaway signing key
         run: |
-          # With the repository secrets set, every build is signed with the
-          # same key and installs as an update. Without them a throwaway key
-          # is made, so the previous build must be uninstalled first.
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/campfire.keystore"
-            echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
-          else
-            password=$(openssl rand -hex 16)
-            keytool -genkeypair -keystore "$RUNNER_TEMP/campfire.keystore" -alias campfire \
-              -keyalg RSA -keysize 3072 -validity 10000 -storepass "$password" \
-              -dname "CN=Campfire throwaway build key" -noprompt
-            echo "::add-mask::$password"
-            echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=$password" >> "$GITHUB_ENV"
-          fi
+          # Development builds never see the release key, which only the
+          # release workflow uses. A key made for this run alone means a
+          # development build can't install as an update to a release, or
+          # to an earlier development build: uninstall that one first.
+          password=$(openssl rand -hex 16)
+          echo "::add-mask::$password"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/campfire.keystore" -alias campfire \
+            -keyalg RSA -keysize 3072 -validity 10000 -storepass "$password" \
+            -dname "CN=Campfire throwaway build key" -noprompt
+          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=$password" >> "$GITHUB_ENV"
           echo "CARGO_APK_RELEASE_KEYSTORE=$RUNNER_TEMP/campfire.keystore" >> "$GITHUB_ENV"
       - name: Build APK
         working-directory: crates/app
@@ -93,7 +90,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: cargo install cargo-audit --version 0.23.0 --locked
       - name: Check dependencies against the RustSec advisory database
         run: cargo audit

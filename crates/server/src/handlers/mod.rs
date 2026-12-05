@@ -113,7 +113,7 @@ async fn run(
             device,
         } => {
             let attempt = account::register(state, invite, username, password, device);
-            account::authenticate(state, conn, attempt).await?
+            account::authenticate(state, conn, &state.auth_limiter, attempt).await?
         }
         R::Login {
             username,
@@ -121,10 +121,11 @@ async fn run(
             device,
         } => {
             let attempt = account::login(state, username, password, device);
-            account::authenticate(state, conn, attempt).await?
+            account::authenticate(state, conn, &state.auth_limiter, attempt).await?
         }
         R::Resume { token } => {
-            account::authenticate(state, conn, account::resume(state, token)).await?
+            let attempt = account::resume(state, token);
+            account::authenticate(state, conn, &state.resume_limiter, attempt).await?
         }
         R::Logout => account::logout(state, conn).await?,
         other => {
@@ -225,6 +226,7 @@ async fn authed_request(
         } => calls::set_state(state, conn, muted, deafened, sharing_screen)?,
         R::ShareKeys { keys } => calls::share_keys(state, conn, keys)?,
         R::WatchScreen { slot } => calls::watch(state, conn, slot)?,
+        R::CallCode { round, step } => calls::code(state, conn, round, step)?,
         R::SearchGifs { query } => media::search_gifs(state, query).await?,
         R::AddGif { media, tags } => media::add_gif(state, user, media, tags).await?,
         R::RemoveGif { id } => media::remove_gif(state, user, id).await?,
@@ -276,9 +278,35 @@ fn is_unique_violation(error: &rusqlite::Error) -> bool {
         if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
 }
 
-/// Run CPU-heavy work, such as password hashing, off the async threads.
+/// Refuse a member who makes changes faster than any person would.
+fn pace(limiter: &crate::auth::RateLimiter<UserId>, user: UserId) -> Outcome<()> {
+    if limiter.allow(user) {
+        Ok(())
+    } else {
+        Err(fail(
+            ErrorCode::RateLimited,
+            "you're doing that very fast; wait a few seconds",
+        ))
+    }
+}
+
+/// Run CPU-heavy work off the async threads.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(work)
         .await
         .expect("blocking work panicked")
+}
+
+/// Hash or check a password off the async threads, a few at a time however
+/// many arrive at once.
+async fn hashing<T: Send + 'static>(
+    state: &State,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Outcome<T> {
+    let _permit = state
+        .password_jobs
+        .acquire()
+        .await
+        .map_err(|error| Failure::Internal(error.into()))?;
+    Ok(blocking(work).await)
 }

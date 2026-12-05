@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use campfire_server::proto::ServerChanges;
+use config::Passphrases;
 use hosting::{Command, Poster, Update};
 use remote::RemoteCommand;
 use slint::{
@@ -29,10 +30,15 @@ slint::include_modules!();
 
 const NOTICE_TIME: Duration = Duration::from_secs(6);
 const GB: u64 = 1_000_000_000;
+/// How long the window waits, in the background, for the system's password
+/// store to say whether a backup passphrase is saved.
+const PASSPHRASE_LOOKUP: Duration = Duration::from_secs(10 * 60);
 
 thread_local! {
     static NOTICE_TIMER: Timer = Timer::default();
     static KEEP_IN_TRAY: RefCell<bool> = const { RefCell::new(true) };
+    /// Someone has used the owner link since the server started.
+    static OWNER_CLAIMED: RefCell<bool> = const { RefCell::new(false) };
 }
 
 fn data_dir() -> PathBuf {
@@ -75,26 +81,41 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     });
-    let worker = runtime.spawn(hosting::run(data_dir.clone(), receiver, post.clone()));
+    let passphrases = Passphrases::new(&data_dir);
+    let worker = runtime.spawn(hosting::run(
+        data_dir.clone(),
+        receiver,
+        post.clone(),
+        passphrases.clone(),
+    ));
     let (remote, remote_receiver) = mpsc::unbounded_channel();
-    let remote_worker = runtime.spawn(remote::run(data_dir.clone(), remote_receiver, post));
+    let remote_worker = runtime.spawn(remote::run(
+        data_dir.clone(),
+        remote_receiver,
+        post.clone(),
+        passphrases.clone(),
+    ));
 
     let host = ui.global::<Host>();
+    // After an upgrade the login entry may still point at the old copy.
+    if !cfg!(debug_assertions) && std::env::var_os("CAMPFIRE_HOST_DIR").is_none() {
+        system::autostart::refresh();
+    }
     host.set_start_on_login(system::autostart::enabled());
     if let Some(key) = vps::default_key() {
         host.set_vps_key(key.display().to_string().into());
     }
     host.set_backup_folder(config::default_backup_folder().display().to_string().into());
-    host.set_has_passphrase(config::load_passphrase(&data_dir).is_some());
     let vps_profile = vps::load_profile(&data_dir);
     match config::load(&data_dir) {
         Some(saved) => {
             host.set_screen("hosting".into());
             host.set_server_name(saved.name.clone().into());
             host.set_advertise_override(saved.advertise_override.clone().into());
-            show_backup_settings(&ui, &data_dir, &saved);
+            show_backup_settings(&ui, &saved);
             KEEP_IN_TRAY.with(|keep| *keep.borrow_mut() = saved.keep_in_tray);
             host.set_keep_in_tray(saved.keep_in_tray);
+            host.set_working(true);
             let _ = commands.send(Command::Start(saved));
         }
         None => match &vps_profile {
@@ -108,7 +129,14 @@ fn main() -> Result<(), slint::PlatformError> {
             None => host.set_screen("setup".into()),
         },
     }
-    wire(&ui, &tray, &commands, &remote, &data_dir, &logs);
+    // The password store may ask to be unlocked first; the server is already
+    // starting meanwhile, and the window works.
+    let lookup = passphrases.clone();
+    runtime.spawn(async move {
+        let found = lookup.get(PASSPHRASE_LOOKUP).await.is_some();
+        post(Update::HasPassphrase(found));
+    });
+    wire(&ui, &tray, &commands, &remote, &data_dir, &passphrases);
 
     // Show the activity log while it's open.
     let log_timer = Timer::default();
@@ -159,11 +187,10 @@ fn main() -> Result<(), slint::PlatformError> {
     Ok(())
 }
 
-fn show_backup_settings(ui: &HostWindow, data_dir: &Path, saved: &config::HostConfig) {
+fn show_backup_settings(ui: &HostWindow, saved: &config::HostConfig) {
     let host = ui.global::<Host>();
     host.set_backup_folder(saved.backup_folder().display().to_string().into());
     host.set_daily_backups(saved.daily_backups);
-    host.set_has_passphrase(config::load_passphrase(data_dir).is_some());
     host.set_last_backup(
         saved
             .last_backup
@@ -198,10 +225,9 @@ fn wire(
     commands: &Commands,
     remote: &Remote,
     data_dir: &Path,
-    logs: &system::LogBuffer,
+    passphrases: &Passphrases,
 ) {
     let host = ui.global::<Host>();
-    let _ = logs;
     wire_vps(ui, remote);
 
     let (weak, sender, dir) = (ui.as_weak(), commands.clone(), data_dir.to_path_buf());
@@ -230,7 +256,8 @@ fn wire(
         }
         host.set_server_name(name.into());
         host.set_screen("hosting".into());
-        show_backup_settings(&ui, &dir, &saved);
+        show_backup_settings(&ui, &saved);
+        host.set_working(true);
         let _ = sender.send(Command::Start(saved));
     });
 
@@ -241,15 +268,16 @@ fn wire(
         }
     });
 
-    let (sender, dir) = (commands.clone(), data_dir.to_path_buf());
+    let (weak, sender, dir) = (ui.as_weak(), commands.clone(), data_dir.to_path_buf());
     host.on_start_server(move || {
-        if let Some(saved) = config::load(&dir) {
-            let _ = sender.send(Command::Start(saved));
-        }
+        let Some(ui) = weak.upgrade() else { return };
+        start_local(&ui, &sender, &dir);
     });
 
-    let sender = commands.clone();
+    let (weak, sender) = (ui.as_weak(), commands.clone());
     host.on_stop_server(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.global::<Host>().set_working(true);
         let _ = sender.send(Command::Stop);
     });
 
@@ -257,14 +285,21 @@ fn wire(
     host.on_new_invite(move || {
         let Some(ui) = weak.upgrade() else { return };
         let host = ui.global::<Host>();
-        let (uses, days) = (
-            host.get_invite_uses().max(1) as u32,
-            host.get_invite_days().max(1) as u64,
-        );
+        if host.get_inviting() {
+            return;
+        }
+        host.set_inviting(true);
+        let uses = host.get_invite_uses().max(1) as u32;
+        let hours = host.get_invite_hours().max(1) as u64;
         if host.get_screen() == "vps" {
+            // The server's own invite command counts in whole days.
+            if hours < 24 {
+                host.set_invite_hours(24);
+            }
+            let days = (hours / 24).max(1);
             let _ = remote_sender.send(RemoteCommand::Invite { uses, days });
         } else {
-            let _ = sender.send(Command::NewInvite { uses, days });
+            let _ = sender.send(Command::NewInvite { uses, hours });
         }
     });
 
@@ -301,9 +336,14 @@ fn wire(
     });
 
     // Backups.
-    let sender = commands.clone();
+    let (weak, sender) = (ui.as_weak(), commands.clone());
     host.on_back_up_now(move || {
-        let _ = sender.send(Command::BackUp);
+        let Some(ui) = weak.upgrade() else { return };
+        let host = ui.global::<Host>();
+        if !host.get_backing_up() {
+            host.set_backing_up(true);
+            let _ = sender.send(Command::BackUp);
+        }
     });
 
     let (weak, dir) = (ui.as_weak(), data_dir.to_path_buf());
@@ -317,7 +357,7 @@ fn wire(
             && let Some(saved) = config::update(&dir, |saved| saved.backup_folder = Some(folder))
             && let Some(ui) = weak.upgrade()
         {
-            show_backup_settings(&ui, &dir, &saved);
+            show_backup_settings(&ui, &saved);
         }
     });
 
@@ -333,7 +373,7 @@ fn wire(
     let (weak, dir) = (ui.as_weak(), data_dir.to_path_buf());
     host.on_set_daily_backups(move |on| {
         let Some(ui) = weak.upgrade() else { return };
-        if on && config::load_passphrase(&dir).is_none() {
+        if on && !ui.global::<Host>().get_has_passphrase() {
             ui.global::<Host>().set_daily_backups(false);
             notice(&ui, "Set a backup passphrase first.");
             ui.global::<Host>().invoke_ask_passphrase();
@@ -349,13 +389,18 @@ fn wire(
         host.set_passphrase(SharedString::new());
         host.set_passphrase_again(SharedString::new());
         host.set_dialog_error(SharedString::new());
+        host.set_dialog_progress(SharedString::new());
+        host.set_dialog_busy(false);
         host.set_dialog("passphrase".into());
     });
 
-    let (weak, dir) = (ui.as_weak(), data_dir.to_path_buf());
+    let (weak, passphrases) = (ui.as_weak(), passphrases.clone());
     host.on_save_passphrase(move || {
         let Some(ui) = weak.upgrade() else { return };
         let host = ui.global::<Host>();
+        if host.get_dialog_busy() {
+            return;
+        }
         let passphrase = host.get_passphrase().to_string();
         if passphrase.chars().count() < 8 {
             host.set_dialog_error("Use at least 8 characters; longer is better.".into());
@@ -365,15 +410,30 @@ fn wire(
             host.set_dialog_error("The two don't match.".into());
             return;
         }
-        if let Err(error) = config::save_passphrase(&dir, &passphrase) {
-            host.set_dialog_error(format!("Couldn't save it: {error}").into());
-            return;
-        }
-        host.set_passphrase(SharedString::new());
-        host.set_passphrase_again(SharedString::new());
-        host.set_has_passphrase(true);
-        host.set_dialog("".into());
-        notice(&ui, "Passphrase saved. Write it down somewhere safe too.");
+        host.set_dialog_error(SharedString::new());
+        host.set_dialog_busy(true);
+        host.set_dialog_progress("Saving…".into());
+        // The password store may ask to be unlocked; keep the window
+        // working meanwhile.
+        let (weak, passphrases) = (weak.clone(), passphrases.clone());
+        std::thread::spawn(move || {
+            let result = passphrases.save(&passphrase);
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let host = ui.global::<Host>();
+                host.set_dialog_busy(false);
+                host.set_dialog_progress(SharedString::new());
+                if let Err(error) = result {
+                    host.set_dialog_error(format!("Couldn't save it: {error}").into());
+                    return;
+                }
+                host.set_passphrase(SharedString::new());
+                host.set_passphrase_again(SharedString::new());
+                host.set_has_passphrase(true);
+                host.set_dialog("".into());
+                notice(&ui, "Passphrase saved. Write it down somewhere safe too.");
+            });
+        });
     });
 
     let weak = ui.as_weak();
@@ -394,9 +454,15 @@ fn wire(
     host.on_restore(move || {
         let Some(ui) = weak.upgrade() else { return };
         let host = ui.global::<Host>();
+        if host.get_dialog_busy() {
+            return;
+        }
         let file = PathBuf::from(host.get_restore_file().as_str());
         let passphrase = host.get_passphrase().to_string();
-        host.set_dialog_error("Restoring…".into());
+        host.set_dialog_error(SharedString::new());
+        host.set_dialog_busy(true);
+        host.set_dialog_progress("Restoring… This can take a minute.".into());
+        host.set_working(true);
         let _ = sender.send(Command::Restore { file, passphrase });
     });
 
@@ -405,6 +471,10 @@ fn wire(
     host.on_save_settings(move || {
         let Some(ui) = weak.upgrade() else { return };
         let host = ui.global::<Host>();
+        if host.get_saving_settings() {
+            return;
+        }
+        host.set_saving_settings(true);
         let _ = sender.send(Command::Settings(ServerChanges {
             name: None,
             message_retention_days: host.get_message_retention().parse().ok(),
@@ -437,18 +507,56 @@ fn wire(
             let _ = ui.show();
         }
     });
-    let (weak, sender, dir) = (ui.as_weak(), commands.clone(), data_dir.to_path_buf());
+    let (weak, sender, remote_sender, dir) = (
+        ui.as_weak(),
+        commands.clone(),
+        remote.clone(),
+        data_dir.to_path_buf(),
+    );
     tray.on_toggle_server(move || {
         let Some(ui) = weak.upgrade() else { return };
-        if ui.global::<Host>().get_state() == "running" {
-            let _ = sender.send(Command::Stop);
-        } else if let Some(saved) = config::load(&dir) {
-            let _ = sender.send(Command::Start(saved));
+        let host = ui.global::<Host>();
+        let running = host.get_state() == "running";
+        match host.get_screen().as_str() {
+            "vps" => {
+                // Act on the server on the VPS, not on this computer. Without
+                // a connection there is nothing to act on yet.
+                if !host.get_vps_connected() || host.get_vps_busy() {
+                    let _ = ui.show();
+                    return;
+                }
+                host.set_vps_busy(true);
+                let action = if running { "stop" } else { "start" };
+                let _ = remote_sender.send(RemoteCommand::Control(action.into()));
+            }
+            "hosting" if !host.get_working() => {
+                if running {
+                    host.set_working(true);
+                    let _ = sender.send(Command::Stop);
+                } else {
+                    start_local(&ui, &sender, &dir);
+                }
+            }
+            _ => {
+                let _ = ui.show();
+            }
         }
     });
     tray.on_quit(|| {
         let _ = slint::quit_event_loop();
     });
+}
+
+/// Start the server on this computer, once.
+fn start_local(ui: &HostWindow, sender: &Commands, dir: &Path) {
+    let host = ui.global::<Host>();
+    if host.get_working() {
+        return;
+    }
+    if let Some(saved) = config::load(dir) {
+        host.set_working(true);
+        let _ = sender.send(Command::Start(saved));
+    }
 }
 
 fn wire_vps(ui: &HostWindow, remote: &Remote) {
@@ -506,6 +614,10 @@ fn wire_vps(ui: &HostWindow, remote: &Remote) {
             }
             _ => (address.clone(), 22),
         };
+        if host.get_vps_busy() {
+            return;
+        }
+        host.set_vps_busy(true);
         host.set_setup_error(SharedString::new());
         host.set_server_name(name.clone().into());
         host.set_vps_address(host_part.clone().into());
@@ -526,26 +638,64 @@ fn wire_vps(ui: &HostWindow, remote: &Remote) {
     host.on_vps_login(move || {
         let Some(ui) = weak.upgrade() else { return };
         let host = ui.global::<Host>();
+        if host.get_vps_busy() {
+            return;
+        }
+        host.set_vps_busy(true);
         let password = Some(host.get_vps_password().to_string()).filter(|p| !p.is_empty());
         host.set_vps_password(SharedString::new());
         let _ = sender.send(RemoteCommand::Connect { password });
     });
 
-    let sender = remote.clone();
+    let (weak, sender) = (ui.as_weak(), remote.clone());
+    host.on_vps_trust_key(move || {
+        if let Some(ui) = weak.upgrade() {
+            let host = ui.global::<Host>();
+            host.set_dialog("".into());
+            host.set_vps_busy(true);
+        }
+        let _ = sender.send(RemoteCommand::TrustKey);
+    });
+    let (weak, sender) = (ui.as_weak(), remote.clone());
+    host.on_vps_distrust_key(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<Host>().set_dialog("".into());
+        }
+        let _ = sender.send(RemoteCommand::DistrustKey);
+    });
+
+    // Each of these sets the busy flag at once, so a second click does
+    // nothing while the first is on its way.
+    let (weak, sender) = (ui.as_weak(), remote.clone());
     host.on_vps_control(move |action| {
-        let _ = sender.send(RemoteCommand::Control(action.to_string()));
+        let Some(ui) = weak.upgrade() else { return };
+        let host = ui.global::<Host>();
+        if !host.get_vps_busy() {
+            host.set_vps_busy(true);
+            let _ = sender.send(RemoteCommand::Control(action.to_string()));
+        }
     });
     let sender = remote.clone();
     host.on_vps_refresh(move || {
         let _ = sender.send(RemoteCommand::Refresh);
     });
-    let sender = remote.clone();
+    let (weak, sender) = (ui.as_weak(), remote.clone());
     host.on_vps_update(move || {
-        let _ = sender.send(RemoteCommand::Update);
+        let Some(ui) = weak.upgrade() else { return };
+        let host = ui.global::<Host>();
+        if !host.get_vps_busy() {
+            host.set_vps_busy(true);
+            let _ = sender.send(RemoteCommand::Update);
+        }
     });
-    let sender = remote.clone();
+    let (weak, sender) = (ui.as_weak(), remote.clone());
     host.on_vps_backup(move || {
-        let _ = sender.send(RemoteCommand::Backup);
+        let Some(ui) = weak.upgrade() else { return };
+        let host = ui.global::<Host>();
+        if !host.get_backing_up() {
+            host.set_backing_up(true);
+            let _ = sender.send(RemoteCommand::Backup);
+        }
     });
     let (weak, sender) = (ui.as_weak(), remote.clone());
     host.on_vps_forget(move || {
@@ -566,6 +716,7 @@ fn apply(ui: &HostWindow, tray: &HostTray, update: Update) {
     let host = ui.global::<Host>();
     match update {
         Update::Starting(detail) => {
+            OWNER_CLAIMED.with(|claimed| *claimed.borrow_mut() = false);
             host.set_state("starting".into());
             host.set_state_detail(detail.into());
         }
@@ -574,29 +725,38 @@ fn apply(ui: &HostWindow, tray: &HostTray, update: Update) {
             local,
             public,
             port_ok,
-            port_summary,
+            port_headline,
             port_advice,
+            port_details,
         } => {
-            let owner_link = owner_link.unwrap_or_default();
-            host.set_owner_qr(qr_image(&owner_link));
-            host.set_owner_link(owner_link.into());
+            let owner_link = owner_link
+                .filter(|_| !OWNER_CLAIMED.with(|claimed| *claimed.borrow()))
+                .unwrap_or_default();
+            if owner_link.as_str() != host.get_owner_link().as_str() {
+                host.set_owner_qr(qr_image(&owner_link));
+                host.set_owner_link(owner_link.into());
+            }
             host.set_local_address(local.into());
             host.set_public_address(public.into());
             host.set_port_ok(port_ok);
-            host.set_port_summary(port_summary.into());
+            host.set_port_headline(port_headline.into());
             host.set_port_advice(port_advice.into());
+            host.set_port_details(port_details.into());
             host.set_state("running".into());
+            host.set_working(false);
             tray.set_running(true);
         }
         Update::Stopped => {
             host.set_state("stopped".into());
             host.set_state_detail("Stopped. Friends can't connect until you start it.".into());
             host.set_invite_link(SharedString::new());
+            host.set_working(false);
             tray.set_running(false);
         }
         Update::Failed(error) => {
             host.set_state("failed".into());
             host.set_state_detail(error.into());
+            host.set_working(false);
             tray.set_running(false);
         }
         Update::Status(status) => {
@@ -612,6 +772,7 @@ fn apply(ui: &HostWindow, tray: &HostTray, update: Update) {
             host.set_online_names(status.online.join(", ").into());
             if status.members > 0 {
                 // Someone has used the owner link; it no longer works.
+                OWNER_CLAIMED.with(|claimed| *claimed.borrow_mut() = true);
                 host.set_owner_link(SharedString::new());
             }
         }
@@ -627,26 +788,48 @@ fn apply(ui: &HostWindow, tray: &HostTray, update: Update) {
             host.set_server_name(info.name.into());
         }
         Update::Invite(link) => {
+            host.set_inviting(false);
             host.set_invite_qr(qr_image(&link));
             host.set_invite_link(link.into());
         }
+        Update::InviteFailed(error) => {
+            host.set_inviting(false);
+            notice(ui, error);
+        }
+        Update::SettingsSaved(result) => {
+            host.set_saving_settings(false);
+            match result {
+                Ok(()) => notice(ui, "Saved."),
+                Err(error) => notice(ui, error),
+            }
+        }
+        Update::HasPassphrase(found) => host.set_has_passphrase(found),
         Update::BackingUp(on) => host.set_backing_up(on),
         Update::BackedUp => {
             if let Some(saved) = config::load(&data_dir()) {
-                show_backup_settings(ui, &data_dir(), &saved);
+                show_backup_settings(ui, &saved);
             }
         }
         Update::Restored => {
+            host.set_dialog_busy(false);
+            host.set_dialog_progress(SharedString::new());
             host.set_dialog("".into());
             host.set_passphrase(SharedString::new());
             host.set_screen("hosting".into());
             if let Some(saved) = config::load(&data_dir()) {
                 host.set_server_name(saved.name.clone().into());
-                show_backup_settings(ui, &data_dir(), &saved);
+                show_backup_settings(ui, &saved);
             }
             notice(ui, "Restored. The data it replaced was kept beside it.");
         }
-        Update::RestoreFailed(error) => host.set_dialog_error(error.into()),
+        Update::RestoreFailed(error) => {
+            host.set_dialog_busy(false);
+            host.set_dialog_progress(SharedString::new());
+            host.set_dialog_error(error.into());
+            if host.get_state() != "starting" {
+                host.set_working(false);
+            }
+        }
         Update::Notice(text) => notice(ui, text),
         Update::VpsBusy(busy, step) => {
             host.set_vps_busy(busy);
@@ -655,7 +838,9 @@ fn apply(ui: &HostWindow, tray: &HostTray, update: Update) {
         Update::VpsInstalled(link) => {
             host.set_vps_password(SharedString::new());
             host.set_screen("vps".into());
+            host.set_vps_connected(true);
             host.set_state("running".into());
+            host.set_state_detail(service_words("active").into());
             let link = link.unwrap_or_default();
             host.set_owner_qr(qr_image(&link));
             host.set_owner_link(link.into());
@@ -665,19 +850,32 @@ fn apply(ui: &HostWindow, tray: &HostTray, update: Update) {
             if host.get_screen() == "setup" {
                 host.set_setup_error(error.into());
             } else {
+                host.set_vps_connected(false);
                 host.set_state("failed".into());
                 host.set_state_detail(error.into());
+                tray.set_running(false);
             }
         }
-        Update::VpsState(state) => {
+        Update::VpsConfirmKey {
+            fingerprint,
+            pinned,
+        } => {
+            host.set_vps_fingerprint(fingerprint.into());
+            host.set_vps_pinned_fingerprint(pinned.unwrap_or_default().into());
+            host.set_dialog("host-key".into());
+            let _ = ui.show();
+        }
+        Update::VpsState(state, reason) => {
             let shown = match state.as_str() {
                 "active" => "running",
-                "activating" | "reloading" => "starting",
+                "activating" | "reloading" | "refreshing" => "starting",
                 "failed" => "failed",
                 _ => "stopped",
             };
+            host.set_vps_connected(true);
             host.set_state(shown.into());
-            host.set_state_detail(format!("The service is {state}.").into());
+            host.set_state_detail(service_words(&state).into());
+            host.set_vps_failure(reason.unwrap_or_default().into());
             tray.set_running(shown == "running");
         }
         Update::VpsOwnerLink(link) => {
@@ -688,6 +886,19 @@ fn apply(ui: &HostWindow, tray: &HostTray, update: Update) {
             }
         }
         Update::VpsLogs(text) => host.set_vps_logs(text.into()),
+    }
+}
+
+/// What systemd's word for the service's state means, for people.
+fn service_words(state: &str) -> &'static str {
+    match state {
+        "active" => "Campfire is running.",
+        "activating" => "Campfire is starting.",
+        "reloading" | "refreshing" => "Campfire is restarting.",
+        "deactivating" => "Campfire is stopping.",
+        "inactive" => "Campfire is stopped.",
+        "failed" => "Campfire stopped because of an error.",
+        _ => "Campfire isn't running.",
     }
 }
 

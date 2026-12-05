@@ -190,20 +190,26 @@ export component CallView inherits Rectangle {
                 }
             }
         }
-        if AppState.channel-in-call && AppState.call-code != "": HorizontalLayout {
+        if AppState.channel-in-call && AppState.call-code-status != "": HorizontalLayout {
             alignment: center;
             spacing: 8px;
             Icon {
                 y: (parent.height - self.height) / 2;
-                source: Icons.shield-check;
+                source: AppState.call-code-status == "warning" ? Icons.alert : Icons.shield-check;
                 size: 16px;
-                tint: Palette.online;
+                tint: AppState.call-code-status == "warning" ? Palette.warning
+                    : AppState.call-code-status == "ready" ? Palette.online : Palette.faint;
             }
             Text {
-                text: "Call code: " + AppState.call-code;
-                color: Palette.muted;
+                text: AppState.call-code-status == "ready" ? "Call code: " + AppState.call-code
+                    : AppState.call-code-status == "warning" ? "The call code check failed: someone may be listening in"
+                    : "Working out the call code…";
+                color: AppState.call-code-status == "warning" ? Palette.warning : Palette.muted;
+                wrap: word-wrap;
                 Tooltip {
-                    text: @markdown("Everyone in the call should see these same four words. Read them out to check nobody is listening in.");
+                    text: AppState.call-code-status == "warning"
+                        ? @markdown("The server passed on something that didn't add up, so there's no call code to compare. Someone may be listening in; leave the call if it's private.")
+                        : @markdown("Everyone in the call should see these same four words. Read them out to check nobody is listening in.");
                 }
             }
         }
