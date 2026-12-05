@@ -4,9 +4,10 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use anyhow::Context;
 use campfire_server::proto::encode_fingerprint;
-use campfire_server::{Config, DEFAULT_PORT};
-use clap::Parser;
+use campfire_server::{Config, DEFAULT_PORT, backup};
+use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(
@@ -15,8 +16,10 @@ use clap::Parser;
     about = "Run a Campfire chat server"
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Directory for the database and the server's identity.
-    #[arg(long, default_value = "campfire-data")]
+    #[arg(long, default_value = "campfire-data", global = true)]
     data_dir: PathBuf,
     /// UDP address to listen on.
     #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)))]
@@ -29,10 +32,70 @@ struct Args {
     name: String,
 }
 
+#[derive(Subcommand)]
+enum Command {
+    /// Write an encrypted backup of the server. Safe while it runs.
+    Backup {
+        /// Where to write the backup, e.g. friends-2026-12-05.campfire-backup
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Replace the server's data with a backup. Stop the server first; the
+    /// data it replaces is kept beside it.
+    Restore {
+        /// The backup file.
+        backup: PathBuf,
+    },
+}
+
+/// From CAMPFIRE_BACKUP_PASSPHRASE, or asked for without echoing.
+fn passphrase(confirm: bool) -> anyhow::Result<String> {
+    if let Ok(passphrase) = std::env::var("CAMPFIRE_BACKUP_PASSPHRASE") {
+        return Ok(passphrase);
+    }
+    let first = rpassword::prompt_password("Backup passphrase: ")?;
+    if confirm && rpassword::prompt_password("Again, to be sure: ")? != first {
+        anyhow::bail!("the passphrases don't match");
+    }
+    Ok(first)
+}
+
+fn run_command(command: Command, data_dir: &std::path::Path) -> anyhow::Result<()> {
+    match command {
+        Command::Backup { to } => {
+            let passphrase = passphrase(true)?;
+            let size = backup::create(data_dir, &to, &passphrase)?;
+            println!(
+                "Wrote {} ({} bytes). Keep the passphrase safe: without it the backup can't be opened.",
+                to.display(),
+                size
+            );
+        }
+        Command::Restore { backup: file } => {
+            let passphrase = passphrase(false)?;
+            let info = backup::inspect(&file, &passphrase)?;
+            let kept = backup::restore(&file, &passphrase, data_dir)
+                .context("restoring; is the server stopped?")?;
+            println!(
+                "Restored \"{}\" into {}.",
+                info.server_name,
+                data_dir.display()
+            );
+            if let Some(kept) = kept {
+                println!("The data it replaced is in {}.", kept.display());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_target(false).init();
     let args = Args::parse();
+    if let Some(command) = args.command {
+        return run_command(command, &args.data_dir);
+    }
     let server = campfire_server::start(Config {
         data_dir: args.data_dir,
         listen: args.listen,

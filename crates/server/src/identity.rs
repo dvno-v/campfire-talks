@@ -14,8 +14,8 @@ use campfire_proto::{Fingerprint, SERVER_NAME};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
 
-const CERT_FILE: &str = "server-cert.der";
-const KEY_FILE: &str = "server-key.der";
+pub(crate) const CERT_FILE: &str = "server-cert.der";
+pub(crate) const KEY_FILE: &str = "server-key.der";
 
 pub struct Identity {
     pub cert: CertificateDer<'static>,

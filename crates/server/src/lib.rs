@@ -2,6 +2,7 @@
 //! and the server manager app run exactly the same code.
 
 mod auth;
+pub mod backup;
 mod connection;
 mod db;
 mod handlers;
