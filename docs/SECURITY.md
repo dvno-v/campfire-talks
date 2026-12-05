@@ -29,14 +29,19 @@ end-to-end encrypted. A compromised server, app, or device can read them.
 - The server's certificate is self-signed. Apps accept only the certificate
   whose SHA-256 fingerprint matches the invite link, refuse chains with
   intermediates, and still verify the handshake signature.
-- The private key and certificate are created with mode 0600 inside a data
-  directory set to 0700.
+- On Linux and macOS, the private key and certificate are created with mode
+  0600 inside a data directory set to 0700. Windows has no such modes; there
+  they get the permissions of the folder they are in. Each file is written
+  in full before it takes its name, and the certificate last, so a crash on
+  first start can't leave a half-made identity.
 
 ### Accounts and sessions
 
 - Registering always needs an invite. A fresh server issues a one-time owner
   invite and replaces it on every start until it is used, so there is no "first
-  visitor becomes the owner" race.
+  visitor becomes the owner" race. The invite is checked first, so without a
+  usable one, registering reveals nothing about which usernames exist and
+  hashes no password.
 - Passwords (12–1024 characters) are hashed with Argon2id (19 MiB, 2 passes,
   1 lane) and a random salt.
 - A login for an unknown username is checked against a dummy hash, so it takes
@@ -49,16 +54,30 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   or changed role applies immediately.
 - Logout deletes the session and closes every other connection using it.
   Revoking a session from the device list does the same for that session.
-  Changing the password ends every other session.
+  Changing the password ends every other session. The server closes these
+  connections itself, and takes them out of any call, so an app that stops
+  reading can't stay connected.
 - Removing or banning a member deletes their sessions, closes their
   connections, resets their role, and deletes invites they made, so a removed
-  admin's links stop working. Banned accounts can't log in or re-register.
+  admin's links stop working. Moving an admin down to a role that can't
+  invite deletes their invites too. Banned accounts can't log in or
+  re-register.
 - A removed member can only rejoin as their old account by proving its
-  password; a wrong password gets "username taken", like any other name.
-- At most 10 login, register, or resume attempts per minute per IP address. A
-  login reveals that an account was removed or banned only after the right
-  password.
-- A connection that does not log in within 30 seconds is closed.
+  password. Without it, the name of a removed or banned account answers
+  "username taken", like any other name; only the right password learns that
+  the account is banned.
+- At most 10 password logins or registrations per minute from one address
+  (for IPv6, one /64 network). Reconnecting with a saved session has its own
+  limit of 120 per minute, since session tokens can't be guessed, so a
+  household or phones sharing a carrier's address can all reconnect after a
+  restart. A login reveals that an account was removed or banned only after
+  the right password.
+- Changing the password or deleting the account checks the current password
+  at most 5 times per 10 minutes per account, so a stolen session can't be
+  used to guess it. At most two passwords are hashed or checked at once,
+  which bounds the memory and CPU Argon2 can take.
+- A connection that does not log in within 10 seconds is closed; a login
+  still being checked at that point gets up to 20 seconds more.
 
 ### Authorization
 
@@ -68,21 +87,35 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   role may do.
 - Every member can read every text channel. Direct conversations, their
   messages, their images, and their events reach only their members; a
-  channel someone can't read looks the same as one that doesn't exist.
+  channel someone can't read looks the same as one that doesn't exist, and
+  so does a message in it.
 - Only the author can edit a message.
 - An upload can be attached only by whoever uploaded it, within an hour,
   unless it's in the GIF library.
+- Only the uploader can put a GIF that was shared in a direct conversation
+  into the GIF library; anyone can add one posted in a text channel.
 
 ### Input and resource limits
 
 - Requests and responses are at most 1 MiB, event frames 256 KiB.
-- At most 256 connections and 32 concurrent requests per connection. Apps
-  cannot open unidirectional streams.
+- At most 256 connections, 16 of them from one address (for IPv6, one /64
+  network), and 32 concurrent requests per connection. Before logging in, a
+  connection may have 4 requests open, of at most 64 KiB each. Once an
+  address has a connection, or the server is half full, new connections must
+  first prove their address with a QUIC retry. Apps cannot open
+  unidirectional streams.
+- Each member can send two uploads at a time; more wait their turn, so
+  nobody can make the server hold many 16 MB files at once.
 - Usernames, channel names, messages, reactions, tags, and searches are
   validated as described in [PROTOCOL.md](PROTOCOL.md#input-rules), by the same
   code in the server and the apps.
 - Each member may send 20 messages per 10 seconds across all channels; slow
-  mode can lower that per channel.
+  mode can lower that per channel. Edits (including renaming, starting, or
+  leaving conversations and changing the GIF library) are limited to 20 and
+  reactions to 30 per 10 seconds, so one member can't flood everyone's
+  events.
+- Pages of messages stop before 900 KiB, so long messages can't make a
+  channel too big to load.
 - Search terms are quoted before they reach SQLite's full-text search, so its
   query syntax can't be injected.
 - The apps escape everything people type before drawing it, then apply only
@@ -101,19 +134,30 @@ end-to-end encrypted. A compromised server, app, or device can read them.
 - The server decodes every image and encodes it again, so EXIF, GPS, and other
   metadata never get stored. It applies the photo's rotation first. GIFs are
   rewritten frame by frame without loss, dropping comments and extensions.
-- Decoding has limits on dimensions (12,000 pixels a side), memory (512 MB per
-  image, 64 MB per GIF frame), and frame count (1,000), and at most two images
-  decode at once.
+- Decoding has limits on size (12,000 pixels a side and 50 megapixels,
+  checked before decoding), memory (256 MiB per image, 64 MiB per GIF frame),
+  and frame count (1,000), and at most two images decode at once. Big photos
+  are shrunk by averaging, which needs no memory beyond the result.
+- Every GIF frame must lie inside the GIF's size, and an animation's width ×
+  height × frames (counting at most the 300 frames apps keep) can be at most
+  16,777,216 pixels, so holding one in an app takes at most 64 MiB.
 - Total image storage has a ceiling the owner sets (2 GB by default).
 - Deleting a message, a channel, or an account deletes its image files at
-  once; unsent uploads are deleted after an hour.
+  once, as does a direct conversation that ends because an account was
+  deleted. Images still used elsewhere, such as GIF library entries others
+  added, stay. Unsent uploads are deleted after an hour.
 
 ### Backups
 
 - Backups are encrypted with a passphrase in the [age](https://age-encryption.org)
   format (scrypt), so the file alone reveals nothing useful.
+- While a backup is being made, the unencrypted copy of the database sits
+  in a private folder inside the data directory, never beside the backup
+  file, which may be in a synced folder. A copy left behind by a crash is
+  deleted by the next backup.
 - Restoring checks the passphrase, the format, and the database's integrity
-  before touching the server, and keeps the replaced data.
+  before touching the server, and keeps the replaced data. It unpacks only
+  plain files and folders, and refuses a backup holding links.
 - Campfire Host keeps the backup passphrase in the system password store, or
   failing that in an owner-only file beside the server's data, so daily
   backups can run.
@@ -188,9 +232,12 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   included.
 - The owner link is printed to the terminal or service journal. Anyone who can
   read that output before it is used can claim the server.
-- The rate limit is per IP address, held in memory, and reset on restart. There
-  is no per-account lockout, so an attacker with many addresses is slowed only
-  by Argon2's cost.
+- Rate limits are per address, held in memory, and reset on restart. Logins
+  have no per-account lockout, so an attacker with many addresses is slowed
+  only by Argon2's cost and the two-at-a-time limit on password checks, which
+  also means such an attacker can slow down everyone's password logins.
+  Reconnecting with a saved session doesn't check a password and isn't
+  slowed.
 - A backup is only as safe as its passphrase. Campfire Host stores the
   passphrase on the hosting computer, which already holds the unencrypted
   data; the encryption protects copies kept elsewhere.

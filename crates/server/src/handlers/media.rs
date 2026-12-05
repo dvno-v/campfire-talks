@@ -5,7 +5,7 @@ use campfire_proto::{
 };
 use rusqlite::{OptionalExtension, params};
 
-use super::{Failure, Outcome, Payload, Reply, blocking, fail};
+use super::{Failure, Outcome, Payload, Reply, blocking, fail, pace};
 use crate::{State, db, media, now};
 
 const GIF_RESULTS: usize = 60;
@@ -17,7 +17,7 @@ fn clean_name(raw: &str, mime: &str) -> String {
         .rsplit_once('.')
         .map_or(base, |(stem, _)| stem)
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !validate::is_invisible(*c))
         .take(NAME_MAX_CHARS)
         .collect();
     let stem = if stem.trim().is_empty() {
@@ -233,6 +233,7 @@ pub(super) async fn add_gif(
     tags: Vec<String>,
 ) -> Outcome {
     let tags = validate::gif_tags(&tags)?.join(" ");
+    pace(&state.edit_limiter, user.id)?;
     let gif = state
         .db
         .call(move |db| -> Outcome<Gif> {
@@ -242,6 +243,32 @@ pub(super) async fn add_gif(
                 return Err(fail(
                     ErrorCode::InvalidInput,
                     "only animated GIFs go in the library",
+                ));
+            }
+            let (listed, shareable): (bool, bool) = db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM gifs WHERE media_id = ?1),
+                        EXISTS (SELECT 1 FROM media WHERE id = ?1 AND uploader_id = ?2)
+                        OR EXISTS (
+                            SELECT 1 FROM attachments a
+                            JOIN messages m ON m.id = a.message_id
+                            JOIN channels c ON c.id = m.channel_id
+                            WHERE a.media_id = ?1 AND c.kind = 'text')",
+                params![media, user.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if listed {
+                return Err(fail(
+                    ErrorCode::Conflict,
+                    "that GIF is already in the library",
+                ));
+            }
+            // A GIF someone shared only in a private conversation stays
+            // there; the library takes your own uploads and what was posted
+            // in a channel.
+            if !shareable {
+                return Err(fail(
+                    ErrorCode::Forbidden,
+                    "a GIF shared in a private conversation can't go in the library",
                 ));
             }
             let inserted = db.execute(
@@ -266,6 +293,7 @@ pub(super) async fn add_gif(
 }
 
 pub(super) async fn remove_gif(state: &State, user: User, id: GifId) -> Outcome {
+    pace(&state.edit_limiter, user.id)?;
     let removed = state
         .db
         .call(move |db| -> Outcome<Vec<MediaId>> {
@@ -290,7 +318,7 @@ pub(super) async fn remove_gif(state: &State, user: User, id: GifId) -> Outcome 
             Ok(removed)
         })
         .await?;
-    state.remove_media_files(&removed);
+    state.remove_media_files(removed).await;
     state.publish(Event::GifRemoved(id));
     Ok(Response::Ok)
 }
@@ -307,5 +335,9 @@ mod tests {
         );
         assert_eq!(clean_name("../../etc/passwd", "image/png"), "passwd.png");
         assert_eq!(clean_name("", "image/gif"), "image.gif");
+        assert_eq!(
+            clean_name("cat\u{202E}gnp.exe.png", "image/png"),
+            "catgnp.exe.png"
+        );
     }
 }

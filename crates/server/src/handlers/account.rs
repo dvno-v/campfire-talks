@@ -4,21 +4,22 @@
 use std::sync::Arc;
 
 use campfire_proto::{
-    ChannelId, DeletionPlan, ErrorCode, Event, MediaId, MemberStatus, NotifyMode, PASSWORD_MAX,
-    Response, Role, SessionInfo, User, UserId, close, validate,
+    ChannelId, DeletionPlan, ErrorCode, Event, GifId, MediaId, MemberStatus, NotifyMode,
+    PASSWORD_MAX, Response, Role, SessionInfo, User, UserId, close, validate,
 };
 use rusqlite::{OptionalExtension, params};
 
-use super::{Failure, Outcome, Payload, Reply, blocking, fail, is_unique_violation};
+use super::{Failure, Outcome, Payload, Reply, fail, hashing, is_unique_violation};
 use crate::connection::Conn;
 use crate::{Audience, SessionTarget, State, auth, db, now};
 
 pub(super) async fn authenticate(
     state: &State,
     conn: &Arc<Conn>,
+    limiter: &auth::RateLimiter<std::net::IpAddr>,
     attempt: impl Future<Output = Outcome<(String, User)>>,
 ) -> Outcome {
-    if !state.auth_limiter.allow(conn.remote) {
+    if !limiter.allow(conn.address) {
         return Err(fail(
             ErrorCode::RateLimited,
             "too many attempts; wait a minute",
@@ -32,7 +33,27 @@ pub(super) async fn authenticate(
     }
     match attempt.await {
         Ok((token, user)) => {
-            conn.finish_auth(auth::digest(&token), user.id);
+            let hash = auth::digest(&token);
+            if !conn.finish_auth(hash, user.id) {
+                return Err(fail(ErrorCode::Unauthenticated, "the connection closed"));
+            }
+            // A removal, ban, or logout between saving the session and the
+            // line above could not find this connection to close it.
+            let current = state
+                .db
+                .call(move |db| db::session_user(db, &hash, now()))
+                .await;
+            if let Ok(None) = current {
+                conn.end();
+                conn.connection.close(
+                    quinn::VarInt::from_u32(close::SESSION_ENDED),
+                    b"session ended",
+                );
+                return Err(fail(
+                    ErrorCode::InvalidCredentials,
+                    "your session has ended; log in again",
+                ));
+            }
             Ok(Response::Session { token, user })
         }
         Err(failure) => {
@@ -78,6 +99,28 @@ fn find_account(db: &rusqlite::Connection, username: &str) -> rusqlite::Result<O
     .optional()
 }
 
+/// The role a usable invite grants, if the invite is usable.
+fn invite_role(
+    db: &rusqlite::Connection,
+    invite_hash: &[u8; 32],
+    now: i64,
+) -> rusqlite::Result<Option<String>> {
+    db.query_row(
+        "SELECT role FROM invites WHERE code_hash = ?1 AND uses < max_uses
+         AND (expires_at IS NULL OR expires_at > ?2)",
+        params![invite_hash.as_slice(), now],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn unusable_invite() -> Failure {
+    fail(
+        ErrorCode::InvalidCredentials,
+        "that invite is invalid, used up, or expired",
+    )
+}
+
 pub(super) async fn register(
     state: &State,
     invite: String,
@@ -87,25 +130,37 @@ pub(super) async fn register(
 ) -> Outcome<(String, User)> {
     let username = validate::username(&username)?;
     validate::password(&password)?;
+    // The invite comes first: without a usable one, nobody learns anything
+    // about existing accounts, and no password is hashed.
+    let invite_hash = auth::digest(&invite);
+    state
+        .db
+        .call(move |db| invite_role(db, &invite_hash, now()))
+        .await?
+        .ok_or_else(unusable_invite)?;
     let lookup = username.clone();
     let existing = state.db.call(move |db| find_account(db, &lookup)).await?;
 
     // A removed member comes back with their old account by proving it is
-    // theirs; anyone else needs a username nobody has.
+    // theirs; anyone else needs a username nobody has. Like a login, only
+    // the right password learns that an account is banned.
     let rejoining = match existing {
         Some(account) => {
+            let stored = account.password_hash;
+            let candidate = password.clone();
+            let theirs = account.user.status != MemberStatus::Active
+                && hashing(state, move || {
+                    auth::verify_password(&candidate, Some(&stored))
+                })
+                .await?;
+            if !theirs {
+                return Err(fail(ErrorCode::Conflict, "that username is taken"));
+            }
             if account.user.status == MemberStatus::Banned {
                 return Err(fail(
                     ErrorCode::Forbidden,
                     "You are banned from this server.",
                 ));
-            }
-            let stored = account.password_hash;
-            let candidate = password.clone();
-            let theirs = account.user.status == MemberStatus::Removed
-                && blocking(move || auth::verify_password(&candidate, Some(&stored))).await;
-            if !theirs {
-                return Err(fail(ErrorCode::Conflict, "that username is taken"));
             }
             Some(account.user.id)
         }
@@ -113,39 +168,33 @@ pub(super) async fn register(
     };
     let password_hash = match rejoining {
         Some(_) => None,
-        None => Some(blocking(move || auth::hash_password(&password)).await),
+        None => Some(hashing(state, move || auth::hash_password(&password)).await?),
     };
 
     let token = auth::new_token();
     let session_token = token.clone();
-    let invite_hash = auth::digest(&invite);
     let label = validate::device_label(&device);
     let user = state
         .db
         .call(move |db| -> Outcome<User> {
             let now = now();
             let transaction = db.transaction()?;
-            let role: Option<String> = transaction
-                .query_row(
-                    "SELECT role FROM invites WHERE code_hash = ?1 AND uses < max_uses
-                     AND (expires_at IS NULL OR expires_at > ?2)",
-                    params![invite_hash.as_slice(), now],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let role = role.ok_or_else(|| {
-                fail(
-                    ErrorCode::InvalidCredentials,
-                    "that invite is invalid, used up, or expired",
-                )
-            })?;
+            // Checked again: it may have been used up in the meantime.
+            let role = invite_role(&transaction, &invite_hash, now)?.ok_or_else(unusable_invite)?;
             let role = db::parse_role(&role)?;
             let id = match rejoining {
                 Some(id) => {
-                    transaction.execute(
+                    let reactivated = transaction.execute(
                         "UPDATE users SET status = 'active', role = ?2 WHERE id = ?1 AND status = 'removed'",
                         params![id, db::role_name(role)],
                     )?;
+                    // Banned or deleted since the password was checked.
+                    if reactivated == 0 {
+                        return Err(fail(
+                            ErrorCode::Conflict,
+                            "your account changed while you were joining; try again",
+                        ));
+                    }
                     id
                 }
                 None => {
@@ -199,14 +248,14 @@ pub(super) async fn login(
 ) -> Outcome<(String, User)> {
     let found = state.db.call(move |db| find_account(db, &username)).await?;
     let too_long = password.chars().count() > PASSWORD_MAX;
-    let (matched, found) = blocking(move || {
+    let (matched, found) = hashing(state, move || {
         let stored = found
             .as_ref()
             .map(|account| account.password_hash.as_str())
             .filter(|_| !too_long);
         (auth::verify_password(&password, stored), found)
     })
-    .await;
+    .await?;
     let user = match (matched, found) {
         (true, Some(account)) => account.user,
         _ => {
@@ -274,7 +323,15 @@ pub(super) async fn logout(state: &State, conn: &Conn) -> Outcome {
     Ok(Response::Ok)
 }
 
+/// Check the member's own password, at a pace that rules out guessing it
+/// with a stolen session.
 async fn check_password(state: &State, user: UserId, password: String) -> Outcome<()> {
+    if !state.password_limiter.allow(user) {
+        return Err(fail(
+            ErrorCode::RateLimited,
+            "too many password attempts; wait a few minutes and try again",
+        ));
+    }
     let stored: String = state
         .db
         .call(move |db| {
@@ -286,8 +343,10 @@ async fn check_password(state: &State, user: UserId, password: String) -> Outcom
         })
         .await?;
     let too_long = password.chars().count() > PASSWORD_MAX;
-    let matched =
-        blocking(move || !too_long && auth::verify_password(&password, Some(&stored))).await;
+    let matched = hashing(state, move || {
+        !too_long && auth::verify_password(&password, Some(&stored))
+    })
+    .await?;
     if matched {
         Ok(())
     } else {
@@ -307,7 +366,7 @@ pub(super) async fn change_password(
 ) -> Outcome {
     validate::password(&new)?;
     check_password(state, user.id, current).await?;
-    let hash = blocking(move || auth::hash_password(&new)).await;
+    let hash = hashing(state, move || auth::hash_password(&new)).await?;
     state
         .db
         .call(move |db| -> rusqlite::Result<()> {
@@ -418,10 +477,12 @@ pub(super) async fn set_notify(
             Ok(())
         })
         .await?;
-    state.publish_to(
-        Audience::Users(vec![user.id]),
-        Event::NotifyChanged { channel, mode },
-    );
+    if state.read_limiter.allow(user.id) {
+        state.publish_to(
+            Audience::Users(vec![user.id]),
+            Event::NotifyChanged { channel, mode },
+        );
+    }
     Ok(Response::Ok)
 }
 
@@ -570,7 +631,9 @@ pub(super) async fn deletion_plan(state: &State, user: User) -> Outcome {
 }
 
 /// Erase the account and what it published: messages, reactions, uploads,
-/// and GIFs it added. Ownership passes to the plan's successor.
+/// and GIFs it added. Ownership passes to the plan's successor. Other
+/// people's images stay wherever else they are used, and the GIF library
+/// keeps what others added.
 pub(super) async fn delete(state: &State, conn: &Conn, user: User, password: String) -> Outcome {
     check_password(state, user.id, password).await?;
     let (successor, removed_media, removed_gifs, emptied) = state
@@ -585,59 +648,70 @@ pub(super) async fn delete(state: &State, conn: &Conn, user: User, password: Str
             if let Some(next) = successor {
                 transaction.execute("UPDATE users SET role = 'owner' WHERE id = ?1", [next])?;
             }
-            let media: Vec<MediaId> = transaction
-                .prepare(
-                    "SELECT id FROM media WHERE uploader_id = ?1
-                     UNION SELECT a.media_id FROM attachments a
-                     JOIN messages m ON m.id = a.message_id WHERE m.author_id = ?1",
-                )?
+            // Their own uploads are erased everywhere, library included;
+            // anything else only loses their messages and library entries,
+            // and is deleted below only if nothing else uses it.
+            const OWN_MEDIA: &str = "SELECT id FROM media WHERE uploader_id = ?1";
+            let gifs: Vec<(GifId, MediaId)> = transaction
+                .prepare(&format!(
+                    "SELECT id, media_id FROM gifs WHERE added_by = ?1 OR media_id IN ({OWN_MEDIA})"
+                ))?
+                .query_map([user.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut candidates: Vec<MediaId> = transaction
+                .prepare(OWN_MEDIA)?
                 .query_map([user.id], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
-            let mut gifs: Vec<i64> = transaction
-                .prepare("SELECT id FROM gifs WHERE added_by = ?1")?
-                .query_map([user.id], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            for id in &media {
-                let gif: Option<i64> = transaction
-                    .query_row("SELECT id FROM gifs WHERE media_id = ?1", [id], |row| {
-                        row.get(0)
-                    })
-                    .optional()?;
-                if let Some(gif) = gif.filter(|gif| !gifs.contains(gif)) {
-                    gifs.push(gif);
-                }
-            }
-            for id in &gifs {
-                transaction.execute("DELETE FROM gifs WHERE id = ?1", [id])?;
-            }
-            for id in &media {
-                transaction.execute("DELETE FROM attachments WHERE media_id = ?1", [id])?;
-            }
+            candidates.extend(gifs.iter().map(|(_, media)| *media));
+            candidates.extend(db::attached_media(
+                &transaction,
+                "SELECT id FROM messages WHERE author_id = ?1",
+                [user.id],
+            )?);
+            transaction.execute(
+                &format!("DELETE FROM gifs WHERE added_by = ?1 OR media_id IN ({OWN_MEDIA})"),
+                [user.id],
+            )?;
+            transaction.execute(
+                &format!("DELETE FROM attachments WHERE media_id IN ({OWN_MEDIA})"),
+                [user.id],
+            )?;
             transaction.execute("DELETE FROM messages WHERE author_id = ?1", [user.id])?;
-            let removed = crate::db::delete_unreferenced_media(&transaction, &media)?;
+
+            // A conversation with one person left in it is over, along with
+            // its messages and images.
             let direct: Vec<ChannelId> = transaction
                 .prepare("SELECT channel_id FROM channel_members WHERE user_id = ?1")?
                 .query_map([user.id], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
-            transaction.execute("DELETE FROM users WHERE id = ?1", [user.id])?;
-            // A conversation with one person left in it is over.
             let mut emptied = Vec::new();
             for channel in direct {
-                let left: i64 = transaction.query_row(
-                    "SELECT count(*) FROM channel_members WHERE channel_id = ?1",
-                    [channel],
-                    |row| row.get(0),
-                )?;
-                if left < 2 {
+                let others: Vec<UserId> = transaction
+                    .prepare(
+                        "SELECT user_id FROM channel_members WHERE channel_id = ?1 AND user_id != ?2",
+                    )?
+                    .query_map(params![channel, user.id], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                if others.len() < 2 {
+                    candidates.extend(db::attached_media(
+                        &transaction,
+                        "SELECT id FROM messages WHERE channel_id = ?1",
+                        [channel],
+                    )?);
                     transaction.execute("DELETE FROM channels WHERE id = ?1", [channel])?;
-                    emptied.push(channel);
+                    emptied.push((channel, others));
                 }
             }
+            transaction.execute("DELETE FROM users WHERE id = ?1", [user.id])?;
+            candidates.sort_unstable();
+            candidates.dedup();
+            let removed = db::delete_unreferenced_media(&transaction, &candidates)?;
             transaction.commit()?;
+            let gifs: Vec<GifId> = gifs.into_iter().map(|(gif, _)| gif).collect();
             Ok((successor, removed, gifs, emptied))
         })
         .await?;
-    state.remove_media_files(&removed_media);
+    state.remove_media_files(removed_media).await;
     // This connection stays open long enough to receive the answer.
     conn.end();
     state.end_sessions(
@@ -650,8 +724,10 @@ pub(super) async fn delete(state: &State, conn: &Conn, user: User, password: Str
     for gif in removed_gifs {
         state.publish(Event::GifRemoved(gif));
     }
-    for channel in emptied {
-        state.publish(Event::ChannelDeleted(channel));
+    for (channel, others) in emptied {
+        // Anyone still in a call there is dropped from it.
+        state.calls.end(channel);
+        state.publish_to(Audience::Users(others), Event::ChannelDeleted(channel));
     }
     state.publish(Event::MemberDeleted(user.id));
     if let Some(next) = successor

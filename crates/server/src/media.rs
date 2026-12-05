@@ -10,9 +10,23 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
 /// Longest side kept for still images; bigger photos are scaled down.
 const MAX_SIDE: u32 = 4096;
+/// Longest side of an image accepted at all.
+const MAX_SIDE_ACCEPTED: u32 = 12_000;
+/// Most pixels a still image may have, checked before decoding it: enough
+/// for 48- and 50-megapixel phone photos, which take about 150 MB decoded.
+const MAX_PIXELS: u64 = 50_000_000;
+/// Most memory one decoded image may take.
+const MAX_DECODED_BYTES: u64 = 256 * 1024 * 1024;
 /// Longest side of an animated GIF, which is never rescaled.
 const MAX_ANIMATION_SIDE: u32 = 2048;
-const MAX_FRAMES: usize = 1000;
+const MAX_FRAMES: u64 = 1000;
+/// Frames apps keep of an animation, each at the GIF's full size.
+const APP_FRAMES: u64 = 300;
+/// Most pixels an animation's kept frames may cover together, counting each
+/// at the GIF's full size and at most [`APP_FRAMES`] of them. Apps hold
+/// them all in memory at four bytes a pixel, so one GIF stays under 64 MiB
+/// in an app, and the server's own work is bounded too.
+const MAX_ANIMATION_PIXELS: u64 = 64 * 1024 * 1024 / 4;
 /// Longest side of a preview.
 pub const THUMB_SIDE: u32 = 480;
 const JPEG_QUALITY: u8 = 88;
@@ -31,10 +45,11 @@ pub struct Processed {
 pub enum MediaError {
     #[error("only PNG, JPEG, GIF, and WebP images can be shared")]
     Unsupported,
-    #[error("that image is too large; keep it under {MAX_SIDE}×{MAX_SIDE} pixels")]
+    #[error("that image is too large; keep it under 50 megapixels")]
     TooLarge,
     #[error(
-        "animated GIFs can be at most {MAX_ANIMATION_SIDE} pixels wide and high with {MAX_FRAMES} frames"
+        "that GIF is too large or too long: keep it under {MAX_ANIMATION_SIDE} pixels a side, \
+         and the bigger it is, the fewer frames it can have (480×270 allows about 130)"
     )]
     AnimationTooLarge,
     #[error("the image could not be read: {0}")]
@@ -67,9 +82,9 @@ fn limits() -> Limits {
     let mut limits = Limits::default();
     // Phone cameras reach about 8000 pixels on the long side; anything far
     // beyond is more likely a decompression bomb than a photo.
-    limits.max_image_width = Some(12_000);
-    limits.max_image_height = Some(12_000);
-    limits.max_alloc = Some(512 * 1024 * 1024);
+    limits.max_image_width = Some(MAX_SIDE_ACCEPTED);
+    limits.max_image_height = Some(MAX_SIDE_ACCEPTED);
+    limits.max_alloc = Some(MAX_DECODED_BYTES);
     limits
 }
 
@@ -82,23 +97,33 @@ pub fn process(bytes: &[u8]) -> Result<Processed, MediaError> {
     }
 }
 
+/// Decode an image no bigger than [`MAX_PIXELS`], scaled down to fit
+/// [`MAX_SIDE`] and turned the right way up.
 fn decode(bytes: &[u8], format: ImageFormat) -> Result<DynamicImage, MediaError> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits());
     let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(MediaError::TooLarge);
+    }
     // Photos are often stored sideways with an EXIF note saying how to turn
-    // them. Re-encoding drops EXIF, so apply the turn first.
+    // them. Re-encoding drops EXIF, so apply the turn.
     let orientation = decoder.orientation()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
+    if image.width() > MAX_SIDE || image.height() > MAX_SIDE {
+        // Averaging areas needs no memory beyond the result. A filtered
+        // resize would first build a 16-byte-per-pixel copy as wide as the
+        // original and as tall as the result: over 500 MB for a big photo.
+        // The box is square, so shrinking before turning comes out the same.
+        image = image.thumbnail(MAX_SIDE, MAX_SIDE);
+    }
     image.apply_orientation(orientation);
     Ok(image)
 }
 
 fn process_still(bytes: &[u8], format: ImageFormat) -> Result<Processed, MediaError> {
-    let mut image = decode(bytes, format)?;
-    if image.width() > MAX_SIDE || image.height() > MAX_SIDE {
-        image = image.resize(MAX_SIDE, MAX_SIDE, image::imageops::FilterType::Lanczos3);
-    }
+    let image = decode(bytes, format)?;
     let alpha = image.color().has_alpha();
     // Screenshots arrive as PNG and stay sharp as PNG; photos become JPEG.
     let (mime, data) = if format == ImageFormat::Png || alpha {
@@ -121,6 +146,9 @@ fn process_still(bytes: &[u8], format: ImageFormat) -> Result<Processed, MediaEr
 fn process_gif(bytes: &[u8]) -> Result<Processed, MediaError> {
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::Indexed);
+    // Every frame must lie inside the GIF's own size, so a tiny GIF can't
+    // carry huge frames.
+    options.check_frame_consistency(true);
     options.set_memory_limit(gif::MemoryLimit::Bytes(
         NonZeroU64::new(64 * 1024 * 1024).expect("non-zero"),
     ));
@@ -130,6 +158,7 @@ fn process_gif(bytes: &[u8]) -> Result<Processed, MediaError> {
         return Err(MediaError::AnimationTooLarge);
     }
     let palette = decoder.global_palette().unwrap_or(&[]).to_vec();
+    let canvas = u64::from(width) * u64::from(height);
     let mut data = Vec::with_capacity(bytes.len());
     let mut frames = 0;
     {
@@ -137,7 +166,7 @@ fn process_gif(bytes: &[u8]) -> Result<Processed, MediaError> {
         encoder.set_repeat(decoder.repeat())?;
         while let Some(frame) = decoder.read_next_frame()? {
             frames += 1;
-            if frames > MAX_FRAMES {
+            if frames > MAX_FRAMES || canvas * frames.min(APP_FRAMES) > MAX_ANIMATION_PIXELS {
                 return Err(MediaError::AnimationTooLarge);
             }
             encoder.write_frame(frame)?;
@@ -278,6 +307,79 @@ mod tests {
                 .windows(15)
                 .any(|window| window == b"secret location")
         );
+    }
+
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for byte in bytes {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    #[test]
+    fn images_over_the_pixel_limit_are_refused_before_decoding() {
+        // A PNG that only claims to be 8000×8000.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = Vec::new();
+        header.extend_from_slice(&8000u32.to_be_bytes());
+        header.extend_from_slice(&8000u32.to_be_bytes());
+        header.extend_from_slice(&[8, 2, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &header);
+        chunk(&mut png, b"IDAT", &[0x78, 0x9c, 0x03, 0x00]);
+        chunk(&mut png, b"IEND", &[]);
+        assert!(matches!(process(&png), Err(MediaError::TooLarge)));
+    }
+
+    fn animation(width: u16, height: u16, frames: &[(u16, u16)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let palette = [0, 0, 0, 255, 255, 255];
+            let mut encoder = gif::Encoder::new(&mut out, width, height, &palette).unwrap();
+            for (index, (w, h)) in frames.iter().enumerate() {
+                let frame = gif::Frame {
+                    width: *w,
+                    height: *h,
+                    buffer: vec![(index % 2) as u8; usize::from(*w) * usize::from(*h)].into(),
+                    ..Default::default()
+                };
+                encoder.write_frame(&frame).unwrap();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn animations_stay_within_what_apps_can_hold() {
+        // 1024×1024 is a million pixels a frame: 16 frames fit, 17 don't,
+        // however little each frame changes.
+        assert!(process(&animation(1024, 1024, &[(1, 1); 16])).is_ok());
+        assert!(matches!(
+            process(&animation(1024, 1024, &[(1, 1); 17])),
+            Err(MediaError::AnimationTooLarge)
+        ));
+        // A small GIF may have many frames.
+        assert!(process(&animation(100, 100, &[(100, 100); 400])).is_ok());
+    }
+
+    #[test]
+    fn frames_must_fit_inside_the_gif() {
+        assert!(process(&animation(4, 4, &[(4, 4), (64, 64)])).is_err());
     }
 
     #[test]
