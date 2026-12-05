@@ -45,25 +45,30 @@ Status: complete
 
 ## Milestone 2 — Chat app
 
-Status: in progress
+Status: complete apart from testing on real phones
 
 - [x] Slint app for desktop and Android from one codebase
 - [x] Join with an invite link, log in, stay logged in with a saved session
 - [x] Server list, channel list, message view with history paging, composer
 - [x] Reconnect automatically and resync after a dropped connection
 - [x] Phone layout below 720px wide
-- [ ] Android APK built in CI and tested on real phones
-- [ ] Open `campfire://` links straight into the app on desktop and Android
-- [ ] Multi-line composer, day dividers, unread markers
-- [ ] Session tokens in the platform credential store
-- [ ] Consistent colour emoji (some fall back to outline glyphs today)
-- [ ] Emoji picker: categories, search by name, recently used, skin tones, and
+- [x] Android APK built in CI
+- [ ] Android APK tested on real phones
+- [x] Open `campfire://` links straight into the app on desktop and Android
+- [x] Multi-line composer, day dividers, unread markers
+- [x] Session tokens in the platform credential store on desktop (Android
+      keeps them in app-private storage)
+- [x] Colour emoji in the picker, reactions, and emoji-only messages. Emoji
+      inside mixed text use the system's font fallback, which on some Linux
+      setups picks an outline font.
+- [x] Emoji picker: categories, search by name, recently used, skin tones, and
       `:shortcode:` completion in the composer. The emoji list ships inside the
       app; nothing is fetched.
+- [x] A design system shared by both apps: Inter, Lucide icons, one palette
 
 ## Milestone 3 — Server manager
 
-Status: in progress
+Status: complete
 
 - [x] Desktop app that runs the server in-process: "host on this PC"
 - [x] Automatic router port forwarding over UPnP, with a plain explanation when
@@ -71,24 +76,25 @@ Status: in progress
 - [x] Invite links with QR codes
 - [x] Start and stop; who is online
 - [x] NAT-PMP / PCP for routers without UPnP
-- [ ] Tray icon, keep running with the window closed, start on login
-- [ ] Storage used and logs
-- [ ] One-click and scheduled encrypted backups, and restore
+- [x] Tray icon, keep running with the window closed, start on login
+- [x] Storage used and an activity log
+- [x] One-click and daily encrypted backups (age format), and restore
 
 ## Milestone 4 — Community features
 
-Status: planned. These existed in the old version and need porting.
+Status: complete
 
-- [ ] Roles: owner, admin, moderator, member; kick and ban
-- [ ] Message edit and delete
-- [ ] Image sharing (PNG, JPEG, GIF, WebP) with metadata stripping and a
+- [x] Roles: owner, admin, moderator, member; remove and ban; hand over
+      ownership
+- [x] Message edit and delete
+- [x] Image sharing (PNG, JPEG, GIF, WebP) with metadata stripping and a
       storage ceiling; animated GIFs play in the app
-- [ ] Unread markers and notification preferences
-- [ ] Per-channel posting rules and slow mode
-- [ ] Retention windows for messages and images
-- [ ] Password change, session list, and remote session revocation
-- [ ] Account export and deletion
-- [ ] Invite list and revocation
+- [x] Unread markers, mention counts, and notification preferences
+- [x] Per-channel posting rules and slow mode
+- [x] Retention windows for messages and images
+- [x] Password change, session list, and remote session revocation
+- [x] Account export and deletion
+- [x] Invite list and revocation
 
 ## Milestone 5 — Voice and screen sharing
 
@@ -111,15 +117,17 @@ Status: in progress
       with SHA-256 sums and Sigstore build provenance; APK signed with the
       project key
 
-## Later
+## Done early
 
-- Direct messages and small group chats
-- Reactions (using the emoji picker), replies, search, spoiler markup
-- GIFs: a library on each server that members add GIFs to and search by tag,
-  so sending a GIF never leaves your server. Builds on image sharing. Searching
-  Tenor or Giphy instead would tell Google or Giphy what everyone searches for
-  and from which address, which breaks principle 1, so that is only an option
-  if a server owner switches it on knowing that.
+These were planned for later and are in place:
+
+- [x] Direct messages and small group chats
+- [x] Reactions (using the emoji picker), replies, search, spoiler markup
+- [x] GIFs: a library on each server that members add GIFs to and search by
+      tag, so sending a GIF never leaves your server. Searching Tenor or Giphy
+      instead would tell Google or Giphy what everyone searches for and from
+      which address, which breaks principle 1, so it would only ever be
+      something an owner switches on knowingly; it isn't built.
 
 ## Security gate for every feature
 

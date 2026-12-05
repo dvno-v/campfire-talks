@@ -9,17 +9,28 @@ join.
 
 | Data | Why | How long |
 | --- | --- | --- |
-| Username, Argon2id password hash, role, creation time | Logging in and permissions | Until removed (account deletion arrives in Milestone 4) |
-| Session token digest, account, creation and expiry time | Staying logged in | 30 days after the last login or resume; deleted at logout or within a minute of expiring |
-| Invite code digest, role, creator, creation time, expiry, use count | Invite-only joining | Deleted within a minute of expiring or being used up |
-| Channel names and creation times | Conversation structure | Until removed |
-| Messages: channel, author, text, sent and edited time | Conversation history | Indefinitely, until retention settings arrive in Milestone 4 |
-| Server name | Shown in the app | Life of the server |
+| Username, Argon2id password hash, role, status (active, removed, banned), default notification choice, creation time | Logging in, permissions, moderation | Until the account is deleted; a removed or banned account stays so its messages keep their author |
+| Session token digest, account, device label (such as "Android phone"), creation, last use, and expiry time | Staying logged in; the device list | 30 days after the last login or resume; deleted at logout, revocation, password change, removal, or within a minute of expiring |
+| Invite code digest, role, creator, creation time, expiry, use count | Invite-only joining | Deleted when revoked, used up, expired, or its creator is removed |
+| Channel names, topics, posting rules, slow mode | Conversation structure | Until the channel is deleted |
+| Direct conversation members and optional group name | Who can read it | Until everyone has left or deleted their account |
+| Messages: channel, author, text, sent and edited time, the message replied to | Conversation history | Until deleted by the author or a moderator, removed by the retention window, or the author deletes their account |
+| A full-text index of message text | Search | Updated with every change to a message |
+| Reactions: message, emoji, who, when | Reactions | With the message, or until taken back |
+| Read position and notification choice per channel, per account | Unread markers and notifications | Until the account or channel is deleted |
+| Images: the re-encoded file, a preview, name, type, size, dimensions, uploader, time | Sharing images | With the message they're attached to, the retention window, or the account; unsent uploads after an hour |
+| GIF library entries: tags, who added them, how often used | Finding GIFs again | Until removed by whoever added them or a moderator, or that account is deleted |
+| Server name, retention windows, storage limit | Settings | Life of the server |
 | Server certificate and private key | Proving the server's identity | Life of the server |
 | Schema version | Upgrading the database | Life of the server |
 
 Never stored: raw passwords, raw session tokens, raw invite codes, IP
-addresses, device details, locations, or a history of who was online when.
+addresses, locations, image metadata (camera, GPS, and the like are removed
+before an image is saved), or a history of who was online when.
+
+You can download everything stored about your account (Settings → Privacy and
+data) and delete the account, which erases its messages, reactions, images,
+and the GIFs it added. Messages someone else wrote in reply to you stay.
 
 ## Held only in memory
 
@@ -28,6 +39,7 @@ addresses, device details, locations, or a history of who was online when.
 - Which connection belongs to which account: gone when the connection closes.
 - Who is online right now, which every member of the server can see: updated
   as people connect and disconnect, never written down.
+- Who is typing, shown to the others in a conversation for a few seconds.
 - The network address of each open connection, which QUIC needs to send
   packets: gone when the connection closes.
 
@@ -36,12 +48,22 @@ addresses, device details, locations, or a history of who was online when.
 The server logs its listening address at startup and internal errors. It does
 not log requests, usernames, IP addresses, or message contents. The one
 sensitive thing it prints is the one-time owner link on a fresh server.
+Campfire Host's activity log adds starting, stopping, the router's answer, and
+backups; it lives in memory only.
 
 ## What the app stores
 
-One file, `servers.json`, listing each server you joined: its address,
-certificate fingerprint, name, your username, and your session token. Messages
-are not saved on the device; they are fetched from the server each time.
+- `servers.json`: each server you joined, with its address, certificate
+  fingerprint, name, and your username.
+- Your session token for each server, in the system password store
+  (Keychain, Windows Credential Manager, or the Secret Service on Linux). Where
+  there is none, and on Android, it goes in `servers.json` instead.
+- `prefs.json`: recently used emoji and your skin tone choice.
+- `instance`: a port number and a random secret, so a second copy of the app
+  can hand an invite link to the first.
+
+Messages and images are not saved on the device; they are fetched from the
+server each time and kept in memory while the app runs.
 
 | Platform | Location |
 | --- | --- |
@@ -50,16 +72,25 @@ are not saved on the device; they are fetched from the server each time.
 | Windows | `%APPDATA%\campfire\`, inside your user profile |
 | Android | The app's private storage |
 
-The session token is as good as your password for that server until it expires
-or you log out, so anyone who can read that file can act as you. Moving tokens
-into the platform's credential store is planned. When the server ends a
-session, the app deletes its token from the file.
+A session token is as good as your password for that server until it expires
+or you log out, so anyone who can read it can act as you. When the server ends
+a session, the app deletes its token.
+
+On desktop the app also registers itself as the handler for `campfire://`
+links: a `.desktop` file on Linux, a per-user registry entry on Windows.
+Notifications go through the system's own notification service and show the
+sender, the place, and the start of the message.
 
 ## What Campfire Host stores
 
-`host.json` (server name, port, and any address you typed for invite links) and
-the server's data directory, both under `campfire-host/` in the same per-user
-data folder as the app. To find its public address and open the port it talks
+`host.json` (server name, port, any address you typed for invite links, the
+backup folder and schedule, the time of the last backup, and whether to stay
+in the tray) and the server's data directory, both under `campfire-host/` in
+the same per-user data folder as the app. The backup passphrase goes to the
+system password store, or an owner-only file there. Backups go where you
+choose, `Documents/Campfire backups` by default. Starting on login adds an
+autostart entry (Linux), a `Run` registry value (Windows), or a launch agent
+(macOS). To find its public address and open the port it talks
 only to your router, over UPnP, PCP, or NAT-PMP on the local network.
 
 ## Honest boundary

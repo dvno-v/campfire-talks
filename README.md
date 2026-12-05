@@ -9,18 +9,36 @@ no public discovery, and no third-party services between you and your friends.
 It collects only the data a feature actually needs.
 
 > **Status: early rewrite.** Campfire is being rebuilt from a Python web app
-> into native Rust apps. The server, the desktop chat app, and the server
-> manager work for text chat; the Android app builds but is untested on
-> phones. Nothing is compatible with the old version, which lives on in git
-> history at `94b5155`. See the [roadmap](ROADMAP.md).
+> into native Rust apps. Text chat, images, and server hosting work; voice is
+> next. The Android app builds but hasn't been tried on phones yet. Nothing is
+> compatible with the old version, which lives on in git history at `94b5155`.
+> See the [roadmap](ROADMAP.md).
+
+## What it does
+
+- Channels, direct messages, and small group chats
+- Replies, reactions, edits, @mentions, spoilers, links, and simple
+  formatting (`**bold**`, `*italic*`, `` `code` ``, `~~struck~~`, `||spoiler||`)
+- An emoji picker with search and skin tones, and `:shortcode:` completion
+- Images and animated GIFs, with camera metadata stripped on the server
+- A GIF library on each server: save GIFs from the chat, find them by tag,
+  and send them again, without any GIF website seeing it
+- Unread markers, mention badges, typing indicators, search, and
+  notifications you can tune per channel or mute
+- Roles (owner, admin, moderator, member), removing and banning,
+  announcement channels, and slow mode
+- Your account under your control: change the password, see and log out
+  devices, download your data, or delete the account with everything it posted
+- For whoever hosts: invites with QR codes, retention windows, a storage
+  limit, encrypted backups, and a tray icon that keeps the server running
 
 ## The pieces
 
 | Piece | What it is | State |
 | --- | --- | --- |
 | `campfire-server` | The server: one binary, one UDP port, no domain name, no Docker | Working |
-| Chat app | Desktop (Linux, Windows, macOS) and Android, built with Slint | Text chat works on desktop; Android APK builds in CI, untested on phones |
-| Campfire Host | Desktop app that hosts a server on your own PC in a few clicks | Works; no tray icon or backups yet |
+| Chat app | Desktop (Linux, Windows, macOS) and Android, built with Slint | Working on desktop; Android builds, untried on phones |
+| Campfire Host | Desktop app that hosts a server on your own PC in a few clicks | Working |
 
 ## Invite links
 
@@ -90,9 +108,14 @@ router to open the port (UPnP, or PCP and NAT-PMP for routers without UPnP),
 and shows a one-time owner link plus invite links with QR codes. If your router
 can't open ports automatically, or your internet provider shares one public
 address between customers (carrier-grade NAT), it says so and explains what to
-do instead. The server runs while the app is open. Set
-`CAMPFIRE_HOST_NO_UPNP=1` to keep it from touching your router; despite the
-name, it switches off all three protocols.
+do instead.
+
+The server runs while Campfire Host does. Closing the window leaves it running
+in the system tray, and it can start when you log in. It also makes encrypted
+backups, on demand or daily, and restores them. Set `CAMPFIRE_HOST_NO_UPNP=1`
+to keep it from touching your router; despite the name, it switches off all
+three protocols. `CAMPFIRE_HOST_DIR` keeps its data somewhere else, which also
+leaves the system password store alone.
 
 ## Run a headless server
 
@@ -124,10 +147,14 @@ or build and run it from source:
 cargo run --release -p campfire-app
 ```
 
-Paste an invite link, pick a username and a password, and you're in. The app
-remembers the server and logs back in on its own next time. Set
-`CAMPFIRE_APP_DIR` to keep data somewhere else, for example to run two copies
-side by side as two different people.
+Click an invite link, or paste it into the app, pick a username and a
+password, and you're in. The app registers itself for `campfire://` links, so
+clicking one opens it. It remembers the server and logs back in on its own next
+time, keeping the login in the system's password store.
+
+Set `CAMPFIRE_APP_DIR` to keep data somewhere else, for example to run two
+copies side by side as two different people; such copies keep logins in that
+folder and don't register for links.
 
 On Android, download the APK from a [release](#downloads) and install it
 (Android will ask you to allow installs from that source). Release APKs are
@@ -154,10 +181,16 @@ cargo fmt --all
 | `crates/client-core` | Connection logic shared by the desktop and Android apps |
 | `crates/app` | The Slint chat app; one crate builds the desktop binary and the Android library |
 | `crates/host` | Campfire Host, the desktop server manager |
-| `ui/` | Slint colours and controls shared by both apps |
+| `ui/` | The design system shared by both apps: colours, the Inter font, Lucide icons, controls |
 
 On Linux the app needs the fontconfig development package to build
-(`libfontconfig-dev` on Debian and Ubuntu).
+(`libfontconfig-dev` on Debian and Ubuntu). Building the Android APK needs the
+Android SDK and NDK, a JDK, and `cargo install cargo-apk2`; see the `android`
+job in `.github/workflows/rust.yml`.
+
+`CAMPFIRE_APP_PREVIEW=emoji` (or `gifs`, `invite`, `settings:devices`,
+`server-settings:invites`, `profile:2`, `search:word`, `direct`) opens that
+view once the app connects, which helps when checking a screen.
 
 ## Documentation
 

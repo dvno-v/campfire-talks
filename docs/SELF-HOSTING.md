@@ -158,22 +158,34 @@ data directory. Port 7443 needs no special privileges.
 
 ## Backups
 
-The data directory is the whole server: every account, message, and its
-identity. Stop the server, archive the directory, start it again:
+The data directory is the whole server: every account, message, image, and its
+identity. `campfire-server backup` writes an encrypted copy, safe to take while
+the server runs:
+
+```bash
+CAMPFIRE_BACKUP_PASSPHRASE='a long passphrase' \
+  campfire-server backup --data-dir /var/lib/private/campfire --to friends-$(date +%F).campfire-backup
+```
+
+Without `CAMPFIRE_BACKUP_PASSPHRASE` it asks for the passphrase. The file is
+encrypted in the [age](https://age-encryption.org) format, so `age -d` can also
+open it if Campfire is ever unavailable. Without the passphrase, nobody can,
+including you: write it down somewhere safe.
+
+To restore, stop the server, then:
 
 ```bash
 sudo systemctl stop campfire
-sudo tar -C /var/lib/private -czf campfire-$(date +%F).tar.gz campfire
+sudo campfire-server restore friends-2026-12-05.campfire-backup --data-dir /var/lib/private/campfire
 sudo systemctl start campfire
 ```
 
-The archive holds the server's private key and every message, **unencrypted**.
-Keep it somewhere only you can read. Encrypted backups are planned for the
-server manager.
+Restore checks the passphrase and the backup before changing anything, and
+keeps the data it replaces in a folder beside it. The identity comes back too,
+so existing apps and unused invite links keep working. Anything newer than the
+backup is lost.
 
-To restore, stop the server, replace the data directory with the archived one,
-and start it. The identity comes back too, so existing apps and unused invite
-links keep working. Anything newer than the backup is lost.
+Campfire Host does the same from its window, and can back up every day.
 
 ## Upgrading
 

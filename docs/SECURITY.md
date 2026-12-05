@@ -11,11 +11,14 @@ Campfire aims to protect a small, invite-only group against:
 - someone impersonating the server to a friend who holds a genuine invite link;
 - strangers creating accounts without an invite;
 - automated password guessing;
-- members doing things their role does not allow.
+- members doing things their role does not allow, or reading direct
+  conversations they are not part of;
+- images carrying hidden location or camera data;
+- someone who gets hold of a backup file but not its passphrase.
 
 It does **not** protect message contents from the server owner, or from anyone
-who obtains the data directory. Text messages are not end-to-end encrypted. A
-compromised server, app, or device can read them.
+who obtains the live data directory. Messages, including direct ones, are not
+end-to-end encrypted. A compromised server, app, or device can read them.
 
 ## Implemented controls
 
@@ -45,27 +48,83 @@ compromised server, app, or device can read them.
 - Every request reloads the session and the user's role, so an ended session
   or changed role applies immediately.
 - Logout deletes the session and closes every other connection using it.
-- At most 10 login, register, or resume attempts per minute per IP address.
+  Revoking a session from the device list does the same for that session.
+  Changing the password ends every other session.
+- Removing or banning a member deletes their sessions, closes their
+  connections, resets their role, and deletes invites they made, so a removed
+  admin's links stop working. Banned accounts can't log in or re-register.
+- A removed member can only rejoin as their old account by proving its
+  password; a wrong password gets "username taken", like any other name.
+- At most 10 login, register, or resume attempts per minute per IP address. A
+  login reveals that an account was removed or banned only after the right
+  password.
 - A connection that does not log in within 30 seconds is closed.
 
 ### Authorization
 
-- Creating channels and invites needs the owner or admin role.
-- Every member can read every channel. Per-channel read restrictions do not
-  exist yet.
+- Roles are owner, admin, moderator, and member. Acting on someone (deleting
+  their message, changing their role, removing or banning them) needs a
+  higher role than theirs; the [protocol](PROTOCOL.md#roles) lists what each
+  role may do.
+- Every member can read every text channel. Direct conversations, their
+  messages, their images, and their events reach only their members; a
+  channel someone can't read looks the same as one that doesn't exist.
+- Only the author can edit a message.
+- An upload can be attached only by whoever uploaded it, within an hour,
+  unless it's in the GIF library.
 
 ### Input and resource limits
 
 - Requests and responses are at most 1 MiB, event frames 256 KiB.
 - At most 256 connections and 32 concurrent requests per connection. Apps
   cannot open unidirectional streams.
-- Usernames, channel names, and messages are validated as described in
-  [PROTOCOL.md](PROTOCOL.md#input-rules), including a ban on control
-  characters in messages.
+- Usernames, channel names, messages, reactions, tags, and searches are
+  validated as described in [PROTOCOL.md](PROTOCOL.md#input-rules), by the same
+  code in the server and the apps.
+- Each member may send 20 messages per 10 seconds across all channels; slow
+  mode can lower that per channel.
+- Search terms are quoted before they reach SQLite's full-text search, so its
+  query syntax can't be injected.
+- The apps escape everything people type before drawing it, then apply only
+  the formatting they recognise; links open only for `http` and `https`.
 - Malformed requests are answered with `InvalidInput`. Internal failures are
   logged on the server and reported to the app only as a generic error.
 - Campfire's own crates contain no `unsafe` code, apart from the
-  `#[unsafe(no_mangle)]` attribute Android needs on the app's entry point.
+  `#[unsafe(no_mangle)]` attribute Android needs on the app's entry point and
+  the two calls in `crates/app/src/android.rs` that wrap the Java VM and
+  activity pointers handed over by Android.
+
+### Images
+
+- Uploads are at most 16 MB and must be PNG, JPEG, GIF, or WebP, judged by
+  their content, not their name.
+- The server decodes every image and encodes it again, so EXIF, GPS, and other
+  metadata never get stored. It applies the photo's rotation first. GIFs are
+  rewritten frame by frame without loss, dropping comments and extensions.
+- Decoding has limits on dimensions (12,000 pixels a side), memory (512 MB per
+  image, 64 MB per GIF frame), and frame count (1,000), and at most two images
+  decode at once.
+- Total image storage has a ceiling the owner sets (2 GB by default).
+- Deleting a message, a channel, or an account deletes its image files at
+  once; unsent uploads are deleted after an hour.
+
+### Backups
+
+- Backups are encrypted with a passphrase in the [age](https://age-encryption.org)
+  format (scrypt), so the file alone reveals nothing useful.
+- Restoring checks the passphrase, the format, and the database's integrity
+  before touching the server, and keeps the replaced data.
+- Campfire Host keeps the backup passphrase in the system password store, or
+  failing that in an owner-only file beside the server's data, so daily
+  backups can run.
+
+### Apps
+
+- Desktop apps keep session tokens in the system password store (Keychain,
+  Windows Credential Manager, or the Secret Service); without one, in an
+  owner-only file. Android keeps them in app-private storage.
+- A second copy of an app hands invite links to the first over a loopback
+  socket guarded by a random secret in an owner-only file.
 
 ### Release builds
 
@@ -90,24 +149,29 @@ compromised server, app, or device can read them.
   reaches you, through a compromised chat account or a swapped message, can
   point you at a different server. Send links over something you trust.
 - Messages and the data directory are not encrypted at rest. The owner, and
-  anyone with access to the machine or a backup, can read everything.
+  anyone with access to the machine, can read everything, direct messages
+  included.
 - The owner link is printed to the terminal or service journal. Anyone who can
   read that output before it is used can claim the server.
 - The rate limit is per IP address, held in memory, and reset on restart. There
   is no per-account lockout, so an attacker with many addresses is slowed only
   by Argon2's cost.
-- There is no per-user limit on how fast messages can be sent (slow mode is
-  planned).
-- Password change, session list, remote session revocation, kick, ban, account
-  deletion, and export are not implemented yet (Milestone 4).
-- Backups are a manual, unencrypted copy of the data directory.
+- A backup is only as safe as its passphrase. Campfire Host stores the
+  passphrase on the hosting computer, which already holds the unencrypted
+  data; the encryption protects copies kept elsewhere.
+- Search indexes message text in the database, so deleted messages leave the
+  index immediately but SQLite may keep old pages on disk until they are
+  reused.
 - Campfire Host opens a UDP port on the home router over UPnP, PCP, or
   NAT-PMP while it runs. None of these protocols is authenticated, and any
   program on the local network can use them the same way; switch them off on
   the router if that matters to you, set `CAMPFIRE_HOST_NO_UPNP=1`, and forward
   the port by hand.
-- The app keeps session tokens in a plain file (owner-only on Linux and macOS,
-  app-private on Android), not in the platform's credential store.
+- On Android, session tokens are in app-private storage, not the Android
+  Keystore. Without a system password store on desktop, they are in an
+  owner-only file.
+- Image decoding uses the `image` and `gif` crates. A flaw in a decoder could
+  affect the server, which is why decoding is limited as above.
 - Release APKs are signed with the project's key. APKs from CI runs fall back
   to a throwaway key when the repository has no key configured, and such a
   build cannot prove it came from the same place as the last one.
