@@ -54,9 +54,20 @@ pub fn device_label() -> String {
 pub fn describe(error: &ClientError) -> String {
     match error {
         ClientError::Api(api) => {
-            let mut message = api.message.clone();
+            let mut message = api.message.trim().to_owned();
+            if message.is_empty() {
+                return match api.code {
+                    ErrorCode::RateLimited => "That's a lot at once. Wait a moment and try again.",
+                    ErrorCode::Forbidden => "You aren't allowed to do that here.",
+                    _ => "The server couldn't do that. Try again in a moment.",
+                }
+                .into();
+            }
             if let Some(first) = message.get_mut(..1) {
                 first.make_ascii_uppercase();
+            }
+            if !message.ends_with(['.', '!', '?']) {
+                message.push('.');
             }
             message
         }
@@ -226,7 +237,9 @@ mod tests {
         assert_eq!(describe(&ClientError::Incompatible), OTHER_VERSION);
         assert!(describe(&ClientError::Unexpected).starts_with("Lost the connection"));
         let api = ClientError::Api(ApiError::new(ErrorCode::NotFound, "no such channel"));
-        assert_eq!(describe(&api), "No such channel");
+        assert_eq!(describe(&api), "No such channel.");
+        let busy = ClientError::Api(ApiError::new(ErrorCode::RateLimited, ""));
+        assert!(describe(&busy).starts_with("That's a lot at once"));
         let busy = ClientError::Api(ApiError::new(ErrorCode::RateLimited, "slow down"));
         assert_eq!(
             retry_after(&busy, Duration::from_secs(2)).0,

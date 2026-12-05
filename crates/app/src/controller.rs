@@ -839,7 +839,9 @@ impl Controller {
             server.loaded.insert(channel);
             server.history_failed.remove(&channel);
         }
-        if page.len() < PAGE as usize {
+        // The server may send fewer messages than asked to keep a page
+        // small, so only an empty page means there are none older.
+        if page.is_empty() {
             server.complete.insert(channel);
         }
         let list = server.messages.entry(channel).or_default();
