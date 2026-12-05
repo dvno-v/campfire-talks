@@ -74,7 +74,7 @@ mod imp {
     pub async fn save_file(suggested: &str, bytes: Vec<u8>) -> Option<String> {
         let file = rfd::AsyncFileDialog::new()
             .set_title("Save")
-            .set_file_name(suggested)
+            .set_file_name(super::safe_file_name(suggested))
             .save_file()
             .await?;
         file.write(&bytes).await.ok()?;
@@ -159,13 +159,14 @@ mod imp {
     }
 
     pub async fn save_file(suggested: &str, bytes: Vec<u8>) -> Option<String> {
+        let suggested = super::safe_file_name(suggested);
         let mime = match suggested.rsplit('.').next() {
             Some("json") => "application/json",
             Some("png") => "image/png",
             Some("gif") => "image/gif",
             _ => "image/jpeg",
         };
-        android::save_to_downloads(suggested, mime, &bytes)
+        android::save_to_downloads(&suggested, mime, &bytes)
     }
 
     pub fn notify(title: &str, body: &str) {
@@ -190,6 +191,46 @@ mod imp {
 
 pub use imp::*;
 
+/// Longest file name offered when saving.
+const MAX_FILE_NAME: usize = 100;
+
+/// A name that is safe to save a file under, from one a server sent: no
+/// folders, nothing hidden, nothing a system refuses, not too long.
+pub fn safe_file_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = last
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .collect();
+    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    let (stem, extension) = match cleaned.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && extension.chars().count() <= 8 => {
+            (stem, Some(extension))
+        }
+        _ => (cleaned, None),
+    };
+    // Names Windows keeps for devices.
+    let upper = stem.to_ascii_uppercase();
+    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&upper.as_str())
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit());
+    let stem = if stem.is_empty() || reserved {
+        "image".to_string()
+    } else {
+        let room = MAX_FILE_NAME - extension.map_or(0, |e| e.chars().count() + 1);
+        stem.chars()
+            .take(room)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    };
+    match extension {
+        Some(extension) => format!("{stem}.{extension}"),
+        None => stem,
+    }
+}
+
 /// Text with `&`, `<` and `>` escaped, for places that read markup.
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub fn escape_markup(text: &str) -> String {
@@ -208,6 +249,25 @@ pub fn escape_markup(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_names_from_servers_are_made_safe() {
+        assert_eq!(safe_file_name("cat.png"), "cat.png");
+        assert_eq!(safe_file_name("../../servers.json"), "servers.json");
+        assert_eq!(safe_file_name("..\\..\\evil.exe"), "evil.exe");
+        assert_eq!(safe_file_name("/etc/passwd"), "passwd");
+        assert_eq!(safe_file_name(".."), "image");
+        assert_eq!(safe_file_name(""), "image");
+        assert_eq!(safe_file_name(".bashrc"), "bashrc");
+        assert_eq!(safe_file_name("a\u{0}b\nc?.png"), "abc.png");
+        assert_eq!(safe_file_name("CON.png"), "image.png");
+        assert_eq!(safe_file_name("com1"), "image");
+        assert_eq!(safe_file_name("a€.png"), "a€.png");
+        let long = format!("{}.jpeg", "x".repeat(300));
+        let safe = safe_file_name(&long);
+        assert_eq!(safe.chars().count(), MAX_FILE_NAME);
+        assert!(safe.ends_with(".jpeg"));
+    }
 
     #[test]
     fn notification_markup_is_escaped() {
