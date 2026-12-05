@@ -8,12 +8,14 @@
 //! datagram header as associated data. When someone leaves, everyone makes
 //! a new media key, so the leaver can't follow what comes after.
 
+use std::time::{Duration, Instant};
+
 use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{self, PrivateKey, UnparsedPublicKey, X25519};
-use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::hkdf::{HKDF_SHA256, KeyType, Salt};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use campfire_proto::{ChannelId, MEDIA_VERSION};
+
+use campfire_proto::{ChannelId, MEDIA_VERSION, media};
 
 const KEY_LABEL: &[u8] = b"campfire call key v1";
 const TAG_LEN: usize = 16;
@@ -130,34 +132,176 @@ pub fn decrypt(key: &MediaKey, header: &Header, payload: &[u8]) -> Result<Vec<u8
     Ok(plain.to_vec())
 }
 
-/// Everyone else's media keys: each sender's current one and the one before
-/// it, so packets in flight during a change still open.
+/// How long a sender's previous key still opens packets once a newer one
+/// has arrived: long enough for packets in flight during the change.
+pub const PREVIOUS_KEY_GRACE: Duration = Duration::from_secs(3);
+/// Bits in a replay window.
+const WINDOW_BITS: u32 = 1024;
+const WINDOW_WORDS: usize = (WINDOW_BITS / 64) as usize;
+/// How far behind the newest packet an audio packet may still arrive: about
+/// 1.3 seconds. Late audio is useless, and a short window leaves the server
+/// little held-back audio to slip in later.
+const AUDIO_WINDOW: u32 = 64;
+
+/// Which sequence numbers have arrived under one key for one kind of media,
+/// so each packet is accepted once.
+#[derive(Clone)]
+struct Window {
+    /// How far behind the newest a packet may be.
+    size: u32,
+    newest: Option<u32>,
+    /// Bit `sequence % WINDOW_BITS` is set once that packet has arrived.
+    seen: [u64; WINDOW_WORDS],
+}
+
+impl Window {
+    fn new(kind: u8) -> Self {
+        let size = if matches!(kind, media::AUDIO | media::SCREEN_AUDIO) {
+            AUDIO_WINDOW
+        } else {
+            WINDOW_BITS
+        };
+        Self {
+            size,
+            newest: None,
+            seen: [0; WINDOW_WORDS],
+        }
+    }
+
+    fn bit(sequence: u32) -> (usize, u64) {
+        let at = sequence % WINDOW_BITS;
+        ((at / 64) as usize, 1 << (at % 64))
+    }
+
+    /// Whether `sequence` is new: not seen, and not too far behind.
+    fn fresh(&self, sequence: u32) -> bool {
+        let Some(newest) = self.newest else {
+            return true;
+        };
+        if sequence > newest {
+            return true;
+        }
+        if newest - sequence >= self.size {
+            return false;
+        }
+        let (word, mask) = Self::bit(sequence);
+        self.seen[word] & mask == 0
+    }
+
+    /// Note that `sequence` arrived; check it with [`Window::fresh`] first.
+    fn record(&mut self, sequence: u32) {
+        match self.newest {
+            Some(newest) if sequence <= newest => {}
+            Some(newest) => {
+                // Forget what the window slid past.
+                let gap = sequence - newest;
+                if gap >= WINDOW_BITS {
+                    self.seen = [0; WINDOW_WORDS];
+                } else {
+                    for passed in 1..=gap {
+                        let (word, mask) = Self::bit(newest.wrapping_add(passed));
+                        self.seen[word] &= !mask;
+                    }
+                }
+                self.newest = Some(sequence);
+            }
+            None => self.newest = Some(sequence),
+        }
+        let (word, mask) = Self::bit(sequence);
+        self.seen[word] |= mask;
+    }
+}
+
+/// One of a sender's keys, with what has arrived under it.
+struct Held {
+    key: MediaKey,
+    /// When it stops opening packets, once a newer key has replaced it.
+    until: Option<Instant>,
+    windows: Vec<(u8, Window)>,
+}
+
+impl Held {
+    fn new(key: MediaKey) -> Self {
+        Self {
+            key,
+            until: None,
+            windows: Vec::new(),
+        }
+    }
+}
+
+/// Everyone else's media keys: each sender's current one and, for a few
+/// seconds after a change, the one before it, so packets in flight during
+/// the change still open. Each packet opens at most once, and the windows
+/// that check this outlast any jitter buffer.
 #[derive(Default)]
-pub struct Keyring(std::collections::HashMap<u16, Vec<MediaKey>>);
+pub struct Keyring(std::collections::HashMap<u16, Vec<Held>>);
 
 impl Keyring {
-    pub fn add(&mut self, slot: u16, key: MediaKey) {
-        let keys = self.0.entry(slot).or_default();
-        keys.retain(|k| k.epoch != key.epoch);
-        keys.push(key);
-        if keys.len() > 2 {
-            keys.remove(0);
+    /// Accept a sender's key; false if refused. A key numbered before the
+    /// sender's current one is refused, so an old key handed over again
+    /// can't bring back what was sent under it; so is a different key under
+    /// the current number.
+    pub fn add(&mut self, slot: u16, key: MediaKey) -> bool {
+        self.add_at(slot, key, Instant::now())
+    }
+
+    fn add_at(&mut self, slot: u16, key: MediaKey, now: Instant) -> bool {
+        let held = self.0.entry(slot).or_default();
+        held.retain(|h| h.until.is_none_or(|until| now < until));
+        let Some(current) = held.last() else {
+            held.push(Held::new(key));
+            return true;
+        };
+        // Epochs count up by one per change and wrap at 256.
+        let ahead = key.epoch.wrapping_sub(current.key.epoch) as i8;
+        if ahead == 0 {
+            return current.key == key;
         }
+        if ahead < 0 {
+            return false;
+        }
+        // Keep only the key being replaced, and only for a moment.
+        let mut previous = held.pop().expect("a current key");
+        previous.until = Some(now + PREVIOUS_KEY_GRACE);
+        held.clear();
+        held.push(previous);
+        held.push(Held::new(key));
+        true
     }
 
     pub fn forget(&mut self, slot: u16) {
         self.0.remove(&slot);
     }
 
-    /// Open a forwarded payload from `slot`.
-    pub fn open(&self, header: &Header, payload: &[u8]) -> Option<Vec<u8>> {
+    /// Open a forwarded payload from `header.slot`, at most once.
+    pub fn open(&mut self, header: &Header, payload: &[u8]) -> Option<Vec<u8>> {
+        self.open_at(header, payload, Instant::now())
+    }
+
+    fn open_at(&mut self, header: &Header, payload: &[u8], now: Instant) -> Option<Vec<u8>> {
         let epoch = epoch_of(payload)?;
-        let key = self
+        let held = self
             .0
-            .get(&header.slot)?
-            .iter()
-            .find(|k| k.epoch == epoch)?;
-        decrypt(key, header, payload).ok()
+            .get_mut(&header.slot)?
+            .iter_mut()
+            .find(|h| h.key.epoch == epoch)?;
+        if held.until.is_some_and(|until| now >= until) {
+            return None;
+        }
+        let at = match held.windows.iter().position(|(k, _)| *k == header.kind) {
+            Some(at) => at,
+            None => {
+                held.windows.push((header.kind, Window::new(header.kind)));
+                held.windows.len() - 1
+            }
+        };
+        if !held.windows[at].1.fresh(header.sequence) {
+            return None;
+        }
+        let plain = decrypt(&held.key, header, payload).ok()?;
+        held.windows[at].1.record(header.sequence);
+        Some(plain)
     }
 }
 
@@ -540,19 +684,10 @@ const WORDS: [&str; 256] = [
     "snow",
 ];
 
-/// Four words everyone in a call sees alike exactly when they all see the
-/// same people. Comparing it out loud catches a server that slipped in a
-/// listener or swapped someone's key.
-pub fn call_code(public_keys: &[[u8; 32]]) -> String {
-    let mut keys = public_keys.to_vec();
-    keys.sort_unstable();
-    keys.dedup();
-    let mut input = b"campfire call code v1".to_vec();
-    for key in &keys {
-        input.extend_from_slice(key);
-    }
-    let hash = digest(&SHA256, &input);
-    hash.as_ref()[..4]
+/// Four words from the first four bytes of `hash`, for the call code (see
+/// [`crate::code`]).
+pub(crate) fn words(hash: &[u8]) -> String {
+    hash[..4]
         .iter()
         .map(|byte| WORDS[*byte as usize])
         .collect::<Vec<_>>()
@@ -624,12 +759,98 @@ mod tests {
     }
 
     #[test]
-    fn call_codes_match_only_for_the_same_people() {
-        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
-        assert_eq!(call_code(&[a, b]), call_code(&[b, a]));
-        assert_ne!(call_code(&[a, b]), call_code(&[a, b, c]));
-        assert_eq!(call_code(&[a, b]).split(' ').count(), 4);
+    fn words_are_four_of_256() {
+        assert_eq!(words(&[0, 1, 255, 3]), "acorn amber snow apple");
         let unique: std::collections::HashSet<_> = WORDS.iter().collect();
         assert_eq!(unique.len(), 256);
+    }
+
+    #[test]
+    fn each_packet_opens_once_even_after_the_buffer_forgets_it() {
+        let key = MediaKey::random(0).unwrap();
+        let mut ring = Keyring::default();
+        assert!(ring.add(2, key.clone()));
+        let packet = |sequence| (header(sequence), encrypt(&key, &header(sequence), b"x"));
+        let (h, p) = packet(10);
+        assert!(ring.open(&h, &p).is_some());
+        assert!(ring.open(&h, &p).is_none(), "a replay");
+        // Out of order but new: fine.
+        let (h9, p9) = packet(9);
+        assert!(ring.open(&h9, &p9).is_some());
+        assert!(ring.open(&h9, &p9).is_none());
+        // Audio far behind the newest is refused, seen or not.
+        let (h, p) = packet(10 + AUDIO_WINDOW);
+        assert!(ring.open(&h, &p).is_some());
+        let (h, p) = packet(8);
+        assert!(ring.open(&h, &p).is_none(), "too old");
+        // A forged packet doesn't use up its sequence number.
+        let (h, mut p) = packet(500);
+        p[2] ^= 1;
+        assert!(ring.open(&h, &p).is_none());
+        let (h, p) = packet(500);
+        assert!(ring.open(&h, &p).is_some());
+        // Video gets a wider window, for pieces arriving out of order.
+        let video = |sequence| Header {
+            kind: media::SCREEN_VIDEO,
+            ..header(sequence)
+        };
+        let (h, p) = (video(2000), encrypt(&key, &video(2000), b"v"));
+        assert!(ring.open(&h, &p).is_some());
+        let (h, p) = (video(1500), encrypt(&key, &video(1500), b"v"));
+        assert!(ring.open(&h, &p).is_some());
+        assert!(ring.open(&h, &p).is_none());
+        // A jump far ahead clears the window rather than wrapping into it.
+        let (h, p) = (video(9000), encrypt(&key, &video(9000), b"v"));
+        assert!(ring.open(&h, &p).is_some());
+        let (h, p) = (video(9000 - 1024), encrypt(&key, &video(9000 - 1024), b"v"));
+        assert!(ring.open(&h, &p).is_none(), "just out of the window");
+        let (h, p) = (video(9000 - 1023), encrypt(&key, &video(9000 - 1023), b"v"));
+        assert!(ring.open(&h, &p).is_some());
+    }
+
+    #[test]
+    fn old_keys_expire_and_cant_come_back() {
+        let now = Instant::now();
+        let first = MediaKey::random(4).unwrap();
+        let second = first.next().unwrap();
+        let mut ring = Keyring::default();
+        assert!(ring.add_at(2, first.clone(), now));
+        assert!(ring.add_at(2, first.clone(), now), "the same key again");
+        assert!(
+            !ring.add_at(2, MediaKey::random(4).unwrap(), now),
+            "another key under the same number"
+        );
+        let early = header(1);
+        let sealed = encrypt(&first, &early, b"before");
+        assert!(ring.add_at(2, second.clone(), now));
+        // Packets in flight during the change still open, for a moment.
+        let late = header(2);
+        let in_flight = encrypt(&first, &late, b"during");
+        assert!(ring.open_at(&late, &in_flight, now).is_some());
+        let later = header(3);
+        let stale = encrypt(&first, &later, b"after");
+        assert!(
+            ring.open_at(&later, &stale, now + PREVIOUS_KEY_GRACE)
+                .is_none(),
+            "the old key has expired"
+        );
+        // Handing the old key over again doesn't bring it back.
+        assert!(!ring.add_at(2, first.clone(), now + PREVIOUS_KEY_GRACE));
+        assert!(
+            ring.open_at(&early, &sealed, now + PREVIOUS_KEY_GRACE)
+                .is_none()
+        );
+        let fresh = header(4);
+        let current = encrypt(&second, &fresh, b"now");
+        assert!(
+            ring.open_at(&fresh, &current, now + PREVIOUS_KEY_GRACE)
+                .is_some()
+        );
+        // Epochs wrap at 256 and still count as newer.
+        let mut ring = Keyring::default();
+        let last = MediaKey::random(255).unwrap();
+        assert!(ring.add_at(1, last.clone(), now));
+        assert!(ring.add_at(1, last.next().unwrap(), now));
+        assert_eq!(last.next().unwrap().epoch, 0);
     }
 }

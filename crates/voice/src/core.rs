@@ -28,9 +28,13 @@ const LEVEL_DECAY: f32 = 0.85;
 
 /// One speaker's incoming audio: reordering, loss concealment, decoding.
 struct Jitter {
+    channels: Channels,
     decoder: Decoder,
     packets: BTreeMap<u32, Vec<u8>>,
     next: Option<u32>,
+    /// The last packet played. Kept when the buffer runs dry, so nothing from
+    /// before it is taken in again.
+    played: Option<u32>,
     playing: bool,
     level: f32,
 }
@@ -42,16 +46,35 @@ impl Jitter {
 
     fn with_channels(channels: Channels) -> Self {
         Self {
+            channels,
             decoder: Decoder::new(RATE, channels).expect("valid decoder settings"),
             packets: BTreeMap::new(),
             next: None,
+            played: None,
             playing: false,
             level: 0.0,
         }
     }
 
+    /// Decode one packet (or rebuild a lost one from the next's redundancy).
+    /// The packets come from other people's devices, so a decoder bug that
+    /// panics on a malformed one costs that packet and a fresh decoder, not
+    /// the call.
+    fn decode(&mut self, packet: &[u8], out: &mut [f32], redundancy: bool) -> bool {
+        let decoder = &mut self.decoder;
+        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decoder.decode_float(packet, out, redundancy).is_ok()
+        }));
+        decoded.unwrap_or_else(|_| {
+            self.decoder = Decoder::new(RATE, self.channels).expect("valid decoder settings");
+            false
+        })
+    }
+
     fn push(&mut self, sequence: u32, packet: Vec<u8>) {
-        if self.next.is_some_and(|next| sequence < next) {
+        if self.next.is_some_and(|next| sequence < next)
+            || self.played.is_some_and(|played| sequence <= played)
+        {
             return;
         }
         self.packets.insert(sequence, packet);
@@ -78,13 +101,13 @@ impl Jitter {
             return false;
         };
         let decoded = match self.packets.remove(&next) {
-            Some(packet) => self.decoder.decode_float(&packet, out, false).is_ok(),
+            Some(packet) => self.decode(&packet, out, false),
             None if !self.packets.is_empty() => {
                 // Lost: recover from the next packet's redundancy if it has
                 // some, otherwise conceal.
                 let after = self.packets.get(&(next + 1)).cloned();
                 match after {
-                    Some(packet) => self.decoder.decode_float(&packet, out, true).is_ok(),
+                    Some(packet) => self.decode(&packet, out, true),
                     None => self.conceal(out),
                 }
             }
@@ -96,6 +119,7 @@ impl Jitter {
             }
         };
         self.next = Some(next.wrapping_add(1));
+        self.played = Some(next);
         if !decoded {
             out.fill(0.0);
         }
@@ -106,14 +130,22 @@ impl Jitter {
 
     fn conceal(&mut self, out: &mut [f32]) -> bool {
         let mut pcm = vec![0i16; out.len()];
-        match self.decoder.conceal(&mut pcm) {
-            Ok(_) => {
+        let decoder = &mut self.decoder;
+        let concealed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decoder.conceal(&mut pcm).is_ok()
+        }));
+        match concealed {
+            Ok(true) => {
                 for (sample, value) in out.iter_mut().zip(pcm) {
                     *sample = f32::from(value) / 32768.0;
                 }
                 true
             }
-            Err(_) => false,
+            Ok(false) => false,
+            Err(_) => {
+                self.decoder = Decoder::new(RATE, self.channels).expect("valid decoder settings");
+                false
+            }
         }
     }
 }
@@ -222,9 +254,10 @@ impl Core {
         self.key = key;
     }
 
-    /// Accept a sender's key, keeping the one before it for a moment.
-    pub fn add_key(&mut self, slot: u16, key: MediaKey) {
-        self.keys.add(slot, key);
+    /// Accept a sender's key, keeping the one before it for a moment; false
+    /// if refused (see [`Keyring::add`]).
+    pub fn add_key(&mut self, slot: u16, key: MediaKey) -> bool {
+        self.keys.add(slot, key)
     }
 
     /// Forget someone who left.
@@ -307,17 +340,23 @@ impl Core {
             slot,
             sequence,
         };
-        let jitter = match kind {
-            media::AUDIO => self.speakers.entry(slot).or_insert_with(Jitter::new),
-            media::SCREEN_AUDIO => match &mut self.watching {
-                Some((watched, jitter)) if *watched == slot => jitter,
-                _ => return,
-            },
-            _ => return,
+        let wanted = match kind {
+            media::AUDIO => true,
+            media::SCREEN_AUDIO => self.watching.as_ref().is_some_and(|(s, _)| *s == slot),
+            _ => false,
         };
-        if let Some(packet) = self.keys.open(&header, payload) {
-            jitter.push(sequence, packet);
+        if !wanted {
+            return;
         }
+        // Each packet opens once, however often it's sent.
+        let Some(packet) = self.keys.open(&header, payload) else {
+            return;
+        };
+        let jitter = match &mut self.watching {
+            Some((_, jitter)) if kind == media::SCREEN_AUDIO => jitter,
+            _ => self.speakers.entry(slot).or_insert_with(Jitter::new),
+        };
+        jitter.push(sequence, packet);
     }
 
     /// The next 20 ms of everyone else mixed, in mono.
