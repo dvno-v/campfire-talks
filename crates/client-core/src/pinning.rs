@@ -5,6 +5,7 @@
 //! certificate-authority chain is replaced by the pin.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use campfire_proto::Fingerprint;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -17,13 +18,21 @@ use sha2::{Digest, Sha256};
 pub struct PinnedCertificate {
     fingerprint: Fingerprint,
     provider: Arc<CryptoProvider>,
+    /// Set when a server presented a different certificate, so the caller
+    /// can tell that apart from a server that can't be reached.
+    mismatch: Arc<AtomicBool>,
 }
 
 impl PinnedCertificate {
-    pub fn new(fingerprint: Fingerprint, provider: Arc<CryptoProvider>) -> Self {
+    pub fn new(
+        fingerprint: Fingerprint,
+        provider: Arc<CryptoProvider>,
+        mismatch: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             fingerprint,
             provider,
+            mismatch,
         }
     }
 }
@@ -41,6 +50,7 @@ impl ServerCertVerifier for PinnedCertificate {
         if intermediates.is_empty() && actual == self.fingerprint {
             Ok(ServerCertVerified::assertion())
         } else {
+            self.mismatch.store(true, Ordering::Relaxed);
             Err(rustls::Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,
             ))

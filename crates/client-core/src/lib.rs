@@ -5,13 +5,14 @@ mod pinning;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use campfire_proto::{
     ALPN, ApiError, Attachment, Channel, ChannelChanges, ChannelId, DeletionPlan, Event, Gif,
     GifId, InviteInfo, InviteLink, MAX_EVENT_BYTES, MAX_MESSAGE_BYTES, MediaId, Message, MessageId,
     NotifyMode, Request, Response, Role, SERVER_NAME, SealedKey, ServerAddress, ServerChanges,
-    ServerInfo, SessionInfo, Snapshot, User, UserId, VoiceParticipant, WireError, close,
+    ServerInfo, SessionInfo, Snapshot, User, UserId, VoiceParticipant, WireError, close, decode,
     read_frame, write_frame,
 };
 use quinn::VarInt;
@@ -24,6 +25,17 @@ const EVENT_QUEUE: usize = 256;
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 /// How long one address may take to complete the QUIC handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a request may wait for its answer. Keep-alives hold the
+/// connection open even when a server stops answering, so without this a
+/// request could wait forever.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Uploads and downloads get extra time for their bytes, as if the network
+/// moved at least this many bytes a second.
+const SLOWEST_TRANSFER: u64 = 32 * 1024;
+/// Event frames larger than this aren't skipped over but end the connection.
+const MAX_SKIPPED_EVENT: usize = 64 * 1024 * 1024;
+/// The TLS alert a server sends when it speaks a different protocol version.
+const NO_APPLICATION_PROTOCOL: u8 = 120;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -51,6 +63,19 @@ pub enum ClientError {
     Tls(String),
     #[error("couldn't send call media: {0}")]
     Datagram(#[from] quinn::SendDatagramError),
+    #[error("the server didn't answer in time")]
+    TimedOut,
+    /// The server's certificate isn't the pinned one.
+    #[error("the server's certificate doesn't match the pinned fingerprint")]
+    WrongIdentity,
+    /// The server speaks a different version of the protocol.
+    #[error("the server speaks a different protocol version")]
+    Incompatible,
+}
+
+/// Extra time to move `bytes` over a slow network.
+fn transfer_time(bytes: u64) -> Duration {
+    Duration::from_secs(bytes / SLOWEST_TRANSFER)
 }
 
 /// A logged-in session's credentials, worth saving so the app can reconnect
@@ -74,11 +99,15 @@ pub struct Client {
     connection: quinn::Connection,
 }
 
-fn client_config(server: &ServerAddress) -> Result<quinn::ClientConfig, ClientError> {
+fn client_config(
+    server: &ServerAddress,
+    mismatch: Arc<AtomicBool>,
+) -> Result<quinn::ClientConfig, ClientError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(pinning::PinnedCertificate::new(
         server.fingerprint,
         provider.clone(),
+        mismatch,
     ));
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -108,13 +137,17 @@ impl Client {
     /// Connect to a server, refusing it unless its certificate matches the
     /// pinned fingerprint.
     pub async fn connect(server: &ServerAddress) -> Result<(Client, Events), ClientError> {
-        let mut remotes: Vec<SocketAddr> =
-            tokio::net::lookup_host(&server.authority).await?.collect();
+        let lookup = tokio::net::lookup_host(&server.authority);
+        let mut remotes: Vec<SocketAddr> = tokio::time::timeout(CONNECT_TIMEOUT, lookup)
+            .await
+            .map_err(|_| ClientError::Resolve(server.authority.clone()))??
+            .collect();
         remotes.dedup();
         if remotes.is_empty() {
             return Err(ClientError::Resolve(server.authority.clone()));
         }
-        let config = client_config(server)?;
+        let mismatch = Arc::new(AtomicBool::new(false));
+        let config = client_config(server, mismatch.clone())?;
 
         // A name often resolves to both IPv6 and IPv4 while the server listens
         // on only one, so try every address at once and keep the first that
@@ -138,9 +171,17 @@ impl Client {
                         events,
                     ));
                 }
-                Ok(Err(error)) => failure = Some(error),
+                // A server that answered says more than one that didn't.
+                Ok(Err(error)) => {
+                    if !matches!(failure, Some(ClientError::Incompatible)) {
+                        failure = Some(error);
+                    }
+                }
                 Err(_) => {}
             }
+        }
+        if mismatch.load(Ordering::Relaxed) {
+            return Err(ClientError::WrongIdentity);
         }
         Err(failure.unwrap_or_else(|| ClientError::Resolve(server.authority.clone())))
     }
@@ -152,22 +193,30 @@ impl Client {
     }
 
     /// One request stream: the request, an optional upload, the response, and
-    /// any bytes that follow it.
+    /// any bytes that follow it. Gives up if the server takes too long.
     async fn exchange(
         &self,
         request: &Request,
         upload: Option<&[u8]>,
         want_payload: bool,
     ) -> Result<(Response, Vec<u8>), ClientError> {
-        let (mut send, mut recv) = self.connection.open_bi().await?;
-        write_frame(&mut send, request).await?;
-        if let Some(bytes) = upload {
-            send.write_all(bytes).await?;
-        }
-        send.finish()?;
-        let response = read_frame::<_, Response>(&mut recv, MAX_MESSAGE_BYTES)
-            .await?
-            .ok_or(ClientError::Unexpected)?;
+        let sent = upload.map_or(0, |bytes| bytes.len() as u64);
+        let answer = async {
+            let (mut send, mut recv) = self.connection.open_bi().await?;
+            write_frame(&mut send, request).await?;
+            if let Some(bytes) = upload {
+                send.write_all(bytes).await?;
+            }
+            send.finish()?;
+            let response = read_frame::<_, Response>(&mut recv, MAX_MESSAGE_BYTES)
+                .await?
+                .ok_or(ClientError::Unexpected)?;
+            Ok::<_, ClientError>((response, recv))
+        };
+        let (response, mut recv) =
+            tokio::time::timeout(REQUEST_TIMEOUT + transfer_time(sent), answer)
+                .await
+                .map_err(|_| ClientError::TimedOut)??;
         let response = match response {
             Response::Error(error) => return Err(error.into()),
             response => response,
@@ -178,7 +227,12 @@ impl Client {
                 return Err(ClientError::Unexpected);
             }
             payload = vec![0u8; *size as usize];
-            recv.read_exact(&mut payload).await?;
+            tokio::time::timeout(
+                REQUEST_TIMEOUT + transfer_time(*size),
+                recv.read_exact(&mut payload),
+            )
+            .await
+            .map_err(|_| ClientError::TimedOut)??;
         }
         Ok((response, payload))
     }
@@ -657,26 +711,147 @@ async fn connect_to(
     endpoint.set_default_client_config(config);
     let connecting = endpoint.connect(remote, SERVER_NAME)?;
     match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-        Ok(connection) => Ok((endpoint, connection?)),
+        Ok(Ok(connection)) => Ok((endpoint, connection)),
+        Ok(Err(error)) if is_other_version(&error) => Err(ClientError::Incompatible),
+        Ok(Err(error)) => Err(error.into()),
         Err(_) => Err(ClientError::Connection(quinn::ConnectionError::TimedOut)),
+    }
+}
+
+/// Whether a handshake failed because the two sides agree on no protocol
+/// version (ALPN), whichever side noticed.
+fn is_other_version(error: &quinn::ConnectionError) -> bool {
+    let refused = quinn::TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL);
+    match error {
+        quinn::ConnectionError::ConnectionClosed(close) => close.error_code == refused,
+        quinn::ConnectionError::TransportError(error) => error.code == refused,
+        _ => false,
+    }
+}
+
+/// One frame read from the event stream.
+#[derive(Debug)]
+enum Frame {
+    Event(Box<Event>),
+    /// An event this version can't read, such as a newer kind, already
+    /// read past.
+    Skipped,
+    /// The stream ended cleanly between frames.
+    End,
+}
+
+/// Read the next event frame. An event that can't be decoded, or is larger
+/// than events may be, is skipped so the ones after it still arrive; only a
+/// broken stream is an error.
+async fn next_frame<R>(stream: &mut R) -> std::io::Result<Frame>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut length = [0u8; 4];
+    match stream.read_exact(&mut length).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(Frame::End),
+        Err(error) => return Err(error),
+    }
+    let length = u32::from_be_bytes(length) as usize;
+    if length > MAX_EVENT_BYTES {
+        if length > MAX_SKIPPED_EVENT {
+            return Err(std::io::Error::other(format!(
+                "event of {length} bytes is too large"
+            )));
+        }
+        let skipped = tokio::io::copy(
+            &mut (&mut *stream).take(length as u64),
+            &mut tokio::io::sink(),
+        )
+        .await?;
+        if skipped < length as u64 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        tracing::warn!("skipped an event of {length} bytes");
+        return Ok(Frame::Skipped);
+    }
+    let mut payload = vec![0u8; length];
+    stream.read_exact(&mut payload).await?;
+    match decode::<Event>(&payload) {
+        Ok(event) => Ok(Frame::Event(Box::new(event))),
+        Err(error) => {
+            tracing::warn!("skipped an event this version can't read: {error}");
+            Ok(Frame::Skipped)
+        }
     }
 }
 
 async fn read_events(connection: quinn::Connection, sender: mpsc::Sender<Event>) {
     while let Ok(mut stream) = connection.accept_uni().await {
         loop {
-            match read_frame::<_, Event>(&mut stream, MAX_EVENT_BYTES).await {
-                Ok(Some(event)) => {
-                    if sender.send(event).await.is_err() {
+            match next_frame(&mut stream).await {
+                Ok(Frame::Event(event)) => {
+                    if sender.send(*event).await.is_err() {
                         return;
                     }
                 }
-                Ok(None) => break,
+                Ok(Frame::Skipped) => {}
+                // The server ends the stream on logging out; the connection
+                // stays usable.
+                Ok(Frame::End) => break,
                 Err(error) => {
+                    // Events would stop arriving while keep-alives hold the
+                    // connection open: close it, so the app reconnects. A
+                    // connection that already ended keeps its reason.
                     tracing::warn!("event stream failed: {error}");
-                    break;
+                    if connection.close_reason().is_none() {
+                        connection.close(VarInt::from_u32(close::NORMAL), b"event stream failed");
+                    }
+                    return;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(bytes: &[u8]) -> Vec<u8> {
+        let mut out = (bytes.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    #[tokio::test]
+    async fn unreadable_events_are_skipped() {
+        let good = campfire_proto::encode(&Event::Resync).unwrap();
+        let mut stream = Vec::new();
+        // An event kind from a newer server.
+        stream.extend(frame(&[250, 1, 2, 3]));
+        // One larger than events may be.
+        stream.extend(frame(&vec![0; MAX_EVENT_BYTES + 1]));
+        stream.extend(frame(&good));
+        let mut reader = stream.as_slice();
+        assert!(matches!(next_frame(&mut reader).await, Ok(Frame::Skipped)));
+        assert!(matches!(next_frame(&mut reader).await, Ok(Frame::Skipped)));
+        assert!(
+            matches!(next_frame(&mut reader).await, Ok(Frame::Event(event)) if *event == Event::Resync)
+        );
+        assert!(matches!(next_frame(&mut reader).await, Ok(Frame::End)));
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_event_is_an_error() {
+        let mut stream = frame(&[1, 2, 3, 4]);
+        stream.truncate(6);
+        assert!(next_frame(&mut stream.as_slice()).await.is_err());
+        let huge = ((MAX_SKIPPED_EVENT + 1) as u32).to_be_bytes();
+        assert!(next_frame(&mut huge.as_slice()).await.is_err());
+    }
+
+    #[test]
+    fn big_transfers_get_more_time() {
+        assert_eq!(transfer_time(0), Duration::ZERO);
+        assert_eq!(transfer_time(16 * 1024 * 1024), Duration::from_secs(512));
     }
 }

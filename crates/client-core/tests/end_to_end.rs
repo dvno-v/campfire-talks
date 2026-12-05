@@ -653,7 +653,7 @@ async fn wrong_fingerprint_is_refused() {
     impostor.fingerprint[0] ^= 0xff;
     assert!(matches!(
         Client::connect(&impostor).await,
-        Err(ClientError::Connection(_))
+        Err(ClientError::WrongIdentity)
     ));
     server.shutdown().await;
 }
