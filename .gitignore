@@ -7,3 +7,6 @@ backups/
 secrets/
 .env
 .DS_Store
+
+/target
+/campfire-data
