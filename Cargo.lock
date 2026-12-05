@@ -885,6 +885,7 @@ dependencies = [
  "emojis",
  "getrandom 0.4.3",
  "image",
+ "jni 0.21.1",
  "keyring",
  "notify-rust",
  "open",

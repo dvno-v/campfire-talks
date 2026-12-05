@@ -19,6 +19,7 @@ chrono = "0.4.45"
 emojis = "0.9.1"
 getrandom = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jni = "0.21.1"
 qrcode = { version = "0.15", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -36,11 +37,15 @@ notify-rust = "4.19.0"
 open = "5.4.5"
 rfd = "0.18.0"
 
-# Android packaging, read by cargo-apk2.
+# Android packaging, read by cargo-apk2. android/AndroidManifest.xml is what
+# ships; the tables below must agree with it (cargo-apk2 reads them too).
 [package.metadata.android]
 package = "dev.campfire.app"
 apk_name = "campfire"
 build_targets = ["aarch64-linux-android"]
+manifest_override = "android/AndroidManifest.xml"
+java_sources = "android/java"
+resources = "android/res"
 
 [package.metadata.android.sdk]
 min_sdk_version = 26
@@ -49,12 +54,15 @@ target_sdk_version = 35
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
 
+[[package.metadata.android.uses_permission]]
+name = "android.permission.POST_NOTIFICATIONS"
+
 [package.metadata.android.application]
 label = "Campfire"
 theme = "@android:style/Theme.DeviceDefault.NoActionBar"
 
 [[package.metadata.android.application.activity]]
-name = "android.app.NativeActivity"
+name = "dev.campfire.app.CampfireActivity"
 exported = true
 launch_mode = "singleTask"
 window_soft_input_mode = "adjustResize"

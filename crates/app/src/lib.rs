@@ -2,6 +2,7 @@
 //! entry points differ.
 
 mod actions;
+mod android;
 mod controller;
 mod emoji;
 #[cfg(not(target_os = "android"))]
@@ -79,7 +80,20 @@ fn android_main(app: slint::android::AndroidApp) {
     let data_dir = app
         .internal_data_path()
         .unwrap_or_else(|| PathBuf::from("."));
+    android::init(app.vm_as_ptr(), app.activity_as_ptr());
+    android::ask_for_notifications();
     slint::android::init(app).expect("Slint's Android backend starts");
+    // Invite links opened while the app runs arrive through the activity.
+    let links = slint::Timer::default();
+    links.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(500),
+        || {
+            if let Some(link) = android::take_link() {
+                controller::with(|c| c.open_link(&link));
+            }
+        },
+    );
     if let Err(error) = run(store::Store::new(data_dir, None), None) {
         eprintln!("Campfire stopped: {error}");
     }

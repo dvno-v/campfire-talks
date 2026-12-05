@@ -95,31 +95,55 @@ mod imp {
 
 #[cfg(target_os = "android")]
 mod imp {
-    use super::Picked;
+    use std::time::Duration;
 
-    pub fn copy_text(_text: &str) -> bool {
-        false
+    use super::Picked;
+    use crate::android;
+
+    pub fn copy_text(text: &str) -> bool {
+        android::copy_text(text)
     }
 
     pub fn paste_text() -> Option<String> {
-        None
+        android::paste_text()
     }
 
     pub fn paste_image() -> Option<(u32, u32, Vec<u8>)> {
         None
     }
 
-    pub fn open_link(_url: &str) {}
+    pub fn open_link(url: &str) {
+        android::open_link(url);
+    }
 
-    pub async fn pick_image(_only_gif: bool) -> Option<Picked> {
+    pub async fn pick_image(only_gif: bool) -> Option<Picked> {
+        if !android::pick_image(only_gif) {
+            return None;
+        }
+        // The system picker runs in another activity; wait for it to finish.
+        for _ in 0..3000 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if android::pick_finished() {
+                let (name, bytes) = android::take_picked()?;
+                return Some(Picked { name, bytes });
+            }
+        }
         None
     }
 
-    pub async fn save_file(_suggested: &str, _bytes: Vec<u8>) -> Option<String> {
-        None
+    pub async fn save_file(suggested: &str, bytes: Vec<u8>) -> Option<String> {
+        let mime = match suggested.rsplit('.').next() {
+            Some("json") => "application/json",
+            Some("png") => "image/png",
+            Some("gif") => "image/gif",
+            _ => "image/jpeg",
+        };
+        android::save_to_downloads(suggested, mime, &bytes)
     }
 
-    pub fn notify(_title: &str, _body: &str) {}
+    pub fn notify(title: &str, body: &str) {
+        android::notify(title, body);
+    }
 }
 
 pub use imp::*;

@@ -713,10 +713,6 @@ impl Controller {
             self.notice("Not connected right now.");
             return;
         };
-        if cfg!(target_os = "android") {
-            self.notice("Sharing images from a phone is coming soon.");
-            return;
-        }
         if for_library {
             self.overlay("");
         }

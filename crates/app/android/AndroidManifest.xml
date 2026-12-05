@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app's Android manifest. Cargo.toml points cargo-apk2 at this file,
+     so this is what ships; keep the package name and SDK versions in step
+     with [package.metadata.android] there. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.campfire.app"
+    android:versionCode="1"
+    android:versionName="0.1.0">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Android 13 and later ask before an app may show notifications. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:label="Campfire"
+        android:icon="@mipmap/ic_launcher"
+        android:hasCode="true"
+        android:allowBackup="false"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <!-- NativeActivity plus a little Java for what NativeActivity can't do:
+             links that arrive while running, the photo picker, the
+             clipboard, notifications, and saving to Downloads. -->
+        <activity
+            android:name="dev.campfire.app.CampfireActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|uiMode|density">
+
+            <meta-data android:name="android.app.lib_name" android:value="campfire_app" />
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Invite links: tapping campfire://… opens the app. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="campfire" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
