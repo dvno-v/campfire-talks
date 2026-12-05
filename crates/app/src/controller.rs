@@ -1,64 +1,84 @@
-//! App state on the UI thread. UI callbacks and worker updates both land here;
-//! every change ends by re-rendering the affected Slint models.
+//! App state on the UI thread. UI callbacks and background results both land
+//! here; every change ends by re-rendering the Slint models.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use campfire_client::Client;
 use campfire_client::proto::{
-    ChannelId, Event, InviteLink, MESSAGE_MAX_CHARS, Message, MessageId, PASSWORD_MIN, Role,
-    ServerAddress, Snapshot, UserId,
+    Attachment, ChannelId, ChannelKind, Event, Gif, MediaId, MediaKind, Message, MessageId,
+    NotifyMode, ServerAddress, Snapshot, UserId, validate,
 };
-use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+use slint::{
+    ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak,
+};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use crate::store::{SavedServer, Store};
-use crate::worker::{self, Auth, Poster, ServerKey, Update, describe};
-use crate::{AppWindow, ChannelItem, MemberItem, MessageItem, ServerItem};
+use crate::media::{self, Decoded};
+use crate::store::{Prefs, SavedServer, Store};
+use crate::worker::{self, Auth, Poster, ServerKey};
+use crate::{
+    AppState, AppWindow, ChannelItem, ChoiceItem, DraftImage, EmojiCell, EmojiRow, GifItem,
+    ImageItem, InviteItem, MemberItem, MessageItem, SearchItem, ServerItem, SessionItem,
+    SuggestionItem, platform,
+};
 
-const PAGE: u16 = 50;
-/// Messages by the same author within this many seconds share one header.
-const GROUP_SECONDS: i64 = 5 * 60;
-const INVITE_USES: u32 = 10;
-const INVITE_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Work handed to the UI thread by a background task.
+pub type Job = Box<dyn FnOnce(&mut Controller) + Send>;
+
+pub const PAGE: u16 = 50;
 const NOTICE_TIME: Duration = Duration::from_secs(5);
+const TYPING_SHOWN: Duration = Duration::from_secs(6);
+pub const TYPING_EVERY: Duration = Duration::from_secs(3);
 
 thread_local! {
     static CONTROLLER: RefCell<Option<Controller>> = const { RefCell::new(None) };
 }
 
-fn with(f: impl FnOnce(&mut Controller)) {
+/// Run `f` with the controller, then redraw.
+pub fn with(f: impl FnOnce(&mut Controller)) {
     CONTROLLER.with(|cell| {
         if let Some(controller) = cell.borrow_mut().as_mut() {
             f(controller);
+            controller.render();
         }
     });
 }
 
-struct Server {
-    key: ServerKey,
-    address: ServerAddress,
+/// Run `f` with the controller without redrawing, for answers the UI needs
+/// right away.
+pub fn peek<T: Default>(f: impl FnOnce(&mut Controller) -> T) -> T {
+    CONTROLLER.with(|cell| cell.borrow_mut().as_mut().map(f).unwrap_or_default())
+}
+
+pub struct Server {
+    pub key: ServerKey,
+    pub address: ServerAddress,
     /// `None` until the first login on a join attempt succeeds.
-    saved: Option<SavedServer>,
-    task: JoinHandle<()>,
-    client: Option<Arc<Client>>,
-    snapshot: Option<Snapshot>,
+    pub saved: Option<SavedServer>,
+    pub task: JoinHandle<()>,
+    pub client: Option<Arc<Client>>,
+    pub snapshot: Option<Snapshot>,
     /// Loaded messages per channel, oldest first.
-    messages: HashMap<ChannelId, Vec<Message>>,
+    pub messages: HashMap<ChannelId, Vec<Message>>,
     /// Channels whose oldest message has been loaded.
-    complete: HashSet<ChannelId>,
-    loading: HashSet<ChannelId>,
-    channel: Option<ChannelId>,
-    status: String,
-    logged_out: bool,
+    pub complete: HashSet<ChannelId>,
+    pub loading: HashSet<ChannelId>,
+    pub channel: Option<ChannelId>,
+    pub status: String,
+    pub logged_out: bool,
+    pub typing: HashMap<ChannelId, Vec<(UserId, Instant)>>,
+    /// Where the "new" line goes: the last message read when the channel was
+    /// opened.
+    pub marker: HashMap<ChannelId, MessageId>,
 }
 
 impl Server {
-    fn name(&self) -> String {
+    pub fn name(&self) -> String {
         if let Some(snapshot) = &self.snapshot {
             return snapshot.server.name.clone();
         }
@@ -68,7 +88,11 @@ impl Server {
         }
     }
 
-    fn author(&self, id: Option<UserId>) -> String {
+    pub fn me(&self) -> Option<UserId> {
+        self.snapshot.as_ref().map(|s| s.me.id)
+    }
+
+    pub fn username(&self, id: Option<UserId>) -> String {
         let found = id.and_then(|id| {
             self.snapshot
                 .as_ref()?
@@ -76,69 +100,246 @@ impl Server {
                 .iter()
                 .find(|member| member.id == id)
         });
-        found.map_or_else(
-            || "deleted account".into(),
-            |member| member.username.clone(),
-        )
+        found.map_or_else(|| "Deleted account".into(), |m| m.username.clone())
     }
 
-    fn ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         self.client.is_some() && self.status.is_empty() && !self.logged_out
+    }
+
+    pub fn state_mut(
+        &mut self,
+        channel: ChannelId,
+    ) -> Option<&mut campfire_client::proto::ChannelState> {
+        self.snapshot
+            .as_mut()?
+            .states
+            .iter_mut()
+            .find(|state| state.channel == channel)
+    }
+
+    pub fn notify_mode(&self, channel: ChannelId) -> NotifyMode {
+        let Some(snapshot) = &self.snapshot else {
+            return NotifyMode::All;
+        };
+        snapshot
+            .states
+            .iter()
+            .find(|state| state.channel == channel)
+            .and_then(|state| state.notify)
+            .unwrap_or(snapshot.default_notify)
+    }
+
+    pub fn mentions_me(&self, body: &str) -> bool {
+        let Some(snapshot) = &self.snapshot else {
+            return false;
+        };
+        let me = snapshot.me.username.to_lowercase();
+        validate::mentions(body)
+            .iter()
+            .any(|name| *name == me || name == "everyone")
+    }
+}
+
+/// An action waiting for "are you sure?".
+pub enum Confirm {
+    DeleteMessage(ServerKey, MessageId),
+    RemoveMember(ServerKey, UserId, bool),
+    DeleteChannel(ServerKey, ChannelId),
+    DeleteAccount(ServerKey),
+    LeaveDirect(ServerKey, ChannelId),
+    Forget(ServerKey),
+}
+
+pub enum DraftState {
+    Uploading,
+    Ready(Attachment),
+    Failed,
+}
+
+pub struct DraftPicture {
+    pub name: String,
+    pub preview: Image,
+    pub state: DraftState,
+}
+
+#[derive(Clone)]
+pub enum MediaState {
+    Loading,
+    Still(Image),
+    Animated(Rc<Vec<(Image, Duration)>>),
+    Failed,
+}
+
+/// A GIF playing in the open conversation.
+pub struct Animation {
+    pub model: Rc<VecModel<ImageItem>>,
+    pub index: usize,
+    pub frames: Rc<Vec<(Image, Duration)>>,
+    pub frame: usize,
+    pub next: Instant,
+}
+
+/// A rendered message row and the inputs it was made from.
+pub struct Row {
+    pub fingerprint: u64,
+    pub item: MessageItem,
+    pub images: Rc<VecModel<ImageItem>>,
+}
+
+pub struct Models {
+    pub servers: Rc<VecModel<ServerItem>>,
+    pub channels: Rc<VecModel<ChannelItem>>,
+    pub directs: Rc<VecModel<ChannelItem>>,
+    pub members: Rc<VecModel<MemberItem>>,
+    pub removed: Rc<VecModel<MemberItem>>,
+    pub messages: Rc<VecModel<MessageItem>>,
+    pub suggestions: Rc<VecModel<SuggestionItem>>,
+    pub emoji: Rc<VecModel<EmojiRow>>,
+    pub quick: Rc<VecModel<EmojiCell>>,
+    pub gifs: Rc<VecModel<GifItem>>,
+    pub drafts: Rc<VecModel<DraftImage>>,
+    pub sessions: Rc<VecModel<SessionItem>>,
+    pub invites: Rc<VecModel<InviteItem>>,
+    pub search: Rc<VecModel<SearchItem>>,
+    pub choices: Rc<VecModel<ChoiceItem>>,
+}
+
+impl Models {
+    fn new() -> Self {
+        Self {
+            servers: Rc::default(),
+            channels: Rc::default(),
+            directs: Rc::default(),
+            members: Rc::default(),
+            removed: Rc::default(),
+            messages: Rc::default(),
+            suggestions: Rc::default(),
+            emoji: Rc::default(),
+            quick: Rc::default(),
+            gifs: Rc::default(),
+            drafts: Rc::default(),
+            sessions: Rc::default(),
+            invites: Rc::default(),
+            search: Rc::default(),
+            choices: Rc::default(),
+        }
+    }
+
+    fn install(&self, state: &AppState<'_>) {
+        state.set_servers(ModelRc::from(self.servers.clone()));
+        state.set_channels(ModelRc::from(self.channels.clone()));
+        state.set_directs(ModelRc::from(self.directs.clone()));
+        state.set_members(ModelRc::from(self.members.clone()));
+        state.set_removed_members(ModelRc::from(self.removed.clone()));
+        state.set_messages(ModelRc::from(self.messages.clone()));
+        state.set_suggestions(ModelRc::from(self.suggestions.clone()));
+        state.set_emoji_rows(ModelRc::from(self.emoji.clone()));
+        state.set_quick_reactions(ModelRc::from(self.quick.clone()));
+        state.set_gifs(ModelRc::from(self.gifs.clone()));
+        state.set_draft_images(ModelRc::from(self.drafts.clone()));
+        state.set_sessions(ModelRc::from(self.sessions.clone()));
+        state.set_invites(ModelRc::from(self.invites.clone()));
+        state.set_search_results(ModelRc::from(self.search.clone()));
+        state.set_people_choices(ModelRc::from(self.choices.clone()));
     }
 }
 
 pub struct Controller {
-    ui: Weak<AppWindow>,
-    runtime: Handle,
-    post: Poster,
-    store: Store,
-    servers: Vec<Server>,
-    current: Option<ServerKey>,
-    joining: Option<ServerKey>,
-    next_key: ServerKey,
-    notice_timer: Timer,
-    server_model: Rc<VecModel<ServerItem>>,
-    channel_model: Rc<VecModel<ChannelItem>>,
-    message_model: Rc<VecModel<MessageItem>>,
-    member_model: Rc<VecModel<MemberItem>>,
+    pub ui: Weak<AppWindow>,
+    pub runtime: Handle,
+    pub post: Poster,
+    pub store: Store,
+    pub prefs: Prefs,
+    pub servers: Vec<Server>,
+    pub current: Option<ServerKey>,
+    pub joining: Option<ServerKey>,
+    pub next_key: ServerKey,
+    pub models: Models,
+    pub notice_timer: Timer,
+    pub tick_timer: Timer,
+    pub animation_timer: Timer,
+    // Writing.
+    pub replying: Option<MessageId>,
+    pub editing: Option<MessageId>,
+    pub drafts: Vec<DraftPicture>,
+    pub draft_texts: HashMap<(ServerKey, ChannelId), String>,
+    pub last_typing: Option<Instant>,
+    // Pictures.
+    pub media: HashMap<(ServerKey, MediaId, bool), MediaState>,
+    pub rows: HashMap<MessageId, Row>,
+    pub shown: Vec<(MessageId, u64)>,
+    pub rows_for: Option<(ServerKey, ChannelId)>,
+    pub animations: Vec<Animation>,
+    pub revealed: HashSet<MessageId>,
+    // Dialogs.
+    pub confirm: Option<Confirm>,
+    pub choices: Vec<UserId>,
+    pub gifs: Vec<Gif>,
+    pub gif_search: u64,
+    pub pending_gif: Option<MediaId>,
+    pub profile: Option<UserId>,
+    pub channel_editor: Option<ChannelId>,
+    pub viewing: Option<(ServerKey, Attachment)>,
+    pub search_seq: u64,
 }
 
 pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
-    let post: Poster = Arc::new(|update| {
-        let _ = slint::invoke_from_event_loop(move || with(|controller| controller.apply(update)));
+    let post: Poster = Arc::new(|job: Job| {
+        let _ = slint::invoke_from_event_loop(move || with(job));
     });
+    let prefs = store.load_prefs();
     let mut controller = Controller {
         ui: ui.as_weak(),
         runtime,
         post,
         store,
+        prefs,
         servers: Vec::new(),
         current: None,
         joining: None,
         next_key: 1,
+        models: Models::new(),
         notice_timer: Timer::default(),
-        server_model: Rc::new(VecModel::default()),
-        channel_model: Rc::new(VecModel::default()),
-        message_model: Rc::new(VecModel::default()),
-        member_model: Rc::new(VecModel::default()),
+        tick_timer: Timer::default(),
+        animation_timer: Timer::default(),
+        replying: None,
+        editing: None,
+        drafts: Vec::new(),
+        draft_texts: HashMap::new(),
+        last_typing: None,
+        media: HashMap::new(),
+        rows: HashMap::new(),
+        shown: Vec::new(),
+        rows_for: None,
+        animations: Vec::new(),
+        revealed: HashSet::new(),
+        confirm: None,
+        choices: Vec::new(),
+        gifs: Vec::new(),
+        gif_search: 0,
+        pending_gif: None,
+        profile: None,
+        channel_editor: None,
+        viewing: None,
+        search_seq: 0,
     };
-    ui.set_servers(ModelRc::from(controller.server_model.clone()));
-    ui.set_channels(ModelRc::from(controller.channel_model.clone()));
-    ui.set_messages(ModelRc::from(controller.message_model.clone()));
-    ui.set_members(ModelRc::from(controller.member_model.clone()));
+    let state = ui.global::<AppState>();
+    controller.models.install(&state);
+    state.set_app_version(env!("CARGO_PKG_VERSION").into());
+    state.set_data_folder(controller.store.dir().display().to_string().into());
+    state.set_skin_tone(controller.prefs.skin_tone);
+    ui.global::<crate::Emoji>()
+        .set_family(platform::emoji_family().into());
 
     for saved in controller.store.load() {
         if let Some(address) = saved.address() {
-            let auth = if saved.token.is_empty() {
-                None
-            } else {
-                Some(Auth::Resume(saved.token.clone()))
-            };
+            let auth = (!saved.token.is_empty()).then(|| Auth::Resume(saved.token.clone()));
             let key = controller.add_server(address, Some(saved), auth);
             controller.current.get_or_insert(key);
         }
     }
-    ui.set_screen(
+    state.set_screen(
         if controller.servers.is_empty() {
             "join"
         } else {
@@ -146,47 +347,63 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
         }
         .into(),
     );
+    controller
+        .tick_timer
+        .start(TimerMode::Repeated, Duration::from_secs(1), || {
+            with(Controller::tick);
+        });
+    controller
+        .animation_timer
+        .start(TimerMode::Repeated, Duration::from_millis(20), || {
+            CONTROLLER.with(|cell| {
+                if let Some(controller) = cell.borrow_mut().as_mut() {
+                    controller.animate();
+                }
+            });
+        });
     controller.render();
     CONTROLLER.with(|cell| *cell.borrow_mut() = Some(controller));
-    wire(ui);
-}
-
-fn wire(ui: &AppWindow) {
-    ui.on_join(|link, username, password, login| {
-        with(|c| c.join(&link, &username, &password, login));
-    });
-    ui.on_cancel_join(|| with(|c| c.ui().set_screen("chat".into())));
-    ui.on_add_server(|| with(Controller::show_join));
-    ui.on_select_server(|key| with(|c| c.select_server(key as ServerKey)));
-    ui.on_select_channel(|id| with(|c| c.select_channel(id as ChannelId)));
-    ui.on_send(|text| with(|c| c.send(&text)));
-    ui.on_load_older(|| with(Controller::load_older));
-    ui.on_create_invite(|| with(Controller::create_invite));
-    ui.on_dismiss_invite(|| with(|c| c.ui().set_invite_link(SharedString::new())));
-    ui.on_create_channel(|name| with(|c| c.create_channel(&name)));
-    ui.on_relogin(|password| with(|c| c.relogin(&password)));
+    crate::actions::wire(ui);
 }
 
 impl Controller {
-    fn ui(&self) -> AppWindow {
+    pub fn ui(&self) -> AppWindow {
         self.ui
             .upgrade()
-            .expect("updates only run while the window exists")
+            .expect("the controller only runs while the window exists")
     }
 
-    fn server(&self, key: ServerKey) -> Option<&Server> {
+    pub fn server(&self, key: ServerKey) -> Option<&Server> {
         self.servers.iter().find(|server| server.key == key)
     }
 
-    fn server_mut(&mut self, key: ServerKey) -> Option<&mut Server> {
+    pub fn server_mut(&mut self, key: ServerKey) -> Option<&mut Server> {
         self.servers.iter_mut().find(|server| server.key == key)
     }
 
-    fn current(&self) -> Option<&Server> {
+    pub fn current(&self) -> Option<&Server> {
         self.server(self.current?)
     }
 
-    fn add_server(
+    pub fn current_mut(&mut self) -> Option<&mut Server> {
+        let key = self.current?;
+        self.server_mut(key)
+    }
+
+    /// Run `work` in the background and apply its result on the UI thread.
+    pub fn spawn<F, A>(&self, work: F)
+    where
+        F: Future<Output = A> + Send + 'static,
+        A: FnOnce(&mut Controller) + Send + 'static,
+    {
+        let post = self.post.clone();
+        self.runtime.spawn(async move {
+            let apply = work.await;
+            post(Box::new(apply));
+        });
+    }
+
+    pub fn add_server(
         &mut self,
         address: ServerAddress,
         saved: Option<SavedServer>,
@@ -219,11 +436,13 @@ impl Controller {
                 "Connecting…".into()
             },
             logged_out,
+            typing: HashMap::new(),
+            marker: HashMap::new(),
         });
         key
     }
 
-    fn persist(&self) {
+    pub fn persist(&self) {
         let saved: Vec<SavedServer> = self
             .servers
             .iter()
@@ -234,313 +453,91 @@ impl Controller {
         }
     }
 
-    fn notice(&self, text: String) {
-        self.ui().set_notice(text.into());
-        let ui = self.ui.clone();
+    pub fn save_prefs(&self) {
+        let _ = self.store.save_prefs(&self.prefs);
+    }
+
+    pub fn notice(&self, text: impl Into<String>) {
+        let ui = self.ui();
+        ui.global::<AppState>().set_notice(text.into().into());
+        let weak = self.ui.clone();
         self.notice_timer
             .start(TimerMode::SingleShot, NOTICE_TIME, move || {
-                if let Some(ui) = ui.upgrade() {
-                    ui.set_notice(SharedString::new());
+                if let Some(ui) = weak.upgrade() {
+                    ui.global::<AppState>().set_notice(SharedString::new());
                 }
             });
     }
 
-    // ----- UI actions -----
+    // ----- From the connection worker -----
 
-    fn show_join(&mut self) {
-        let ui = self.ui();
-        ui.set_join_error(SharedString::new());
-        ui.set_can_cancel_join(!self.servers.is_empty());
-        ui.set_screen("join".into());
-    }
-
-    fn join(&mut self, link: &str, username: &str, password: &str, login: bool) {
-        let ui = self.ui();
-        let invite: InviteLink = match link.parse() {
-            Ok(invite) => invite,
-            Err(error) => {
-                ui.set_join_error(format!("That link doesn't look right: {error}.").into());
-                return;
-            }
-        };
-        if username.trim().is_empty() || password.is_empty() {
-            ui.set_join_error("Enter a username and a password.".into());
-            return;
-        }
-        if !login && password.chars().count() < PASSWORD_MIN {
-            ui.set_join_error(format!("Passwords need at least {PASSWORD_MIN} characters.").into());
-            return;
-        }
-        let (username, password) = (username.trim().to_owned(), password.to_owned());
-        let auth = if login {
-            Auth::Login { username, password }
-        } else {
-            Auth::Register {
-                invite: invite.clone(),
-                username,
-                password,
-            }
-        };
-        ui.set_join_error(SharedString::new());
-        ui.set_join_busy(true);
-        let key = self.add_server(invite.server, None, Some(auth));
-        self.joining = Some(key);
-    }
-
-    fn relogin(&mut self, password: &str) {
-        let Some(key) = self.current else { return };
-        let post = self.post.clone();
-        let runtime = self.runtime.clone();
-        let Some(server) = self.server_mut(key) else {
-            return;
-        };
-        let Some(saved) = &server.saved else { return };
-        if password.is_empty() {
-            return;
-        }
-        server.task.abort();
-        let auth = Auth::Login {
-            username: saved.username.clone(),
-            password: password.to_owned(),
-        };
-        server.task = runtime.spawn(worker::run(key, server.address.clone(), auth, post));
-        server.logged_out = false;
-        server.status = "Logging in…".into();
-        self.render();
-    }
-
-    fn select_server(&mut self, key: ServerKey) {
-        self.current = Some(key);
-        self.ensure_history();
-        self.render();
-    }
-
-    fn select_channel(&mut self, channel: ChannelId) {
-        let Some(key) = self.current else { return };
+    pub fn set_status(&mut self, key: ServerKey, text: String) {
         if let Some(server) = self.server_mut(key) {
-            server.channel = Some(channel);
-        }
-        self.ensure_history();
-        self.render();
-    }
-
-    fn send(&mut self, text: &str) {
-        let body = text.trim_end().to_owned();
-        if body.trim().is_empty() {
-            return;
-        }
-        if body.chars().count() > MESSAGE_MAX_CHARS {
-            self.notice(format!(
-                "Messages can be at most {MESSAGE_MAX_CHARS} characters."
-            ));
-            return;
-        }
-        let Some(server) = self.current() else { return };
-        let (Some(client), Some(channel)) = (server.client.clone(), server.channel) else {
-            self.notice("Not connected yet.".into());
-            return;
-        };
-        self.ui().set_draft(SharedString::new());
-        let post = self.post.clone();
-        self.runtime.spawn(async move {
-            if let Err(error) = client.send_message(channel, &body, None, vec![]).await {
-                post(Update::SendFailed {
-                    text: body,
-                    message: describe(&error),
-                });
-            }
-        });
-    }
-
-    fn load_older(&mut self) {
-        let Some(server) = self.current() else { return };
-        let Some(channel) = server.channel else {
-            return;
-        };
-        let before = server
-            .messages
-            .get(&channel)
-            .and_then(|list| list.first())
-            .map(|m| m.id);
-        if before.is_some() {
-            self.request_history(server.key, channel, before);
+            server.status = text;
         }
     }
 
-    fn create_invite(&mut self) {
-        let Some(server) = self.current() else { return };
-        let Some(client) = server.client.clone() else {
-            return;
-        };
-        let address = server.address.clone();
-        let post = self.post.clone();
-        self.runtime.spawn(async move {
-            match client
-                .create_invite(&address, INVITE_USES, INVITE_LIFETIME)
-                .await
-            {
-                Ok(link) => post(Update::InviteCreated {
-                    link: link.to_string(),
-                }),
-                Err(error) => post(Update::Notice(describe(&error))),
-            }
-        });
-    }
-
-    fn create_channel(&mut self, name: &str) {
-        let Some(server) = self.current() else { return };
-        let Some(client) = server.client.clone() else {
-            return;
-        };
-        let (key, name, post) = (server.key, name.to_owned(), self.post.clone());
-        self.runtime.spawn(async move {
-            match client.create_channel(&name).await {
-                Ok(channel) => post(Update::Event {
-                    key,
-                    event: Event::ChannelUpdated(channel),
-                }),
-                Err(error) => post(Update::Notice(describe(&error))),
-            }
-        });
-    }
-
-    fn ensure_history(&mut self) {
-        let Some(server) = self.current() else { return };
-        if let Some(channel) = server.channel
-            && !server.messages.contains_key(&channel)
-        {
-            self.request_history(server.key, channel, None);
-        }
-    }
-
-    fn request_history(&mut self, key: ServerKey, channel: ChannelId, before: Option<MessageId>) {
-        let post = self.post.clone();
-        let runtime = self.runtime.clone();
+    pub fn authed(&mut self, key: ServerKey, session: campfire_client::Session) {
         let Some(server) = self.server_mut(key) else {
             return;
         };
-        let Some(client) = server.client.clone() else {
-            return;
-        };
-        if !server.loading.insert(channel) {
-            return;
-        }
-        // Create the entry now so live messages arriving meanwhile are kept.
-        server.messages.entry(channel).or_default();
-        runtime.spawn(async move {
-            match client.history(channel, before, PAGE).await {
-                Ok(messages) => post(Update::History {
-                    key,
-                    channel,
-                    messages,
-                }),
-                Err(error) => post(Update::HistoryFailed {
-                    key,
-                    channel,
-                    message: describe(&error),
-                }),
+        match &mut server.saved {
+            Some(saved) => saved.token = session.token,
+            None => {
+                server.saved = Some(SavedServer::new(
+                    &server.address,
+                    session.user.username,
+                    session.token,
+                ));
             }
-        });
+        }
+        server.logged_out = false;
+        if self.joining == Some(key) {
+            self.joining = None;
+            self.current = Some(key);
+            let ui = self.ui();
+            let state = ui.global::<AppState>();
+            state.set_join_busy(false);
+            state.set_join_link(SharedString::new());
+            state.set_join_password(SharedString::new());
+            state.set_screen("chat".into());
+            state.set_pane("chat".into());
+        }
+        self.persist();
     }
 
-    // ----- Worker updates -----
-
-    fn apply(&mut self, update: Update) {
-        match update {
-            Update::Status { key, text } => {
-                if let Some(server) = self.server_mut(key) {
-                    server.status = text;
-                }
+    pub fn auth_failed(&mut self, key: ServerKey, message: String) {
+        if self.joining == Some(key) {
+            self.joining = None;
+            self.servers.retain(|server| server.key != key);
+            let ui = self.ui();
+            let state = ui.global::<AppState>();
+            state.set_join_busy(false);
+            state.set_join_error(message.into());
+        } else {
+            if let Some(server) = self.server_mut(key) {
+                server.logged_out = true;
+                server.status = "Logged out".into();
             }
-            Update::Authed { key, session } => {
-                let Some(server) = self.server_mut(key) else {
-                    return;
-                };
-                match &mut server.saved {
-                    Some(saved) => saved.token = session.token,
-                    None => {
-                        server.saved = Some(SavedServer::new(
-                            &server.address,
-                            session.user.username,
-                            session.token,
-                        ));
-                    }
-                }
-                server.logged_out = false;
-                if self.joining == Some(key) {
-                    self.joining = None;
-                    self.current = Some(key);
-                    let ui = self.ui();
-                    ui.set_join_busy(false);
-                    ui.set_join_link(SharedString::new());
-                    ui.set_join_password(SharedString::new());
-                    ui.set_screen("chat".into());
-                }
-                self.persist();
-            }
-            Update::AuthFailed { key, message } => {
-                if self.joining == Some(key) {
-                    self.joining = None;
-                    self.servers.retain(|server| server.key != key);
-                    let ui = self.ui();
-                    ui.set_join_busy(false);
-                    ui.set_join_error(message.into());
-                } else {
-                    if let Some(server) = self.server_mut(key) {
-                        server.logged_out = true;
-                        server.status = "Logged out".into();
-                    }
-                    self.notice(message);
-                }
-            }
-            Update::SessionEnded { key } => {
-                if let Some(server) = self.server_mut(key) {
-                    server.logged_out = true;
-                    server.client = None;
-                    server.status = "Logged out".into();
-                    if let Some(saved) = &mut server.saved {
-                        saved.token.clear();
-                    }
-                }
-                self.persist();
-            }
-            Update::Ready {
-                key,
-                client,
-                snapshot,
-            } => self.ready(key, client, snapshot),
-            Update::Event { key, event } => self.event(key, event),
-            Update::History {
-                key,
-                channel,
-                messages,
-            } => {
-                self.history(key, channel, messages);
-            }
-            Update::HistoryFailed {
-                key,
-                channel,
-                message,
-            } => {
-                if let Some(server) = self.server_mut(key) {
-                    server.loading.remove(&channel);
-                }
-                self.notice(message);
-            }
-            Update::SendFailed { text, message } => {
-                let ui = self.ui();
-                if ui.get_draft().is_empty() {
-                    ui.set_draft(text.into());
-                }
-                self.notice(format!("Message not sent: {message}"));
-            }
-            Update::InviteCreated { link } => self.ui().set_invite_link(link.into()),
-            Update::Notice(text) => self.notice(text),
+            self.notice(message);
         }
-        self.render();
     }
 
-    fn ready(&mut self, key: ServerKey, client: Arc<Client>, snapshot: Snapshot) {
+    pub fn session_ended(&mut self, key: ServerKey, reason: String) {
+        if let Some(server) = self.server_mut(key) {
+            server.logged_out = true;
+            server.client = None;
+            server.status = "Logged out".into();
+            if let Some(saved) = &mut server.saved {
+                saved.token.clear();
+            }
+        }
+        self.persist();
+        self.notice(reason);
+    }
+
+    pub fn ready(&mut self, key: ServerKey, client: Arc<Client>, snapshot: Snapshot) {
+        let is_current = self.current == Some(key);
         let Some(server) = self.server_mut(key) else {
             return;
         };
@@ -558,80 +555,88 @@ impl Controller {
         server.messages.clear();
         server.complete.clear();
         server.loading.clear();
-        if !server
-            .channel
-            .is_some_and(|id| snapshot.channels.iter().any(|c| c.id == id))
-        {
-            server.channel = snapshot.channels.first().map(|channel| channel.id);
+        server.typing.clear();
+        let visible = |id: ChannelId| snapshot.channels.iter().any(|c| c.id == id);
+        if !server.channel.is_some_and(visible) {
+            server.channel = snapshot
+                .channels
+                .iter()
+                .find(|c| c.kind == ChannelKind::Text)
+                .map(|c| c.id);
         }
         let channel = server.channel;
         server.snapshot = Some(snapshot);
         if renamed {
             self.persist();
         }
+        if is_current {
+            self.rows.clear();
+        }
         if let Some(channel) = channel {
+            self.open_marker(key, channel);
             self.request_history(key, channel, None);
+        }
+        if let Ok(what) = std::env::var("CAMPFIRE_APP_PREVIEW") {
+            // Wait for the history to arrive before opening the view.
+            Timer::single_shot(Duration::from_millis(800), move || {
+                with(|c| crate::actions::preview(c, &what));
+            });
         }
     }
 
-    fn event(&mut self, key: ServerKey, event: Event) {
+    /// Remember where the reader left off, for the "new" line.
+    pub fn open_marker(&mut self, key: ServerKey, channel: ChannelId) {
         let Some(server) = self.server_mut(key) else {
             return;
         };
-        match event {
-            Event::MessageCreated(message) => {
-                if let Some(list) = server.messages.get_mut(&message.channel)
-                    && !list.iter().any(|m| m.id == message.id)
-                {
-                    let at = list.partition_point(|m| m.id < message.id);
-                    list.insert(at, message);
-                }
+        let state = server
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.states.iter().find(|state| state.channel == channel));
+        match state {
+            Some(state) if state.unread > 0 => {
+                let last_read = state.last_read;
+                server.marker.insert(channel, last_read);
             }
-            Event::ChannelUpdated(channel) => {
-                if let Some(snapshot) = &mut server.snapshot {
-                    match snapshot.channels.iter_mut().find(|c| c.id == channel.id) {
-                        Some(existing) => *existing = channel,
-                        None => snapshot.channels.push(channel),
-                    }
-                }
-            }
-            Event::MemberJoined(user) => {
-                if let Some(snapshot) = &mut server.snapshot
-                    && !snapshot.members.iter().any(|m| m.id == user.id)
-                {
-                    snapshot.members.push(user);
-                }
-            }
-            Event::PresenceChanged { user, online } => {
-                if let Some(snapshot) = &mut server.snapshot {
-                    snapshot.online.retain(|id| *id != user);
-                    if online {
-                        snapshot.online.push(user);
-                    }
-                }
-            }
-            // Until the new UI handles each change, refetch everything.
             _ => {
-                let Some(client) = server.client.clone() else {
-                    return;
-                };
-                let post = self.post.clone();
-                self.runtime.spawn(async move {
-                    match client.snapshot().await {
-                        Ok(snapshot) => post(Update::Ready {
-                            key,
-                            client,
-                            snapshot,
-                        }),
-                        Err(error) => post(Update::Notice(describe(&error))),
-                    }
-                });
+                server.marker.remove(&channel);
             }
         }
     }
 
-    /// Merge a page of history with what is loaded: older pages go in front,
-    /// and live messages that arrived while the page was loading are kept.
+    pub fn request_history(
+        &mut self,
+        key: ServerKey,
+        channel: ChannelId,
+        before: Option<MessageId>,
+    ) {
+        let Some(server) = self.server_mut(key) else {
+            return;
+        };
+        let Some(client) = server.client.clone() else {
+            return;
+        };
+        if !server.loading.insert(channel) {
+            return;
+        }
+        // Create the entry now so live messages arriving meanwhile are kept.
+        server.messages.entry(channel).or_default();
+        self.spawn(async move {
+            let result = client.history(channel, before, PAGE).await;
+            move |c: &mut Controller| match result {
+                Ok(page) => c.history(key, channel, page),
+                Err(error) => {
+                    if let Some(server) = c.server_mut(key) {
+                        server.loading.remove(&channel);
+                    }
+                    c.notice(worker::describe(&error));
+                }
+            }
+        });
+    }
+
+    /// Merge a page of history: older pages go in front, and live messages
+    /// that arrived while the page was loading are kept.
     fn history(&mut self, key: ServerKey, channel: ChannelId, mut page: Vec<Message>) {
         let Some(server) = self.server_mut(key) else {
             return;
@@ -647,175 +652,373 @@ impl Controller {
         *list = page;
     }
 
-    // ----- Rendering -----
-
-    fn render(&self) {
-        let ui = self.ui();
-        let current = self.current();
-
-        let servers: Vec<ServerItem> = self
-            .servers
-            .iter()
-            .filter(|server| server.saved.is_some())
-            .map(|server| {
-                let name = server.name();
-                ServerItem {
-                    key: server.key as i32,
-                    initials: initials(&name).into(),
-                    name: name.into(),
-                    active: Some(server.key) == self.current,
-                    online: server.ready(),
-                }
-            })
-            .collect();
-        replace(&self.server_model, servers);
-
-        let Some(server) = current else {
-            replace(&self.channel_model, Vec::new());
-            replace(&self.message_model, Vec::new());
-            replace(&self.member_model, Vec::new());
+    pub fn event(&mut self, key: ServerKey, event: Event) {
+        let viewing = self.current == Some(key);
+        let Some(server) = self.server_mut(key) else {
             return;
         };
-        let snapshot = server.snapshot.as_ref();
-        let channels: Vec<ChannelItem> = snapshot
-            .map(|s| s.channels.iter())
-            .into_iter()
-            .flatten()
-            .map(|channel| ChannelItem {
-                id: channel.id as i32,
-                name: channel.name.clone().into(),
-                active: Some(channel.id) == server.channel,
-            })
-            .collect();
-        replace(&self.channel_model, channels);
-
-        let mut members: Vec<_> = snapshot.map(|s| s.members.clone()).unwrap_or_default();
-        members.sort_by_key(|m| {
-            (
-                m.role != Role::Owner,
-                m.role != Role::Admin,
-                m.username.to_lowercase(),
-            )
-        });
-        replace(
-            &self.member_model,
-            members
-                .iter()
-                .map(|member| MemberItem {
-                    online: snapshot.is_some_and(|s| s.online.contains(&member.id)),
-                    name: member.username.clone().into(),
-                    role: match member.role {
-                        Role::Owner => "owner",
-                        Role::Admin => "admin",
-                        Role::Moderator => "mod",
-                        Role::Member => "",
+        let me = server.me();
+        match event {
+            Event::MessageCreated(message) => {
+                let channel = message.channel;
+                let mine = message.author == me;
+                let mentioned = server.mentions_me(&message.body);
+                let direct = server
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.channels.iter().find(|c| c.id == channel))
+                    .is_some_and(|c| c.kind == ChannelKind::Direct);
+                if let Some(typing) = server.typing.get_mut(&channel) {
+                    typing.retain(|(user, _)| Some(*user) != message.author);
+                }
+                let open_here = viewing && server.channel == Some(channel);
+                if let Some(state) = server.state_mut(channel) {
+                    state.last_message = state.last_message.max(message.id);
+                    if mine {
+                        state.last_read = message.id;
+                        state.unread = 0;
+                        state.mentions = 0;
+                    } else {
+                        state.unread += 1;
+                        if mentioned {
+                            state.mentions += 1;
+                        }
                     }
-                    .into(),
+                }
+                if !mine && !open_here {
+                    let wanted = match server.notify_mode(channel) {
+                        NotifyMode::All => true,
+                        NotifyMode::Mentions => mentioned || direct,
+                        NotifyMode::Nothing => false,
+                    };
+                    if wanted {
+                        let place = server
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.channels.iter().find(|c| c.id == channel))
+                            .map(|c| {
+                                if c.kind == ChannelKind::Direct {
+                                    server.name()
+                                } else {
+                                    format!("#{} · {}", c.name, server.name())
+                                }
+                            })
+                            .unwrap_or_default();
+                        let body = if message.body.is_empty() {
+                            "sent an image".to_string()
+                        } else {
+                            message.body.chars().take(140).collect()
+                        };
+                        platform::notify(
+                            &format!("{} ({place})", server.username(message.author)),
+                            &body,
+                        );
+                    }
+                }
+                if let Some(list) = server.messages.get_mut(&channel)
+                    && !list.iter().any(|m| m.id == message.id)
+                {
+                    let at = list.partition_point(|m| m.id < message.id);
+                    list.insert(at, message);
+                }
+                if mine {
+                    server.marker.remove(&channel);
+                }
+            }
+            Event::MessageEdited(message) => {
+                if let Some(list) = server.messages.get_mut(&message.channel)
+                    && let Some(existing) = list.iter_mut().find(|m| m.id == message.id)
+                {
+                    *existing = message;
+                }
+            }
+            Event::MessageDeleted { channel, message } => {
+                if let Some(list) = server.messages.get_mut(&channel) {
+                    list.retain(|m| m.id != message);
+                    for other in list.iter_mut() {
+                        if other
+                            .reply
+                            .as_ref()
+                            .is_some_and(|reply| reply.id == message)
+                        {
+                            other.reply = None;
+                        }
+                    }
+                }
+                if self.replying == Some(message) {
+                    self.replying = None;
+                }
+            }
+            Event::ReactionChanged {
+                channel,
+                message,
+                emoji,
+                user,
+                added,
+            } => {
+                if let Some(list) = server.messages.get_mut(&channel)
+                    && let Some(target) = list.iter_mut().find(|m| m.id == message)
+                {
+                    apply_reaction(target, &emoji, user, added);
+                }
+            }
+            Event::Typing { channel, user } => {
+                if Some(user) != me {
+                    let typing = server.typing.entry(channel).or_default();
+                    typing.retain(|(who, _)| *who != user);
+                    typing.push((user, Instant::now()));
+                }
+            }
+            Event::ChannelUpdated(channel) => {
+                if let Some(snapshot) = &mut server.snapshot {
+                    if !snapshot.states.iter().any(|s| s.channel == channel.id) {
+                        snapshot.states.push(campfire_client::proto::ChannelState {
+                            channel: channel.id,
+                            last_message: 0,
+                            last_read: 0,
+                            unread: 0,
+                            mentions: 0,
+                            notify: None,
+                        });
+                    }
+                    match snapshot.channels.iter_mut().find(|c| c.id == channel.id) {
+                        Some(existing) => *existing = channel,
+                        None => snapshot.channels.push(channel),
+                    }
+                }
+            }
+            Event::ChannelDeleted(channel) => {
+                if let Some(snapshot) = &mut server.snapshot {
+                    snapshot.channels.retain(|c| c.id != channel);
+                    snapshot.states.retain(|s| s.channel != channel);
+                    if server.channel == Some(channel) {
+                        server.channel = snapshot
+                            .channels
+                            .iter()
+                            .find(|c| c.kind == ChannelKind::Text)
+                            .map(|c| c.id);
+                    }
+                }
+                server.messages.remove(&channel);
+                if let Some(next) = server.channel
+                    && !server.messages.contains_key(&next)
+                {
+                    self.request_history(key, next, None);
+                }
+            }
+            Event::MemberJoined(user) | Event::MemberUpdated(user) => {
+                if let Some(snapshot) = &mut server.snapshot {
+                    if snapshot.me.id == user.id {
+                        snapshot.me = user.clone();
+                    }
+                    match snapshot.members.iter_mut().find(|m| m.id == user.id) {
+                        Some(existing) => *existing = user,
+                        None => snapshot.members.push(user),
+                    }
+                }
+            }
+            Event::MemberDeleted(user) => {
+                if let Some(snapshot) = &mut server.snapshot {
+                    snapshot.members.retain(|m| m.id != user);
+                    snapshot.online.retain(|id| *id != user);
+                }
+                for list in server.messages.values_mut() {
+                    list.retain(|m| m.author != Some(user));
+                }
+            }
+            Event::PresenceChanged { user, online } => {
+                if let Some(snapshot) = &mut server.snapshot {
+                    snapshot.online.retain(|id| *id != user);
+                    if online {
+                        snapshot.online.push(user);
+                    }
+                }
+            }
+            Event::ReadMarker { channel, last_read } => {
+                if let Some(state) = server.state_mut(channel)
+                    && last_read > state.last_read
+                {
+                    state.last_read = last_read;
+                    if last_read >= state.last_message {
+                        state.unread = 0;
+                        state.mentions = 0;
+                    }
+                }
+            }
+            Event::NotifyChanged { channel, mode } => {
+                if let Some(snapshot) = &mut server.snapshot {
+                    match channel {
+                        None => {
+                            if let Some(mode) = mode {
+                                snapshot.default_notify = mode;
+                            }
+                        }
+                        Some(channel) => {
+                            if let Some(state) =
+                                snapshot.states.iter_mut().find(|s| s.channel == channel)
+                            {
+                                state.notify = mode;
+                            }
+                        }
+                    }
+                }
+            }
+            Event::ServerUpdated(info) => {
+                if let Some(snapshot) = &mut server.snapshot {
+                    snapshot.server = info;
+                }
+            }
+            Event::GifAdded(gif) => {
+                if viewing && !self.gifs.iter().any(|g| g.id == gif.id) {
+                    self.gifs.insert(0, gif);
+                    self.load_gif_thumbnails();
+                }
+            }
+            Event::GifRemoved(id) => {
+                self.gifs.retain(|gif| gif.id != id);
+            }
+            Event::Resync => {
+                let Some(client) = server.client.clone() else {
+                    return;
+                };
+                self.spawn(async move {
+                    let result = client.snapshot().await;
+                    move |c: &mut Controller| match result {
+                        Ok(snapshot) => c.ready(key, client, snapshot),
+                        Err(error) => c.notice(worker::describe(&error)),
+                    }
+                });
+            }
+        }
+    }
+
+    /// Once a second: forget stale typing notices.
+    fn tick(&mut self) {
+        let now = Instant::now();
+        for server in &mut self.servers {
+            for typing in server.typing.values_mut() {
+                typing.retain(|(_, at)| now.duration_since(*at) < TYPING_SHOWN);
+            }
+        }
+    }
+
+    /// Advance playing GIFs.
+    fn animate(&mut self) {
+        let now = Instant::now();
+        for animation in &mut self.animations {
+            if now < animation.next {
+                continue;
+            }
+            animation.frame = (animation.frame + 1) % animation.frames.len();
+            let (image, delay) = &animation.frames[animation.frame];
+            animation.next = now + *delay;
+            if let Some(mut item) = animation.model.row_data(animation.index) {
+                item.image = image.clone();
+                animation.model.set_row_data(animation.index, item);
+            }
+        }
+    }
+
+    // ----- Pictures -----
+
+    /// The picture for an attachment, fetching it the first time it's asked
+    /// for. Animated GIFs fetch the full file; still images their preview.
+    pub fn picture(&mut self, key: ServerKey, attachment: &Attachment) -> MediaState {
+        let thumbnail = attachment.kind != MediaKind::Animation;
+        let cache = (key, attachment.id, thumbnail);
+        if let Some(state) = self.media.get(&cache) {
+            return state.clone();
+        }
+        let Some(client) = self.server(key).and_then(|s| s.client.clone()) else {
+            return MediaState::Loading;
+        };
+        self.media.insert(cache, MediaState::Loading);
+        let id = attachment.id;
+        self.spawn(async move {
+            let decoded = match client.download(id, thumbnail).await {
+                Ok(bytes) => tokio::task::spawn_blocking(move || {
+                    if thumbnail {
+                        media::decode_still(&bytes, None).map(Decoded::Still)
+                    } else {
+                        media::decode_animation(&bytes)
+                    }
                 })
-                .collect(),
-        );
-
-        let messages = server
-            .channel
-            .and_then(|channel| server.messages.get(&channel));
-        let mut items = Vec::new();
-        let mut previous: Option<&Message> = None;
-        for message in messages.into_iter().flatten() {
-            let first = previous.is_none_or(|p| {
-                p.author != message.author || message.created_at - p.created_at > GROUP_SECONDS
-            });
-            items.push(MessageItem {
-                id: message.id as i32,
-                author: server.author(message.author).into(),
-                body: message.body.clone().into(),
-                time: format_time(message.created_at).into(),
-                first,
-            });
-            previous = Some(message);
-        }
-        replace(&self.message_model, items);
-
-        let channel_name = snapshot
-            .zip(server.channel)
-            .and_then(|(s, id)| s.channels.iter().find(|c| c.id == id))
-            .map(|c| c.name.clone())
-            .unwrap_or_default();
-        ui.set_server_name(server.name().into());
-        ui.set_channel_name(channel_name.into());
-        ui.set_me(
-            server
-                .saved
-                .as_ref()
-                .map(|s| s.username.clone())
-                .unwrap_or_default()
-                .into(),
-        );
-        ui.set_connection_status(server.status.clone().into());
-        ui.set_can_manage(snapshot.is_some_and(|s| s.me.role.can_manage_channels()));
-        ui.set_logged_out(server.logged_out);
-        ui.set_has_older(server.channel.is_some_and(|channel| {
-            server
-                .messages
-                .get(&channel)
-                .is_some_and(|list| !list.is_empty())
-                && !server.complete.contains(&channel)
-                && !server.loading.contains(&channel)
-        }));
+                .await
+                .ok()
+                .flatten(),
+                Err(_) => None,
+            };
+            move |c: &mut Controller| {
+                let state = match decoded {
+                    Some(Decoded::Still(pixels)) => MediaState::Still(Image::from_rgba8(pixels)),
+                    Some(Decoded::Animated(frames)) => MediaState::Animated(Rc::new(
+                        frames
+                            .into_iter()
+                            .map(|(pixels, delay)| (Image::from_rgba8(pixels), delay))
+                            .collect(),
+                    )),
+                    None => MediaState::Failed,
+                };
+                c.media.insert(cache, state);
+            }
+        });
+        MediaState::Loading
     }
-}
 
-/// Update a model in place, touching only rows that changed, so lists keep
-/// their scroll position.
-fn replace<T: Clone + PartialEq + 'static>(model: &VecModel<T>, items: Vec<T>) {
-    let shared = items.len().min(model.row_count());
-    for (row, item) in items.iter().enumerate().take(shared) {
-        if model.row_data(row).as_ref() != Some(item) {
-            model.set_row_data(row, item.clone());
+    pub fn load_gif_thumbnails(&mut self) {
+        let Some(key) = self.current else { return };
+        let Some(client) = self.server(key).and_then(|s| s.client.clone()) else {
+            return;
+        };
+        let wanted: Vec<Attachment> = self.gifs.iter().map(|gif| gif.media.clone()).collect();
+        for attachment in wanted {
+            let cache = (key, attachment.id, true);
+            if self.media.contains_key(&cache) {
+                continue;
+            }
+            self.media.insert(cache, MediaState::Loading);
+            let client = client.clone();
+            self.spawn(async move {
+                let pixels = match client.download(attachment.id, true).await {
+                    Ok(bytes) => {
+                        tokio::task::spawn_blocking(move || media::decode_still(&bytes, Some(240)))
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    Err(_) => None,
+                };
+                move |c: &mut Controller| {
+                    c.media.insert(
+                        cache,
+                        pixels.map_or(MediaState::Failed, |pixels| {
+                            MediaState::Still(Image::from_rgba8(pixels))
+                        }),
+                    );
+                }
+            });
         }
     }
-    while model.row_count() > items.len() {
-        model.remove(model.row_count() - 1);
-    }
-    for item in items.into_iter().skip(shared) {
-        model.push(item);
-    }
 }
 
-fn initials(name: &str) -> String {
-    let letters: String = name
-        .split_whitespace()
-        .filter_map(|word| word.chars().find(|c| c.is_alphanumeric()))
-        .take(2)
-        .flat_map(char::to_uppercase)
-        .collect();
-    if letters.is_empty() {
-        "?".into()
-    } else {
-        letters
-    }
-}
-
-fn format_time(timestamp: i64) -> String {
-    use chrono::{Local, TimeZone};
-    let Some(time) = Local.timestamp_opt(timestamp, 0).single() else {
-        return String::new();
-    };
-    if time.date_naive() == Local::now().date_naive() {
-        time.format("%H:%M").to_string()
-    } else {
-        time.format("%d %b %Y, %H:%M").to_string()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn initials_come_from_the_first_two_words() {
-        assert_eq!(initials("Friday Night Crew"), "FN");
-        assert_eq!(initials("campfire"), "C");
-        assert_eq!(initials("  "), "?");
-        assert_eq!(initials("127.0.0.1:7443"), "1");
+pub fn apply_reaction(message: &mut Message, emoji: &str, user: UserId, added: bool) {
+    let position = message.reactions.iter().position(|r| r.emoji == emoji);
+    match (position, added) {
+        (Some(at), true) => {
+            if !message.reactions[at].users.contains(&user) {
+                message.reactions[at].users.push(user);
+            }
+        }
+        (None, true) => message.reactions.push(campfire_client::proto::Reaction {
+            emoji: emoji.to_owned(),
+            users: vec![user],
+        }),
+        (Some(at), false) => {
+            message.reactions[at].users.retain(|u| *u != user);
+            if message.reactions[at].users.is_empty() {
+                message.reactions.remove(at);
+            }
+        }
+        (None, false) => {}
     }
 }

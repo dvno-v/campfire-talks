@@ -1,0 +1,181 @@
+import { Palette, Type, Icons, Icon, IconButton, ActionButton, Field } from "theme.slint";
+import { AppState } from "state.slint";
+
+component Step inherits HorizontalLayout {
+    in property <string> number;
+    in property <string> text;
+    spacing: 12px;
+    Rectangle {
+        width: 26px;
+        height: 26px;
+        border-radius: 13px;
+        background: Palette.accent-soft;
+        Text {
+            text: root.number;
+            color: Palette.accent;
+            font-weight: 800;
+            font-size: Type.small;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Text {
+        text: root.text;
+        color: Palette.muted;
+        wrap: word-wrap;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+}
+
+export component JoinScreen inherits Rectangle {
+    background: Palette.bg;
+    // A warm glow behind the card.
+    Rectangle {
+        y: -root.height * 0.25;
+        width: root.width * 1.2;
+        height: root.height * 0.9;
+        border-radius: root.width;
+        background: @radial-gradient(circle, Palette.accent.with-alpha(0.14) 0%, transparent 70%);
+    }
+    VerticalLayout {
+        alignment: center;
+        padding: 16px;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: min(440px, root.width - 32px);
+                height: card.preferred-height;
+                border-radius: 16px;
+                background: Palette.panel;
+                border-width: 1px;
+                border-color: Palette.border;
+                drop-shadow-blur: 30px;
+                drop-shadow-color: #00000080;
+                card := VerticalLayout {
+                    padding: 28px;
+                    spacing: 14px;
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 64px;
+                            height: 64px;
+                            border-radius: 20px;
+                            background: Palette.accent-soft;
+                            Icon {
+                                source: Icons.flame;
+                                size: 36px;
+                                tint: Palette.accent;
+                            }
+                        }
+                    }
+                    Text {
+                        text: AppState.login-mode ? "Welcome back" : "Join your friends";
+                        color: Palette.text;
+                        font-size: Type.hero;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                    }
+                    if !AppState.login-mode: VerticalLayout {
+                        spacing: 10px;
+                        Step {
+                            number: "1";
+                            text: "Paste the invite link a friend sent you.";
+                        }
+                        Step {
+                            number: "2";
+                            text: "Pick a name and a password for this server.";
+                        }
+                    }
+                    if AppState.login-mode: Text {
+                        text: "Log in to a server you already joined. Any invite link to it works.";
+                        color: Palette.muted;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Field {
+                            placeholder: "campfire://…";
+                            has-icon: true;
+                            icon: Icons.link;
+                            text <=> AppState.join-link;
+                            enabled: !AppState.join-busy;
+                        }
+                        ActionButton {
+                            text: "Paste";
+                            enabled: !AppState.join-busy;
+                            clicked => {
+                                AppState.paste-link();
+                            }
+                        }
+                    }
+                    Field {
+                        placeholder: "Username";
+                        text <=> AppState.join-username;
+                        enabled: !AppState.join-busy;
+                    }
+                    Field {
+                        placeholder: AppState.login-mode ? "Password" : "Password (at least 12 characters)";
+                        password: true;
+                        text <=> AppState.join-password;
+                        enabled: !AppState.join-busy;
+                        accepted => {
+                            AppState.join();
+                        }
+                    }
+                    if AppState.join-error != "": Rectangle {
+                        height: error.preferred-height + 16px;
+                        border-radius: 8px;
+                        background: Palette.danger-soft;
+                        error := Text {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            text: AppState.join-error;
+                            color: Palette.danger;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                    }
+                    ActionButton {
+                        text: AppState.join-busy ? "Connecting…" : AppState.login-mode ? "Log in" : "Join server";
+                        kind: "primary";
+                        enabled: !AppState.join-busy && AppState.join-link != "" && AppState.join-username != "" && AppState.join-password != "";
+                        clicked => {
+                            AppState.join();
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        ActionButton {
+                            text: AppState.login-mode ? "I'm new here" : "I already have an account";
+                            kind: "ghost";
+                            small: true;
+                            enabled: !AppState.join-busy;
+                            clicked => {
+                                AppState.login-mode = !AppState.login-mode;
+                            }
+                        }
+                        if AppState.can-cancel-join: ActionButton {
+                            text: "Back to my servers";
+                            kind: "ghost";
+                            small: true;
+                            enabled: !AppState.join-busy;
+                            clicked => {
+                                AppState.cancel-join();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Text {
+            text: "No invite? Ask whoever runs your group's server. Running one yourself takes a minute with Campfire Host.";
+            color: Palette.faint;
+            font-size: Type.small;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}

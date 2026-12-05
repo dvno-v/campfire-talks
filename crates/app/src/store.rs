@@ -12,6 +12,16 @@ use campfire_client::proto::{ServerAddress, decode_fingerprint, encode_fingerpri
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "servers.json";
+const PREFS: &str = "prefs.json";
+
+/// Choices that belong to this device rather than any server.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prefs {
+    #[serde(default)]
+    pub recent_emoji: Vec<String>,
+    #[serde(default)]
+    pub skin_tone: i32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedServer {
@@ -58,9 +68,35 @@ impl Store {
         })
     }
 
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
     pub fn save(&self, servers: &[SavedServer]) -> std::io::Result<()> {
+        self.write(
+            FILE,
+            &serde_json::to_vec_pretty(servers).map_err(std::io::Error::other)?,
+        )
+    }
+
+    pub fn load_prefs(&self) -> Prefs {
+        fs::read(self.dir.join(PREFS))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_prefs(&self, prefs: &Prefs) -> std::io::Result<()> {
+        self.write(
+            PREFS,
+            &serde_json::to_vec_pretty(prefs).map_err(std::io::Error::other)?,
+        )
+    }
+
+    /// Replace a file atomically, readable only by this user.
+    fn write(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
         fs::create_dir_all(&self.dir)?;
-        let temporary = self.dir.join(format!("{FILE}.tmp"));
+        let temporary = self.dir.join(format!("{name}.tmp"));
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -69,9 +105,9 @@ impl Store {
             options.mode(0o600);
         }
         let mut file = options.open(&temporary)?;
-        file.write_all(&serde_json::to_vec_pretty(servers).map_err(std::io::Error::other)?)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(temporary, self.dir.join(FILE))
+        fs::rename(temporary, self.dir.join(name))
     }
 }
 

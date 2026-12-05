@@ -1,0 +1,852 @@
+import { ListView } from "std-widgets.slint";
+import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Field, Emoji } from "theme.slint";
+import { AppState, MessageItem, ReactionItem, ImageItem, SuggestionItem, DraftImage } from "state.slint";
+
+component DayDivider inherits HorizontalLayout {
+    in property <string> text;
+    padding-left: 16px;
+    padding-right: 16px;
+    padding-top: 16px;
+    padding-bottom: 6px;
+    spacing: 10px;
+    Rectangle {
+        height: 1px;
+        y: (parent.height - self.height) / 2;
+        background: Palette.border;
+        horizontal-stretch: 1;
+    }
+    Text {
+        text: root.text;
+        color: Palette.faint;
+        font-size: Type.small;
+        font-weight: 600;
+    }
+    Rectangle {
+        height: 1px;
+        y: (parent.height - self.height) / 2;
+        background: Palette.border;
+        horizontal-stretch: 1;
+    }
+}
+
+component NewDivider inherits HorizontalLayout {
+    padding-left: 16px;
+    padding-right: 16px;
+    padding-top: 8px;
+    spacing: 8px;
+    Rectangle {
+        height: 1px;
+        y: (parent.height - self.height) / 2;
+        background: Palette.danger;
+        horizontal-stretch: 1;
+    }
+    Rectangle {
+        width: label.preferred-width + 12px;
+        height: 18px;
+        border-radius: 4px;
+        background: Palette.danger;
+        label := Text {
+            text: "NEW";
+            color: #ffffff;
+            font-size: 10px;
+            font-weight: 800;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ChannelIntro inherits VerticalLayout {
+    padding: 16px;
+    padding-top: 28px;
+    spacing: 6px;
+    Rectangle {
+        width: 64px;
+        height: 64px;
+        border-radius: 32px;
+        background: Palette.raised;
+        Icon {
+            source: AppState.channel-direct ? Icons.message : Icons.hash;
+            size: 32px;
+            tint: Palette.text;
+        }
+    }
+    Text {
+        text: AppState.channel-direct ? AppState.channel-name : "Welcome to #" + AppState.channel-name;
+        color: Palette.text;
+        font-size: Type.hero;
+        font-weight: 800;
+        wrap: word-wrap;
+    }
+    Text {
+        text: AppState.channel-direct ? "This is the start of your private conversation. Only the people in it can read it." : AppState.channel-topic != "" ? AppState.channel-topic : "This is the start of the channel. Say hi!";
+        color: Palette.muted;
+        wrap: word-wrap;
+    }
+}
+
+component ReactionChip inherits Rectangle {
+    in property <ReactionItem> item;
+    in property <int> message;
+    height: 28px;
+    width: row.preferred-width + 16px;
+    border-radius: 8px;
+    background: root.item.mine ? Palette.accent-soft : touch.has-hover ? Palette.active : Palette.raised;
+    border-width: 1px;
+    border-color: root.item.mine ? Palette.accent : touch.has-hover ? Palette.border : transparent;
+    accessible-role: button;
+    accessible-label: root.item.emoji + " " + root.item.count;
+    row := HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+        Text {
+            text: root.item.emoji;
+            font-family: Emoji.family;
+            font-size: 15px;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.item.count;
+            color: root.item.mine ? Palette.accent : Palette.muted;
+            font-size: Type.small;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            AppState.toggle-reaction(root.message, root.item.emoji);
+        }
+    }
+    Tooltip {
+        text: @markdown("\{root.item.who}");
+    }
+}
+
+component Picture inherits Rectangle {
+    in property <ImageItem> item;
+    in property <int> message;
+    in property <int> index;
+    width: root.item.width;
+    height: root.item.height;
+    border-radius: 8px;
+    clip: true;
+    background: Palette.raised;
+    if !root.item.loading && !root.item.failed: Image {
+        width: 100%;
+        height: 100%;
+        source: root.item.image;
+        image-fit: cover;
+    }
+    if root.item.loading: Icon {
+        source: Icons.image;
+        size: 28px;
+        tint: Palette.faint;
+    }
+    if root.item.failed: VerticalLayout {
+        alignment: center;
+        spacing: 6px;
+        Icon {
+            x: (parent.width - self.width) / 2;
+            source: Icons.alert;
+            tint: Palette.faint;
+        }
+        Text {
+            text: "Image unavailable";
+            color: Palette.faint;
+            font-size: Type.small;
+            horizontal-alignment: center;
+        }
+    }
+    if root.item.animated: Rectangle {
+        x: 8px;
+        y: 8px;
+        width: 34px;
+        height: 18px;
+        border-radius: 4px;
+        background: #000000a0;
+        Text {
+            text: "GIF";
+            color: #ffffff;
+            font-size: 10px;
+            font-weight: 800;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            AppState.open-image(root.message, root.index);
+        }
+    }
+    accessible-role: image;
+    accessible-label: root.item.name;
+}
+
+export component MessageRow inherits VerticalLayout {
+    in property <MessageItem> item;
+    in property <bool> touch-screen;
+    if root.item.intro: ChannelIntro { }
+    if root.item.day != "": DayDivider {
+        text: root.item.day;
+    }
+    if root.item.new-marker: NewDivider { }
+    ContextMenuArea {
+        Menu {
+            MenuItem {
+                title: "Add reaction";
+                activated => {
+                    AppState.open-emoji(root.item.id);
+                }
+            }
+            if AppState.cannot-post == "": MenuItem {
+                title: "Reply";
+                activated => {
+                    AppState.start-reply(root.item.id);
+                }
+            }
+            if root.item.has-body: MenuItem {
+                title: "Copy text";
+                activated => {
+                    AppState.copy-text(root.item.plain);
+                }
+            }
+            if root.item.can-edit: MenuItem {
+                title: "Edit message";
+                activated => {
+                    AppState.start-edit(root.item.id);
+                }
+            }
+            for picture[index] in root.item.images: MenuItem {
+                title: picture.animated ? "Save GIF to the library" : "Open image";
+                activated => {
+                    if picture.animated {
+                        AppState.save-gif(picture.media);
+                    } else {
+                        AppState.open-image(root.item.id, index);
+                    }
+                }
+            }
+            if root.item.can-delete: MenuItem {
+                title: "Delete message";
+                activated => {
+                    AppState.delete-message(root.item.id);
+                }
+            }
+        }
+        body := Rectangle {
+            background: root.item.mentions-me ? Palette.mention : hover.has-hover && !root.touch-screen ? Palette.hover.with-alpha(0.55) : transparent;
+            opacity: root.item.pending ? 0.6 : 1;
+            hover := TouchArea {
+                // Only tracks hover; clicks go through to the content.
+                enabled: true;
+            }
+            if root.item.mentions-me: Rectangle {
+                x: 0;
+                width: 3px;
+                background: Palette.accent;
+            }
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: root.item.first ? 10px : 2px;
+                padding-bottom: 3px;
+                spacing: 12px;
+                // The gutter: avatar on the first message, time on hover.
+                Rectangle {
+                    width: 40px;
+                    if root.item.first: Avatar {
+                        y: root.item.has-reply ? 22px : 2px;
+                        size: 40px;
+                        initials: root.item.initials;
+                        tone: root.item.tone;
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                AppState.open-profile(root.item.author-id);
+                            }
+                        }
+                    }
+                    if !root.item.first && hover.has-hover && !root.touch-screen: Text {
+                        y: 3px;
+                        width: 100%;
+                        text: root.item.time;
+                        color: Palette.faint;
+                        font-size: 10px;
+                        horizontal-alignment: right;
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    if root.item.has-reply: HorizontalLayout {
+                        spacing: 6px;
+                        height: 18px;
+                        Icon {
+                            source: Icons.reply;
+                            size: 14px;
+                            tint: Palette.faint;
+                            y: 2px;
+                        }
+                        Text {
+                            text: root.item.reply-author;
+                            color: Palette.muted;
+                            font-size: Type.small;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.item.reply-text;
+                            color: Palette.faint;
+                            font-size: Type.small;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    AppState.jump-to(root.item.reply-id);
+                                }
+                            }
+                        }
+                    }
+                    if root.item.first: HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Text {
+                            text: root.item.author;
+                            color: Palette.text;
+                            font-weight: 700;
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    AppState.open-profile(root.item.author-id);
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.item.time;
+                            color: Palette.faint;
+                            font-size: Type.small;
+                            vertical-alignment: center;
+                            Tooltip {
+                                text: @markdown("\{root.item.full-time}");
+                            }
+                        }
+                    }
+                    if root.item.has-body && root.item.jumbo: Text {
+                        text: root.item.plain;
+                        font-family: Emoji.family;
+                        font-size: 40px;
+                    }
+                    if root.item.has-body && !root.item.jumbo: Rectangle {
+                        content := StyledText {
+                            width: 100%;
+                            text: root.item.body;
+                            default-color: Palette.text;
+                            link-color: Palette.link;
+                            selectable: !(root.item.has-spoiler && !root.item.revealed);
+                            link-clicked(url) => {
+                                AppState.open-link(url);
+                            }
+                        }
+                        if root.item.has-spoiler && !root.item.revealed: TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                AppState.reveal(root.item.id);
+                            }
+                        }
+                        if root.item.has-spoiler && !root.item.revealed: Tooltip {
+                            text: @markdown("Spoiler: click to reveal");
+                        }
+                    }
+                    if root.item.edited: Text {
+                        text: "(edited)";
+                        color: Palette.faint;
+                        font-size: 11px;
+                    }
+                    for picture[index] in root.item.images: HorizontalLayout {
+                        alignment: start;
+                        Picture {
+                            item: picture;
+                            message: root.item.id;
+                            index: index;
+                        }
+                    }
+                    if root.item.reactions.length > 0: HorizontalLayout {
+                        alignment: start;
+                        spacing: 6px;
+                        padding-top: 2px;
+                        for reaction in root.item.reactions: ReactionChip {
+                            item: reaction;
+                            message: root.item.id;
+                        }
+                    }
+                }
+            }
+            // Quick actions on hover (desktop).
+            if hover.has-hover && !root.touch-screen && !root.item.pending: Rectangle {
+                x: parent.width - self.width - 16px;
+                y: -6px;
+                width: actions.preferred-width + 8px;
+                height: 36px;
+                border-radius: 8px;
+                background: Palette.panel;
+                border-width: 1px;
+                border-color: Palette.border;
+                drop-shadow-blur: 8px;
+                drop-shadow-color: #00000060;
+                actions := HorizontalLayout {
+                    padding: 2px;
+                    x: 4px;
+                    for quick in AppState.quick-reactions: Rectangle {
+                        width: 32px;
+                        height: 32px;
+                        border-radius: 6px;
+                        background: quick-touch.has-hover ? Palette.raised : transparent;
+                        Text {
+                            text: quick.emoji;
+                            font-family: Emoji.family;
+                            font-size: 16px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        quick-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                AppState.toggle-reaction(root.item.id, quick.emoji);
+                            }
+                        }
+                    }
+                    IconButton {
+                        icon: Icons.smile;
+                        tooltip: "Add reaction";
+                        clicked => {
+                            AppState.open-emoji(root.item.id);
+                        }
+                    }
+                    if AppState.cannot-post == "": IconButton {
+                        icon: Icons.reply;
+                        tooltip: "Reply";
+                        clicked => {
+                            AppState.start-reply(root.item.id);
+                        }
+                    }
+                    if root.item.can-edit: IconButton {
+                        icon: Icons.pencil;
+                        tooltip: "Edit";
+                        clicked => {
+                            AppState.start-edit(root.item.id);
+                        }
+                    }
+                    if root.item.can-delete: IconButton {
+                        icon: Icons.trash;
+                        tooltip: "Delete";
+                        danger: true;
+                        clicked => {
+                            AppState.delete-message(root.item.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component MessageList inherits Rectangle {
+    in property <bool> touch-screen;
+    property <bool> stick-to-bottom: true;
+    // Set while older messages load, so the view can stay where it was.
+    property <bool> prepending;
+    property <length> known-height;
+    property <int> watched-channel: AppState.channel-id;
+    changed watched-channel => {
+        root.stick-to-bottom = true;
+    }
+    function scroll-to-bottom() {
+        root.stick-to-bottom = true;
+        list.content-y = min(0px, list.visible-height - list.content-height);
+    }
+    if AppState.messages.length == 0 && AppState.channel-name != "": ChannelIntro {
+        y: parent.height - self.preferred-height;
+    }
+    list := ListView {
+        horizontal-scrollbar-policy: always-off;
+        for message in AppState.messages: MessageRow {
+            item: message;
+            touch-screen: root.touch-screen;
+        }
+        changed content-height => {
+            if root.prepending && !AppState.loading-older {
+                self.content-y -= self.content-height - root.known-height;
+                root.prepending = false;
+            }
+            root.known-height = self.content-height;
+        }
+    }
+    changed width => {
+        if root.stick-to-bottom {
+            list.content-y = min(0px, list.visible-height - list.content-height);
+        }
+    }
+    Timer {
+        // Keep the newest message in view while new ones arrive and images load.
+        interval: 50ms;
+        running: root.stick-to-bottom && list.content-y > list.visible-height - list.content-height + 1px;
+        triggered => {
+            list.content-y = min(0px, list.visible-height - list.content-height);
+            AppState.at-bottom();
+        }
+    }
+    Timer {
+        interval: 200ms;
+        running: true;
+        triggered => {
+            root.stick-to-bottom = list.content-y <= list.visible-height - list.content-height + 24px;
+            if root.stick-to-bottom {
+                AppState.at-bottom();
+            }
+            // Near the top: fetch older messages.
+            if list.content-y > -200px && AppState.has-older && !AppState.loading-older && !root.prepending {
+                root.prepending = true;
+                root.known-height = list.content-height;
+                AppState.load-older();
+            }
+        }
+    }
+    if AppState.loading-older: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 10px;
+        width: 150px;
+        height: 30px;
+        border-radius: 15px;
+        background: Palette.raised;
+        Text {
+            text: "Loading older…";
+            color: Palette.muted;
+            font-size: Type.small;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    if !root.stick-to-bottom: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 12px;
+        width: jump.preferred-width + 28px;
+        height: 34px;
+        border-radius: 17px;
+        background: Palette.accent;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: #00000070;
+        jump := HorizontalLayout {
+            alignment: center;
+            spacing: 6px;
+            Icon {
+                y: (parent.height - self.height) / 2;
+                source: Icons.arrow-down;
+                size: 16px;
+                tint: Palette.accent-text;
+            }
+            Text {
+                text: "Jump to newest";
+                color: Palette.accent-text;
+                font-weight: 700;
+                font-size: Type.small + 1px;
+                vertical-alignment: center;
+            }
+        }
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.scroll-to-bottom();
+            }
+        }
+    }
+}
+
+component SuggestionRow inherits Rectangle {
+    in property <SuggestionItem> item;
+    in property <bool> first;
+    height: 36px;
+    border-radius: 6px;
+    background: touch.has-hover || root.first ? Palette.active : transparent;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        Text {
+            text: root.item.label;
+            font-family: root.item.emoji ? Emoji.family : "";
+            font-size: root.item.emoji ? 18px : Type.body;
+            color: Palette.text;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.item.detail;
+            color: Palette.muted;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            AppState.pick-suggestion(root.item.insert);
+        }
+    }
+}
+
+component DraftThumb inherits Rectangle {
+    in property <DraftImage> item;
+    in property <int> index;
+    width: 72px;
+    height: 72px;
+    border-radius: 8px;
+    clip: true;
+    background: Palette.rail;
+    Image {
+        width: 100%;
+        height: 100%;
+        source: root.item.image;
+        image-fit: cover;
+        opacity: root.item.uploading ? 0.4 : 1;
+    }
+    if root.item.uploading: Text {
+        text: "Uploading…";
+        color: Palette.text;
+        font-size: 10px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if root.item.failed: Rectangle {
+        background: Palette.danger.with-alpha(0.6);
+        Icon {
+            source: Icons.alert;
+            tint: #ffffff;
+        }
+    }
+    Rectangle {
+        x: parent.width - self.width - 2px;
+        y: 2px;
+        width: 22px;
+        height: 22px;
+        border-radius: 11px;
+        background: #000000b0;
+        Icon {
+            source: Icons.close;
+            size: 14px;
+            tint: #ffffff;
+        }
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                AppState.remove-draft-image(root.index);
+            }
+        }
+    }
+}
+
+export component Composer inherits VerticalLayout {
+    in property <string> placeholder;
+    property <int> watched-reply: AppState.replying-to;
+    property <int> watched-edit: AppState.editing;
+    property <int> watched-channel: AppState.channel-id;
+    changed watched-reply => {
+        input.focus();
+    }
+    changed watched-edit => {
+        input.focus();
+    }
+    changed watched-channel => {
+        input.focus();
+    }
+    padding-left: 16px;
+    padding-right: 16px;
+    padding-bottom: 6px;
+    spacing: 6px;
+    if AppState.suggestions.length > 0: Rectangle {
+        height: suggestion-list.preferred-height + 12px;
+        border-radius: 10px;
+        background: Palette.panel;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000070;
+        suggestion-list := VerticalLayout {
+            padding: 6px;
+            for suggestion[index] in AppState.suggestions: SuggestionRow {
+                item: suggestion;
+                first: index == 0;
+            }
+        }
+    }
+    if AppState.replying-to != 0 || AppState.editing != 0: Rectangle {
+        height: 36px;
+        border-radius: 8px;
+        background: Palette.panel;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 4px;
+            spacing: 8px;
+            Icon {
+                y: (parent.height - self.height) / 2;
+                source: AppState.editing != 0 ? Icons.pencil : Icons.reply;
+                size: 16px;
+                tint: Palette.accent;
+            }
+            Text {
+                text: AppState.editing != 0 ? "Editing your message · Esc to cancel" : "Replying to " + AppState.reply-author;
+                color: Palette.muted;
+                font-weight: 600;
+                font-size: Type.small + 1px;
+                vertical-alignment: center;
+            }
+            Text {
+                text: AppState.editing != 0 ? "" : AppState.reply-text;
+                color: Palette.faint;
+                font-size: Type.small + 1px;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            IconButton {
+                y: 2px;
+                icon: Icons.close;
+                tooltip: "Cancel";
+                clicked => {
+                    AppState.cancel-compose();
+                }
+            }
+        }
+    }
+    if AppState.draft-images.length > 0: HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        for picture[index] in AppState.draft-images: DraftThumb {
+            item: picture;
+            index: index;
+        }
+    }
+    Rectangle {
+        height: max(48px, min(input.preferred-height + 26px, 220px));
+        border-radius: 12px;
+        background: Palette.raised;
+        border-width: 1px;
+        border-color: input.has-focus ? Palette.border.brighter(0.3) : transparent;
+        HorizontalLayout {
+            padding-left: 6px;
+            padding-right: 6px;
+            spacing: 2px;
+            IconButton {
+                y: parent.height - self.height - 8px;
+                icon: Icons.plus;
+                tooltip: "Attach an image";
+                clicked => {
+                    AppState.attach();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                if AppState.draft == "": Text {
+                    x: 6px;
+                    y: 14px;
+                    width: parent.width - 12px;
+                    text: root.placeholder;
+                    color: Palette.faint;
+                    overflow: elide;
+                }
+                flick := Flickable {
+                    y: 13px;
+                    height: parent.height - 26px;
+                    content-height: max(input.preferred-height, self.height);
+                    keys := FocusScope {
+                        capture-key-pressed(event) => {
+                            if event.text == Key.Return && !event.modifiers.shift {
+                                if AppState.suggestions.length > 0 {
+                                    AppState.pick-suggestion(AppState.suggestions[0].insert);
+                                } else {
+                                    AppState.send();
+                                }
+                                return accept;
+                            }
+                            if event.text == Key.Tab && AppState.suggestions.length > 0 {
+                                AppState.pick-suggestion(AppState.suggestions[0].insert);
+                                return accept;
+                            }
+                            if event.text == Key.Escape && (AppState.replying-to != 0 || AppState.editing != 0 || AppState.suggestions.length > 0) {
+                                AppState.cancel-compose();
+                                return accept;
+                            }
+                            if event.text == "v" && (event.modifiers.control || event.modifiers.meta) {
+                                if AppState.paste-image() {
+                                    return accept;
+                                }
+                            }
+                            reject
+                        }
+                        input := TextInput {
+                            x: 6px;
+                            width: flick.width - 12px;
+                            text <=> AppState.draft;
+                            single-line: false;
+                            wrap: word-wrap;
+                            color: Palette.text;
+                            selection-background-color: Palette.accent.with-alpha(0.35);
+                            selection-foreground-color: Palette.text;
+                            enabled: AppState.connection-status == "";
+                            edited => {
+                                AppState.draft-edited(self.text);
+                            }
+                            cursor-position-changed(position) => {
+                                if position.y + flick.content-y > flick.height - 20px {
+                                    flick.content-y = flick.height - position.y - 22px;
+                                }
+                                if position.y + flick.content-y < 0px {
+                                    flick.content-y = -position.y;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            IconButton {
+                y: parent.height - self.height - 8px;
+                icon: Icons.sticker;
+                tooltip: "GIFs";
+                clicked => {
+                    AppState.open-gifs();
+                }
+            }
+            IconButton {
+                y: parent.height - self.height - 8px;
+                icon: Icons.smile;
+                tooltip: "Emoji";
+                active: AppState.overlay == "emoji" && AppState.emoji-target == -1;
+                clicked => {
+                    AppState.open-emoji(-1);
+                }
+            }
+            if AppState.draft != "" || AppState.draft-images.length > 0: IconButton {
+                y: parent.height - self.height - 8px;
+                icon: AppState.editing != 0 ? Icons.check : Icons.send;
+                tooltip: AppState.editing != 0 ? "Save" : "Send";
+                active: true;
+                clicked => {
+                    AppState.send();
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        height: 16px;
+        padding-left: 4px;
+        Text {
+            text: AppState.typing != "" ? AppState.typing : AppState.slow-mode;
+            color: Palette.muted;
+            font-size: 11px;
+            font-weight: AppState.typing != "" ? 600 : 400;
+            overflow: elide;
+        }
+    }
+}

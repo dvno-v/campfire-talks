@@ -1,0 +1,374 @@
+// Everything the chat app shows, and everything a person can ask it to do.
+// The Rust controller owns the data; every screen binds to this global.
+
+export struct ServerItem {
+    key: int,
+    name: string,
+    initials: string,
+    tone: color,
+    active: bool,
+    online: bool,
+    unread: bool,
+    mentions: int,
+}
+
+export struct ChannelItem {
+    id: int,
+    name: string,
+    direct: bool,
+    initials: string,
+    tone: color,
+    // "online", "offline", or "" for groups and channels.
+    presence: string,
+    active: bool,
+    unread: bool,
+    mentions: int,
+    muted: bool,
+    topic: string,
+}
+
+export struct ReactionItem {
+    emoji: string,
+    count: int,
+    mine: bool,
+    who: string,
+}
+
+export struct ImageItem {
+    media: int,
+    image: image,
+    width: length,
+    height: length,
+    loading: bool,
+    failed: bool,
+    animated: bool,
+    name: string,
+}
+
+export struct MessageItem {
+    id: int,
+    // The first loaded message of a channel with nothing older: shows the
+    // channel's introduction above it.
+    intro: bool,
+    author: string,
+    author-id: int,
+    initials: string,
+    tone: color,
+    body: styled-text,
+    plain: string,
+    has-body: bool,
+    // Only a few emoji: shown large.
+    jumbo: bool,
+    time: string,
+    full-time: string,
+    // First of a run by the same author: shows the avatar and name.
+    first: bool,
+    edited: bool,
+    // A date line above this message, or "".
+    day: string,
+    // The first unread message: a "new" line above it.
+    new-marker: bool,
+    mine: bool,
+    can-edit: bool,
+    can-delete: bool,
+    mentions-me: bool,
+    has-reply: bool,
+    reply-id: int,
+    reply-author: string,
+    reply-text: string,
+    reactions: [ReactionItem],
+    images: [ImageItem],
+    has-spoiler: bool,
+    revealed: bool,
+    pending: bool,
+}
+
+export struct MemberItem {
+    id: int,
+    name: string,
+    initials: string,
+    tone: color,
+    // "Owner", "Admin", "Moderator", or "".
+    role: string,
+    online: bool,
+    is-me: bool,
+    // "", "removed", or "banned".
+    status: string,
+    joined: string,
+    // Whether I may change this person's role or remove them.
+    manageable: bool,
+}
+
+export struct SuggestionItem {
+    label: string,
+    detail: string,
+    insert: string,
+    emoji: bool,
+}
+
+export struct EmojiCell {
+    emoji: string,
+    name: string,
+}
+
+export struct EmojiRow {
+    header: string,
+    cells: [EmojiCell],
+}
+
+export struct GifItem {
+    id: int,
+    media: int,
+    image: image,
+    tags: string,
+    ready: bool,
+    removable: bool,
+}
+
+export struct DraftImage {
+    name: string,
+    image: image,
+    uploading: bool,
+    failed: bool,
+}
+
+export struct SessionItem {
+    id: int,
+    label: string,
+    detail: string,
+    current: bool,
+}
+
+export struct InviteItem {
+    id: int,
+    title: string,
+    detail: string,
+}
+
+export struct SearchItem {
+    id: int,
+    channel-id: int,
+    place: string,
+    author: string,
+    initials: string,
+    tone: color,
+    time: string,
+    body: string,
+}
+
+export struct ChoiceItem {
+    id: int,
+    label: string,
+    initials: string,
+    tone: color,
+    selected: bool,
+}
+
+export global AppState {
+    // ----- Screens -----
+    // "join" or "chat".
+    in-out property <string> screen: "join";
+    // On a phone: "nav" shows servers and channels, "chat" the conversation.
+    in-out property <string> pane: "chat";
+    // Dialogs and panels drawn over the chat: "", "invite", "emoji", "gifs",
+    // "image", "settings", "server-settings", "new-direct", "profile",
+    // "confirm", "save-gif", "channel", "search", "server-menu".
+    in-out property <string> overlay;
+    in-out property <bool> show-members: true;
+    in property <string> notice;
+
+    // ----- Joining -----
+    in-out property <string> join-link;
+    in-out property <string> join-username;
+    in-out property <string> join-password;
+    in-out property <bool> login-mode;
+    in property <bool> join-busy;
+    in property <string> join-error;
+    in property <bool> can-cancel-join;
+    callback join();
+    callback cancel-join();
+    callback paste-link();
+
+    // ----- Servers and channels -----
+    in property <[ServerItem]> servers;
+    in property <[ChannelItem]> channels;
+    in property <[ChannelItem]> directs;
+    in property <[MemberItem]> members;
+    in property <int> online-count;
+    in property <string> server-name;
+    in property <string> connection-status;
+    in property <bool> logged-out;
+    in property <string> me;
+    in property <string> me-initials;
+    in property <color> me-tone;
+    in property <string> me-role;
+    in property <bool> can-manage-channels;
+    in property <bool> can-invite;
+    in property <bool> can-moderate;
+    in property <bool> can-manage-server;
+    callback add-server();
+    callback select-server(int);
+    callback select-channel(int);
+    callback relogin(string);
+    callback forget-server();
+
+    // ----- The open conversation -----
+    in property <int> channel-id;
+    in property <string> channel-name;
+    in property <string> channel-topic;
+    in property <bool> channel-direct;
+    in property <bool> channel-muted;
+    // Why posting is impossible here, or "".
+    in property <string> cannot-post;
+    in property <[MessageItem]> messages;
+    in property <bool> has-older;
+    in property <bool> loading-older;
+    in property <string> typing;
+    callback load-older();
+    callback at-bottom();
+    callback toggle-mute();
+    callback open-link(string);
+    callback reveal(int);
+    callback jump-to(int);
+
+    // ----- Writing -----
+    in-out property <string> draft;
+    in property <int> replying-to;
+    in property <string> reply-author;
+    in property <string> reply-text;
+    in property <int> editing;
+    in property <[DraftImage]> draft-images;
+    in property <[SuggestionItem]> suggestions;
+    in property <string> slow-mode;
+    callback send();
+    callback draft-edited(string);
+    callback pick-suggestion(string);
+    callback start-reply(int);
+    callback start-edit(int);
+    callback cancel-compose();
+    callback attach();
+    callback remove-draft-image(int);
+    // Returns true when the clipboard held an image and it was attached.
+    callback paste-image() -> bool;
+
+    // ----- Message actions -----
+    callback toggle-reaction(int, string);
+    callback delete-message(int);
+    callback copy-text(string);
+    callback open-image(int, int);
+    callback save-gif(int);
+
+    // ----- Emoji picker -----
+    // -1 for the composer, or the id of a message to react to.
+    in-out property <int> emoji-target: -1;
+    in property <[EmojiRow]> emoji-rows;
+    in property <[EmojiCell]> quick-reactions;
+    in-out property <string> emoji-query;
+    in property <int> skin-tone;
+    callback open-emoji(int);
+    callback emoji-search(string);
+    callback pick-emoji(string);
+    callback set-skin-tone(int);
+
+    // ----- GIF library -----
+    in property <[GifItem]> gifs;
+    in-out property <string> gif-query;
+    in property <bool> gifs-loading;
+    in property <string> save-gif-preview-name;
+    in property <image> save-gif-preview;
+    in-out property <string> gif-tags;
+    callback open-gifs();
+    callback gif-search(string);
+    callback send-gif(int);
+    callback remove-gif(int);
+    callback upload-gif();
+    callback confirm-save-gif();
+
+    // ----- Image viewer -----
+    in property <image> viewer-image;
+    in property <string> viewer-name;
+    callback save-image();
+
+    // ----- Invites -----
+    in property <string> invite-link;
+    in property <image> invite-qr;
+    in-out property <int> invite-uses: 10;
+    in-out property <int> invite-days: 7;
+    callback open-invite();
+    callback create-invite();
+    callback copy-invite();
+
+    // ----- People -----
+    in property <MemberItem> profile;
+    in property <[ChoiceItem]> people-choices;
+    callback open-profile(int);
+    callback message-member(int);
+    callback set-role(int, string);
+    callback remove-member(int, bool);
+    callback unban(int);
+    callback open-new-direct();
+    callback toggle-choice(int);
+    callback start-direct();
+    callback leave-direct();
+
+    // ----- Confirmation -----
+    in property <string> confirm-title;
+    in property <string> confirm-text;
+    in property <string> confirm-label;
+    in-out property <string> confirm-input;
+    in property <bool> confirm-needs-password;
+    callback confirm();
+
+    // ----- Search -----
+    in-out property <string> search-query;
+    in property <[SearchItem]> search-results;
+    in property <bool> searching;
+    in property <string> search-status;
+    callback search(string);
+    callback open-result(int, int);
+
+    // ----- Account settings -----
+    // "account", "devices", "notifications", "privacy", "about".
+    in-out property <string> settings-page: "account";
+    in property <[SessionItem]> sessions;
+    in property <string> default-notify;
+    in-out property <string> password-current;
+    in-out property <string> password-new;
+    in property <string> settings-error;
+    in property <string> app-version;
+    in property <string> data-folder;
+    callback open-settings();
+    callback show-settings-page(string);
+    callback change-password();
+    callback revoke-session(int);
+    callback set-default-notify(string);
+    callback export-account();
+    callback delete-account();
+    callback log-out();
+
+    // ----- Server settings -----
+    // "overview", "channels", "invites", "members".
+    in-out property <string> server-page: "overview";
+    in-out property <string> server-name-edit;
+    in-out property <string> message-retention: "0";
+    in-out property <string> media-retention: "0";
+    in property <string> storage-used;
+    in property <float> storage-fraction;
+    in property <[InviteItem]> invites;
+    in property <[MemberItem]> removed-members;
+    callback open-server-settings();
+    callback show-server-page(string);
+    callback save-server();
+    callback revoke-invite(int);
+
+    // ----- Channel editing -----
+    in property <bool> channel-editor-new;
+    in-out property <string> channel-edit-name;
+    in-out property <string> channel-edit-topic;
+    in-out property <bool> channel-edit-announce;
+    in-out property <int> channel-edit-slow;
+    callback open-channel-editor(int);
+    callback new-channel();
+    callback save-channel();
+    callback delete-channel();
+}

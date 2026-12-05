@@ -1,0 +1,935 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Field, Modal, Emoji, SectionLabel, Divider, Toggle, Segment, ListRow } from "theme.slint";
+import { AppState, EmojiRow, GifItem, SearchItem, ChoiceItem } from "state.slint";
+
+// A floating card that closes when you click outside it.
+component Popover inherits Rectangle {
+    in property <length> card-x;
+    in property <length> card-y;
+    in property <length> card-width: 360px;
+    in property <length> card-height: 420px;
+    callback close();
+    TouchArea {
+        clicked => {
+            root.close();
+        }
+    }
+    Rectangle {
+        x: max(8px, min(root.card-x, root.width - self.width - 8px));
+        y: max(8px, min(root.card-y, root.height - self.height - 8px));
+        width: min(root.card-width, root.width - 16px);
+        height: min(root.card-height, root.height - 16px);
+        border-radius: 12px;
+        background: Palette.panel;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 20px;
+        drop-shadow-color: #00000090;
+        TouchArea { }
+        @children
+    }
+}
+
+export component EmojiPicker inherits Popover {
+    property <length> cell: 40px;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            search := Field {
+                placeholder: "Find an emoji";
+                has-icon: true;
+                icon: Icons.search;
+                text <=> AppState.emoji-query;
+                edited(text) => {
+                    AppState.emoji-search(text);
+                }
+                accepted => {
+                    if AppState.emoji-rows.length > 0 && AppState.emoji-rows[0].cells.length > 0 {
+                        AppState.pick-emoji(AppState.emoji-rows[0].cells[0].emoji);
+                    }
+                }
+            }
+            // Skin tone: a hand in the chosen tone; click to cycle.
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                border-radius: 8px;
+                background: tone-touch.has-hover ? Palette.raised : transparent;
+                Text {
+                    text: AppState.skin-tone == 0 ? "✋" : AppState.skin-tone == 1 ? "✋🏻" : AppState.skin-tone == 2 ? "✋🏼" : AppState.skin-tone == 3 ? "✋🏽" : AppState.skin-tone == 4 ? "✋🏾" : "✋🏿";
+                    font-family: Emoji.family;
+                    font-size: 20px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                tone-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        AppState.set-skin-tone(mod(AppState.skin-tone + 1, 6));
+                    }
+                }
+                Tooltip {
+                    text: @markdown("Skin tone");
+                }
+            }
+        }
+        ListView {
+            vertical-stretch: 1;
+            for row in AppState.emoji-rows: VerticalLayout {
+                if row.header != "": HorizontalLayout {
+                    padding-left: 4px;
+                    SectionLabel {
+                        height: 28px;
+                        text: row.header;
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    height: row.cells.length > 0 ? root.cell : 0px;
+                    for cell in row.cells: Rectangle {
+                        width: root.cell;
+                        height: root.cell;
+                        border-radius: 8px;
+                        background: cell-touch.has-hover ? Palette.raised : transparent;
+                        Text {
+                            text: cell.emoji;
+                            font-family: Emoji.family;
+                            font-size: 24px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        cell-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                AppState.pick-emoji(cell.emoji);
+                            }
+                        }
+                        Tooltip {
+                            text: @markdown("\{cell.name}");
+                        }
+                        accessible-role: button;
+                        accessible-label: cell.name;
+                    }
+                }
+            }
+        }
+        if AppState.emoji-rows.length == 0: Text {
+            text: "No emoji match “" + AppState.emoji-query + "”.";
+            color: Palette.muted;
+            horizontal-alignment: center;
+        }
+    }
+    init => {
+        search.focus-input();
+    }
+}
+
+component GifTile inherits Rectangle {
+    in property <GifItem> item;
+    height: 120px;
+    border-radius: 8px;
+    clip: true;
+    background: Palette.raised;
+    if root.item.ready: Image {
+        width: 100%;
+        height: 100%;
+        source: root.item.image;
+        image-fit: cover;
+    }
+    if !root.item.ready: Icon {
+        source: Icons.image;
+        tint: Palette.faint;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            AppState.send-gif(root.item.media);
+        }
+    }
+    if touch.has-hover: Rectangle {
+        y: parent.height - self.height;
+        height: 26px;
+        background: #000000a0;
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 4px;
+            Text {
+                text: root.item.tags;
+                color: #ffffff;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            if root.item.removable: Rectangle {
+                width: 22px;
+                Icon {
+                    source: Icons.trash;
+                    size: 14px;
+                    tint: #ffffff;
+                }
+                TouchArea {
+                    clicked => {
+                        AppState.remove-gif(root.item.id);
+                    }
+                }
+            }
+        }
+    }
+    Tooltip {
+        text: @markdown("\{root.item.tags}");
+    }
+}
+
+export component GifPicker inherits Popover {
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            search := Field {
+                placeholder: "Search this server's GIFs";
+                has-icon: true;
+                icon: Icons.search;
+                text <=> AppState.gif-query;
+                edited(text) => {
+                    AppState.gif-search(text);
+                }
+            }
+            ActionButton {
+                text: "Add";
+                has-icon: true;
+                icon: Icons.upload;
+                clicked => {
+                    AppState.upload-gif();
+                }
+            }
+        }
+        if AppState.gifs.length == 0: VerticalLayout {
+            alignment: center;
+            vertical-stretch: 1;
+            spacing: 8px;
+            padding: 20px;
+            Icon {
+                x: (parent.width - self.width) / 2;
+                source: Icons.sticker;
+                size: 36px;
+                tint: Palette.faint;
+            }
+            Text {
+                text: AppState.gifs-loading ? "Looking…" : AppState.gif-query != "" ? "No GIFs tagged “" + AppState.gif-query + "” yet." : "This server's GIF library is empty.";
+                color: Palette.text;
+                font-weight: 600;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "GIFs live on your server, not on a GIF website. Press Add to upload one, or right-click a GIF in the chat and save it here.";
+                color: Palette.muted;
+                font-size: Type.small;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+        if AppState.gifs.length > 0: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 6px;
+                for index in (AppState.gifs.length + 1) / 2: HorizontalLayout {
+                    spacing: 6px;
+                    GifTile {
+                        item: AppState.gifs[index * 2];
+                    }
+                    if index * 2 + 1 < AppState.gifs.length: GifTile {
+                        item: AppState.gifs[index * 2 + 1];
+                    }
+                    if index * 2 + 1 >= AppState.gifs.length: Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+        }
+    }
+    init => {
+        search.focus-input();
+    }
+}
+
+export component SaveGifDialog inherits Modal {
+    title: "Save to the GIF library";
+    card-width: 420px;
+    Rectangle {
+        height: 160px;
+        border-radius: 8px;
+        clip: true;
+        background: Palette.rail;
+        Image {
+            width: 100%;
+            height: 100%;
+            source: AppState.save-gif-preview;
+            image-fit: contain;
+        }
+    }
+    Text {
+        text: "Add a few words so people can find it, like “cat dance” or “happy birthday”.";
+        color: Palette.muted;
+        wrap: word-wrap;
+    }
+    tags := Field {
+        placeholder: "Tags, separated by spaces";
+        text <=> AppState.gif-tags;
+        accepted => {
+            AppState.confirm-save-gif();
+        }
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        ActionButton {
+            text: "Cancel";
+            kind: "ghost";
+            clicked => {
+                root.close();
+            }
+        }
+        ActionButton {
+            text: "Save";
+            kind: "primary";
+            enabled: AppState.gif-tags != "";
+            clicked => {
+                AppState.confirm-save-gif();
+            }
+        }
+    }
+    init => {
+        tags.focus-input();
+    }
+}
+
+export component ImageViewer inherits Rectangle {
+    callback close();
+    background: #000000e6;
+    TouchArea {
+        clicked => {
+            root.close();
+        }
+    }
+    Image {
+        x: 24px;
+        y: 64px;
+        width: parent.width - 48px;
+        height: parent.height - 96px;
+        source: AppState.viewer-image;
+        image-fit: contain;
+    }
+    HorizontalLayout {
+        y: 12px;
+        height: 40px;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 8px;
+        Text {
+            text: AppState.viewer-name;
+            color: #ffffff;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        IconButton {
+            icon: Icons.download;
+            tooltip: "Save a copy";
+            clicked => {
+                AppState.save-image();
+            }
+        }
+        IconButton {
+            icon: Icons.close;
+            tooltip: "Close";
+            clicked => {
+                root.close();
+            }
+        }
+    }
+}
+
+export component InviteDialog inherits Modal {
+    title: "Invite friends to " + AppState.server-name;
+    card-width: 480px;
+    if AppState.invite-link == "": VerticalLayout {
+        spacing: 14px;
+        Text {
+            text: "Make a link to send to friends. Anyone with it can join, so send it somewhere private.";
+            color: Palette.muted;
+            wrap: word-wrap;
+        }
+        SectionLabel {
+            text: "HOW MANY PEOPLE CAN USE IT";
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            for choice in [1, 5, 10, 25, 100]: Segment {
+                text: choice == 1 ? "1 person" : choice;
+                selected: AppState.invite-uses == choice;
+                clicked => {
+                    AppState.invite-uses = choice;
+                }
+            }
+        }
+        SectionLabel {
+            text: "IT STOPS WORKING AFTER";
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            for choice in [1, 7, 30]: Segment {
+                text: choice == 1 ? "1 day" : choice + " days";
+                selected: AppState.invite-days == choice;
+                clicked => {
+                    AppState.invite-days = choice;
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            ActionButton {
+                text: "Create link";
+                kind: "primary";
+                has-icon: true;
+                icon: Icons.link;
+                clicked => {
+                    AppState.create-invite();
+                }
+            }
+        }
+    }
+    if AppState.invite-link != "": VerticalLayout {
+        spacing: 14px;
+        Text {
+            text: "Send this link to your friends, or let them scan the code with their phone. It works for " + (AppState.invite-uses == 1 ? "one person" : AppState.invite-uses + " people") + " over the next " + (AppState.invite-days == 1 ? "day" : AppState.invite-days + " days") + ".";
+            color: Palette.muted;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 200px;
+                height: 200px;
+                border-radius: 12px;
+                background: #ffffff;
+                Image {
+                    width: 184px;
+                    height: 184px;
+                    source: AppState.invite-qr;
+                    image-rendering: pixelated;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            link := Field {
+                text: AppState.invite-link;
+                read-only: true;
+            }
+            ActionButton {
+                text: "Copy";
+                kind: "primary";
+                has-icon: true;
+                icon: Icons.copy;
+                clicked => {
+                    AppState.copy-invite();
+                }
+            }
+        }
+    }
+}
+
+export component ConfirmDialog inherits Modal {
+    title: AppState.confirm-title;
+    card-width: 440px;
+    Text {
+        text: AppState.confirm-text;
+        color: Palette.muted;
+        wrap: word-wrap;
+    }
+    if AppState.confirm-needs-password: Field {
+        placeholder: "Your password";
+        password: true;
+        text <=> AppState.confirm-input;
+        accepted => {
+            AppState.confirm();
+        }
+    }
+    if AppState.settings-error != "": Text {
+        text: AppState.settings-error;
+        color: Palette.danger;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        ActionButton {
+            text: "Cancel";
+            kind: "ghost";
+            clicked => {
+                root.close();
+            }
+        }
+        ActionButton {
+            text: AppState.confirm-label;
+            kind: "danger";
+            enabled: !AppState.confirm-needs-password || AppState.confirm-input != "";
+            clicked => {
+                AppState.confirm();
+            }
+        }
+    }
+}
+
+export component ProfileCard inherits Modal {
+    title: "";
+    card-width: 380px;
+    HorizontalLayout {
+        spacing: 14px;
+        Avatar {
+            size: 64px;
+            initials: AppState.profile.initials;
+            tone: AppState.profile.tone;
+            presence: AppState.profile.online ? "online" : "offline";
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            Text {
+                text: AppState.profile.name;
+                color: Palette.text;
+                font-size: Type.title;
+                font-weight: 800;
+                overflow: elide;
+            }
+            Text {
+                text: (AppState.profile.role != "" ? AppState.profile.role : "Member") + (AppState.profile.status == "removed" ? " · removed" : AppState.profile.status == "banned" ? " · banned" : "") + " · joined " + AppState.profile.joined;
+                color: Palette.muted;
+                font-size: Type.small;
+                wrap: word-wrap;
+            }
+        }
+    }
+    if !AppState.profile.is-me && AppState.profile.status == "": ActionButton {
+        text: "Send a message";
+        kind: "primary";
+        has-icon: true;
+        icon: Icons.message;
+        clicked => {
+            AppState.message-member(AppState.profile.id);
+        }
+    }
+    if AppState.profile.manageable && AppState.profile.status == "": VerticalLayout {
+        spacing: 10px;
+        Divider { }
+        SectionLabel {
+            text: "ROLE";
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            for role in ["Member", "Moderator", "Admin"]: Segment {
+                text: role;
+                selected: AppState.profile.role == role || (role == "Member" && AppState.profile.role == "");
+                clicked => {
+                    AppState.set-role(AppState.profile.id, role);
+                }
+            }
+        }
+        Text {
+            text: "Moderators can delete messages and remove members. Admins can also manage channels, invites, and settings.";
+            color: Palette.faint;
+            font-size: Type.small;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton {
+                text: "Remove";
+                small: true;
+                has-icon: true;
+                icon: Icons.user-minus;
+                clicked => {
+                    AppState.remove-member(AppState.profile.id, false);
+                }
+            }
+            ActionButton {
+                text: "Ban";
+                small: true;
+                kind: "danger";
+                has-icon: true;
+                icon: Icons.ban;
+                clicked => {
+                    AppState.remove-member(AppState.profile.id, true);
+                }
+            }
+        }
+    }
+    if AppState.can-moderate && AppState.profile.status == "banned": ActionButton {
+        text: "Lift the ban";
+        clicked => {
+            AppState.unban(AppState.profile.id);
+        }
+    }
+}
+
+component ChoiceRow inherits Rectangle {
+    in property <ChoiceItem> item;
+    height: 44px;
+    border-radius: 8px;
+    background: touch.has-hover ? Palette.hover : transparent;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 10px;
+        Avatar {
+            y: (parent.height - self.height) / 2;
+            size: 30px;
+            initials: root.item.initials;
+            tone: root.item.tone;
+        }
+        Text {
+            text: root.item.label;
+            color: Palette.text;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 20px;
+            height: 20px;
+            border-radius: 5px;
+            background: root.item.selected ? Palette.accent : transparent;
+            border-width: root.item.selected ? 0 : 2px;
+            border-color: Palette.faint;
+            if root.item.selected: Icon {
+                source: Icons.check;
+                size: 14px;
+                tint: Palette.accent-text;
+            }
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            AppState.toggle-choice(root.item.id);
+        }
+    }
+    accessible-role: checkbox;
+    accessible-checked: root.item.selected;
+    accessible-label: root.item.label;
+}
+
+export component NewDirectDialog inherits Modal {
+    title: "Start a conversation";
+    card-width: 420px;
+    card-height: 560px;
+    Text {
+        text: "Pick one person for a private chat, or up to nine for a group. Only the people in it can read it.";
+        color: Palette.muted;
+        wrap: word-wrap;
+    }
+    ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            alignment: start;
+            for person in AppState.people-choices: ChoiceRow {
+                item: person;
+            }
+        }
+    }
+    HorizontalLayout {
+        alignment: end;
+        ActionButton {
+            text: "Start";
+            kind: "primary";
+            clicked => {
+                AppState.start-direct();
+            }
+        }
+    }
+}
+
+component ResultRow inherits Rectangle {
+    in property <SearchItem> item;
+    height: content.preferred-height + 16px;
+    border-radius: 8px;
+    background: touch.has-hover ? Palette.hover : Palette.raised.with-alpha(0.5);
+    content := HorizontalLayout {
+        y: 8px;
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        Avatar {
+            size: 28px;
+            initials: root.item.initials;
+            tone: root.item.tone;
+        }
+        VerticalLayout {
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Text {
+                    text: root.item.author;
+                    color: Palette.text;
+                    font-weight: 700;
+                    font-size: Type.small + 1px;
+                }
+                Text {
+                    text: root.item.place + " · " + root.item.time;
+                    color: Palette.faint;
+                    font-size: Type.small;
+                    overflow: elide;
+                }
+            }
+            Text {
+                text: root.item.body;
+                color: Palette.muted;
+                wrap: word-wrap;
+                max-height: 60px;
+                overflow: elide;
+            }
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            AppState.open-result(root.item.channel-id, root.item.id);
+        }
+    }
+}
+
+export component SearchPanel inherits Rectangle {
+    callback close();
+    background: Palette.panel;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 6px;
+            query := Field {
+                placeholder: "Search messages";
+                has-icon: true;
+                icon: Icons.search;
+                text <=> AppState.search-query;
+                accepted => {
+                    AppState.search(self.text);
+                }
+            }
+            IconButton {
+                y: 4px;
+                icon: Icons.close;
+                tooltip: "Close search";
+                clicked => {
+                    root.close();
+                }
+            }
+        }
+        Text {
+            text: AppState.searching ? "Searching…" : AppState.search-status;
+            color: Palette.faint;
+            font-size: Type.small;
+            wrap: word-wrap;
+        }
+        ListView {
+            vertical-stretch: 1;
+            for result in AppState.search-results: VerticalLayout {
+                padding-bottom: 6px;
+                ResultRow {
+                    item: result;
+                }
+            }
+        }
+    }
+    init => {
+        query.focus-input();
+    }
+}
+
+export component ChannelEditor inherits Modal {
+    title: AppState.channel-editor-new ? "Create a channel" : "Channel settings";
+    card-width: 460px;
+    SectionLabel {
+        text: "NAME";
+    }
+    name := Field {
+        placeholder: "game-night";
+        has-icon: true;
+        icon: Icons.hash;
+        text <=> AppState.channel-edit-name;
+        accepted => {
+            AppState.save-channel();
+        }
+    }
+    SectionLabel {
+        text: "TOPIC";
+    }
+    Field {
+        placeholder: "What it's for (optional)";
+        text <=> AppState.channel-edit-topic;
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Text {
+                text: "Announcements only";
+                color: Palette.text;
+                font-weight: 600;
+            }
+            Text {
+                text: "Only moderators and admins can post; everyone can read and react.";
+                color: Palette.muted;
+                font-size: Type.small;
+                wrap: word-wrap;
+            }
+        }
+        Toggle {
+            y: 4px;
+            checked <=> AppState.channel-edit-announce;
+        }
+    }
+    SectionLabel {
+        text: "SLOW MODE";
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        for seconds in [0, 10, 30, 60, 300, 3600]: Segment {
+            text: seconds == 0 ? "Off" : seconds < 60 ? seconds + "s" : seconds < 3600 ? (seconds / 60) + "m" : "1h";
+            selected: AppState.channel-edit-slow == seconds;
+            clicked => {
+                AppState.channel-edit-slow = seconds;
+            }
+        }
+    }
+    Text {
+        text: "With slow mode on, members wait between messages. Moderators are exempt.";
+        color: Palette.faint;
+        font-size: Type.small;
+        wrap: word-wrap;
+    }
+    if AppState.settings-error != "": Text {
+        text: AppState.settings-error;
+        color: Palette.danger;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        if !AppState.channel-editor-new: ActionButton {
+            text: "Delete channel";
+            kind: "ghost";
+            has-icon: true;
+            icon: Icons.trash;
+            clicked => {
+                AppState.delete-channel();
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+        ActionButton {
+            text: AppState.channel-editor-new ? "Create" : "Save";
+            kind: "primary";
+            enabled: AppState.channel-edit-name != "";
+            clicked => {
+                AppState.save-channel();
+            }
+        }
+    }
+    init => {
+        name.focus-input();
+    }
+}
+
+component MenuEntry inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> danger;
+    callback clicked;
+    height: 38px;
+    border-radius: 6px;
+    background: touch.has-hover ? (root.danger ? Palette.danger-soft : Palette.accent-soft) : transparent;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        Text {
+            text: root.text;
+            color: root.danger ? Palette.danger : touch.has-hover ? Palette.text : Palette.muted;
+            font-weight: 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Icon {
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            size: 16px;
+            tint: root.danger ? Palette.danger : Palette.muted;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+    accessible-role: button;
+    accessible-label: root.text;
+}
+
+export component ServerMenu inherits Popover {
+    card-width: 232px;
+    card-height: menu.preferred-height + 12px;
+    menu := VerticalLayout {
+        padding: 6px;
+        if AppState.can-invite: MenuEntry {
+            text: "Invite friends";
+            icon: Icons.user-plus;
+            clicked => {
+                AppState.open-invite();
+            }
+        }
+        if AppState.can-manage-server || AppState.can-moderate: MenuEntry {
+            text: "Server settings";
+            icon: Icons.settings;
+            clicked => {
+                AppState.open-server-settings();
+            }
+        }
+        if AppState.can-manage-channels: MenuEntry {
+            text: "Create a channel";
+            icon: Icons.plus;
+            clicked => {
+                AppState.new-channel();
+            }
+        }
+        MenuEntry {
+            text: AppState.channel-muted ? "Unmute this channel" : "Mute this channel";
+            icon: AppState.channel-muted ? Icons.bell : Icons.bell-off;
+            clicked => {
+                AppState.toggle-mute();
+                AppState.overlay = "";
+            }
+        }
+        Divider { }
+        MenuEntry {
+            text: "Remove from this app";
+            icon: Icons.log-out;
+            danger: true;
+            clicked => {
+                AppState.forget-server();
+            }
+        }
+    }
+}

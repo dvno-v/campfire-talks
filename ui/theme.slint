@@ -1,19 +1,124 @@
-// Colours and controls shared by the chat app and the server manager.
+// The Campfire design system, shared by the chat app and Campfire Host:
+// colours, type, icons, and the controls built from them.
+
+import "fonts/Inter-Regular.ttf";
+import "fonts/Inter-Italic.ttf";
+import "fonts/Inter-Medium.ttf";
+import "fonts/Inter-SemiBold.ttf";
+import "fonts/Inter-Bold.ttf";
 
 export global Palette {
-    out property <color> bg: #15110e;
-    out property <color> panel: #1c1713;
-    out property <color> rail: #100d0a;
-    out property <color> raised: #2a231d;
-    out property <color> hover: #231d18;
-    out property <color> border: #30271f;
-    out property <color> text: #efe6dc;
-    out property <color> muted: #a3968a;
-    out property <color> faint: #6f655b;
+    // Surfaces, darkest to lightest.
+    out property <color> rail: #120e0b;
+    out property <color> bg: #17120f;
+    out property <color> panel: #1e1814;
+    out property <color> hover: #251e19;
+    out property <color> raised: #2b231d;
+    out property <color> active: #352b23;
+    out property <color> border: #3a2f26;
+    // Text.
+    out property <color> text: #f3eae0;
+    out property <color> muted: #b5a798;
+    out property <color> faint: #7f7368;
+    // Accents.
     out property <color> accent: #f08a3c;
-    out property <color> accent-text: #1a120b;
+    out property <color> accent-hover: #f59b55;
+    out property <color> accent-text: #1c130b;
+    out property <color> accent-soft: #f08a3c26;
     out property <color> danger: #e5675a;
+    out property <color> danger-soft: #e5675a22;
     out property <color> online: #7cc47f;
+    out property <color> warning: #e8b04a;
+    out property <color> link: #8ab8f0;
+    out property <color> mention: #f08a3c1c;
+    out property <color> scrim: #000000a8;
+}
+
+export global Type {
+    out property <string> family: "Inter";
+    out property <length> small: 12px;
+    out property <length> body: 14px;
+    out property <length> large: 16px;
+    out property <length> title: 20px;
+    out property <length> hero: 28px;
+}
+
+// Platform-specific name of the colour emoji font, set by the app at start.
+export global Emoji {
+    in-out property <string> family: "Noto Color Emoji";
+}
+
+export global Icons {
+    out property <image> arrow-down: @image-url("icons/arrow-down.svg");
+    out property <image> arrow-left: @image-url("icons/arrow-left.svg");
+    out property <image> at-sign: @image-url("icons/at-sign.svg");
+    out property <image> ban: @image-url("icons/ban.svg");
+    out property <image> bell: @image-url("icons/bell.svg");
+    out property <image> bell-off: @image-url("icons/bell-off.svg");
+    out property <image> check: @image-url("icons/check.svg");
+    out property <image> chevron-down: @image-url("icons/chevron-down.svg");
+    out property <image> chevron-left: @image-url("icons/chevron-left.svg");
+    out property <image> chevron-right: @image-url("icons/chevron-right.svg");
+    out property <image> alert: @image-url("icons/circle-alert.svg");
+    out property <image> clock: @image-url("icons/clock.svg");
+    out property <image> copy: @image-url("icons/copy.svg");
+    out property <image> crown: @image-url("icons/crown.svg");
+    out property <image> download: @image-url("icons/download.svg");
+    out property <image> more: @image-url("icons/ellipsis.svg");
+    out property <image> external-link: @image-url("icons/external-link.svg");
+    out property <image> eye: @image-url("icons/eye.svg");
+    out property <image> eye-off: @image-url("icons/eye-off.svg");
+    out property <image> flame: @image-url("icons/flame.svg");
+    out property <image> folder-open: @image-url("icons/folder-open.svg");
+    out property <image> hard-drive: @image-url("icons/hard-drive.svg");
+    out property <image> hash: @image-url("icons/hash.svg");
+    out property <image> headphones: @image-url("icons/headphones.svg");
+    out property <image> headphones-off: @image-url("icons/headphone-off.svg");
+    out property <image> hourglass: @image-url("icons/hourglass.svg");
+    out property <image> image: @image-url("icons/image.svg");
+    out property <image> info: @image-url("icons/info.svg");
+    out property <image> key: @image-url("icons/key-round.svg");
+    out property <image> link: @image-url("icons/link.svg");
+    out property <image> lock: @image-url("icons/lock.svg");
+    out property <image> log-in: @image-url("icons/log-in.svg");
+    out property <image> log-out: @image-url("icons/log-out.svg");
+    out property <image> menu: @image-url("icons/menu.svg");
+    out property <image> message: @image-url("icons/message-circle.svg");
+    out property <image> messages: @image-url("icons/messages-square.svg");
+    out property <image> mic: @image-url("icons/mic.svg");
+    out property <image> mic-off: @image-url("icons/mic-off.svg");
+    out property <image> devices: @image-url("icons/monitor-smartphone.svg");
+    out property <image> screen-share: @image-url("icons/monitor-up.svg");
+    out property <image> paperclip: @image-url("icons/paperclip.svg");
+    out property <image> pause: @image-url("icons/pause.svg");
+    out property <image> pencil: @image-url("icons/pencil.svg");
+    out property <image> phone: @image-url("icons/phone.svg");
+    out property <image> phone-off: @image-url("icons/phone-off.svg");
+    out property <image> play: @image-url("icons/play.svg");
+    out property <image> plus: @image-url("icons/plus.svg");
+    out property <image> power: @image-url("icons/power.svg");
+    out property <image> qr-code: @image-url("icons/qr-code.svg");
+    out property <image> refresh: @image-url("icons/refresh-cw.svg");
+    out property <image> reply: @image-url("icons/reply.svg");
+    out property <image> save: @image-url("icons/save.svg");
+    out property <image> search: @image-url("icons/search.svg");
+    out property <image> send: @image-url("icons/send-horizontal.svg");
+    out property <image> server: @image-url("icons/server.svg");
+    out property <image> settings: @image-url("icons/settings.svg");
+    out property <image> shield: @image-url("icons/shield.svg");
+    out property <image> shield-check: @image-url("icons/shield-check.svg");
+    out property <image> smile: @image-url("icons/smile.svg");
+    out property <image> compose: @image-url("icons/square-pen.svg");
+    out property <image> sticker: @image-url("icons/sticker.svg");
+    out property <image> trash: @image-url("icons/trash-2.svg");
+    out property <image> upload: @image-url("icons/upload.svg");
+    out property <image> user-minus: @image-url("icons/user-minus.svg");
+    out property <image> user-plus: @image-url("icons/user-plus.svg");
+    out property <image> users: @image-url("icons/users.svg");
+    out property <image> volume: @image-url("icons/volume-2.svg");
+    out property <image> wifi: @image-url("icons/wifi.svg");
+    out property <image> wifi-off: @image-url("icons/wifi-off.svg");
+    out property <image> close: @image-url("icons/x.svg");
 }
 
 export component Divider inherits Rectangle {
@@ -21,56 +126,429 @@ export component Divider inherits Rectangle {
     background: Palette.border;
 }
 
-export component ActionButton inherits Rectangle {
-    in property <string> text;
-    in property <bool> primary;
+export component Icon inherits Image {
+    in property <color> tint: Palette.muted;
+    in property <length> size: 18px;
+    width: self.size;
+    height: self.size;
+    colorize: self.tint;
+    image-rendering: smooth;
+}
+
+// A square button showing only an icon, with a tooltip for its meaning.
+export component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> tooltip;
+    in property <length> size: 32px;
+    in property <length> icon-size: 18px;
+    in property <bool> active;
+    in property <bool> danger;
     in property <bool> enabled: true;
     callback clicked;
-    height: 40px;
-    preferred-width: label.preferred-width + 32px;
-    min-width: self.preferred-width;
+    width: self.size;
+    height: self.size;
     border-radius: 8px;
-    background: !root.enabled ? Palette.raised.with-alpha(0.5)
-        : root.primary ? (touch.pressed ? Palette.accent.darker(0.15) : touch.has-hover ? Palette.accent.brighter(0.08) : Palette.accent)
-        : (touch.pressed ? Palette.hover : touch.has-hover ? Palette.raised.brighter(0.15) : Palette.raised);
+    background: !root.enabled ? transparent
+        : root.active ? Palette.accent-soft
+        : touch.pressed ? Palette.active
+        : touch.has-hover ? Palette.raised : transparent;
     accessible-role: button;
-    accessible-label: root.text;
+    accessible-label: root.tooltip;
     accessible-enabled: root.enabled;
-    label := Text {
-        text: root.text;
-        color: !root.enabled ? Palette.faint : root.primary ? Palette.accent-text : Palette.text;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    animate background { duration: 100ms; }
+    Icon {
+        source: root.icon;
+        size: root.icon-size;
+        tint: !root.enabled ? Palette.faint
+            : root.active ? Palette.accent
+            : root.danger && touch.has-hover ? Palette.danger
+            : touch.has-hover ? Palette.text : Palette.muted;
     }
     touch := TouchArea {
         enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+    if root.tooltip != "" && root.enabled: Tooltip {
+        text: @markdown("\{root.tooltip}");
+    }
+}
+
+// kind: "primary", "secondary", "danger", or "ghost".
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <string> kind: "secondary";
+    // Older name for kind: "primary".
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    in property <bool> small;
+    callback clicked;
+    property <string> style: root.primary ? "primary" : root.kind;
+    height: root.small ? 32px : 40px;
+    min-width: row.preferred-width + (root.small ? 20px : 32px);
+    preferred-width: self.min-width;
+    border-radius: 8px;
+    background: !root.enabled ? Palette.raised.with-alpha(0.5)
+        : root.style == "primary" ? (touch.pressed ? Palette.accent.darker(0.12) : touch.has-hover ? Palette.accent-hover : Palette.accent)
+        : root.style == "danger" ? (touch.pressed ? Palette.danger.darker(0.12) : touch.has-hover ? Palette.danger.brighter(0.08) : Palette.danger)
+        : root.style == "ghost" ? (touch.pressed ? Palette.active : touch.has-hover ? Palette.raised : transparent)
+        : (touch.pressed ? Palette.hover : touch.has-hover ? Palette.active : Palette.raised);
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    animate background { duration: 100ms; }
+    property <color> ink: !root.enabled ? Palette.faint
+        : root.style == "primary" ? Palette.accent-text
+        : root.style == "danger" ? #ffffff : Palette.text;
+    row := HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        if root.has-icon: Icon {
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            size: 16px;
+            tint: root.ink;
+        }
+        Text {
+            text: root.text;
+            color: root.ink;
+            font-size: root.small ? Type.small + 1px : Type.body;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
         clicked => {
             root.clicked();
         }
     }
 }
 
-export component IconButton inherits Rectangle {
-    in property <string> icon;
-    in property <string> tooltip;
+// A one-line text field.
+export component Field inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> password;
+    in property <bool> enabled: true;
+    in property <bool> read-only;
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <bool> invalid;
+    out property <bool> has-focus: input.has-focus;
+    callback accepted();
+    callback edited(string);
+    height: 40px;
+    // Long text scrolls inside the field instead of widening it.
+    min-width: 80px;
+    preferred-width: 240px;
+    horizontal-stretch: 1;
+    border-radius: 8px;
+    background: root.enabled ? Palette.rail : Palette.rail.with-alpha(0.5);
+    border-width: 1px;
+    border-color: root.invalid ? Palette.danger : input.has-focus ? Palette.accent : Palette.border;
+    animate border-color { duration: 120ms; }
+    public function focus-input() {
+        input.focus();
+    }
+    public function select-all() {
+        input.select-all();
+    }
+    public function copy() {
+        input.copy();
+    }
+    public function clear() {
+        root.text = "";
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        if root.has-icon: Icon {
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            size: 16px;
+            tint: Palette.faint;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+            if root.text == "": Text {
+                width: 100%;
+                text: root.placeholder;
+                color: Palette.faint;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            input := TextInput {
+                width: 100%;
+                text <=> root.text;
+                enabled: root.enabled;
+                read-only: root.read-only;
+                color: Palette.text;
+                vertical-alignment: center;
+                single-line: true;
+                input-type: root.password ? InputType.password : InputType.text;
+                selection-background-color: Palette.accent.with-alpha(0.35);
+                selection-foreground-color: Palette.text;
+                accepted => {
+                    root.accepted();
+                }
+                edited => {
+                    root.edited(self.text);
+                }
+            }
+        }
+    }
+}
+
+// Coloured initials standing in for a profile picture.
+export component Avatar inherits Rectangle {
+    in property <string> initials;
+    in property <color> tone: Palette.accent;
+    in property <length> size: 40px;
+    // "", "online", or "offline": draws a presence dot.
+    in property <string> presence;
+    width: self.size;
+    height: self.size;
+    Rectangle {
+        border-radius: self.width / 2;
+        background: root.tone;
+        Text {
+            text: root.initials;
+            color: #ffffffee;
+            font-size: root.size * 0.38;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    if root.presence != "": Rectangle {
+        x: root.size - self.width + 2px;
+        y: root.size - self.height + 2px;
+        width: max(10px, root.size * 0.32);
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Palette.panel;
+        Rectangle {
+            width: parent.width - 5px;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: root.presence == "online" ? Palette.online : Palette.panel;
+            border-width: root.presence == "online" ? 0 : 2px;
+            border-color: Palette.faint;
+        }
+    }
+}
+
+// A pill with a number: accent for mentions, muted otherwise.
+export component Badge inherits Rectangle {
+    in property <int> count;
+    in property <bool> strong: true;
+    height: 18px;
+    width: max(18px, label.preferred-width + 10px);
+    border-radius: 9px;
+    background: root.strong ? Palette.danger : Palette.active;
+    label := Text {
+        text: root.count > 99 ? "99+" : root.count;
+        color: #ffffff;
+        font-size: 11px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component Toggle inherits Rectangle {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.checked ? Palette.accent : Palette.active;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: checkbox;
+    accessible-checked: root.checked;
+    animate background { duration: 120ms; }
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        y: 3px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: #ffffff;
+        animate x { duration: 120ms; easing: ease-out; }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+// A small uppercase heading above a group of items.
+export component SectionLabel inherits Text {
+    color: Palette.faint;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    vertical-alignment: center;
+}
+
+// One choice in a row of segmented options.
+export component Segment inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
     callback clicked;
-    width: 32px;
     height: 32px;
+    min-width: label.preferred-width + 24px;
     border-radius: 6px;
-    background: touch.has-hover ? Palette.raised : transparent;
+    background: root.selected ? Palette.active : touch.has-hover ? Palette.hover : transparent;
     accessible-role: button;
-    accessible-label: root.tooltip;
-    Text {
-        text: root.icon;
-        color: touch.has-hover ? Palette.text : Palette.muted;
-        font-size: 17px;
+    accessible-label: root.text;
+    label := Text {
+        text: root.text;
+        color: root.selected ? Palette.text : Palette.muted;
+        font-weight: root.selected ? 600 : 500;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
     touch := TouchArea {
+        mouse-cursor: pointer;
         clicked => {
             root.clicked();
+        }
+    }
+}
+
+// The frame of a dialog: a dimmed backdrop and a centred card. Put the
+// content inside as children.
+export component Modal inherits Rectangle {
+    in property <string> title;
+    in property <length> card-width: 460px;
+    in property <length> card-height: 0px;
+    in property <bool> dismissable: true;
+    callback close();
+    background: Palette.scrim;
+    TouchArea {
+        clicked => {
+            if root.dismissable {
+                root.close();
+            }
+        }
+    }
+    card := Rectangle {
+        width: min(root.card-width, root.width - 24px);
+        height: root.card-height > 0 ? min(root.card-height, root.height - 24px) : min(content.preferred-height, root.height - 24px);
+        border-radius: 14px;
+        background: Palette.panel;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000080;
+        // Swallow clicks so they don't close the dialog.
+        TouchArea { }
+        content := VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.title;
+                    color: Palette.text;
+                    font-size: Type.title - 2px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
+                if root.dismissable: IconButton {
+                    icon: Icons.close;
+                    tooltip: "Close";
+                    clicked => {
+                        root.close();
+                    }
+                }
+            }
+            @children
+        }
+    }
+}
+
+// A row of text and an optional detail line, used in settings lists.
+export component ListRow inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <bool> clickable;
+    callback clicked;
+    min-height: 52px;
+    border-radius: 8px;
+    background: root.clickable && touch.has-hover ? Palette.hover : transparent;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 12px;
+        if root.has-icon: Icon {
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            size: 20px;
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                color: Palette.text;
+                font-weight: 500;
+                overflow: elide;
+            }
+            if root.detail != "": Text {
+                text: root.detail;
+                color: Palette.muted;
+                font-size: Type.small;
+                wrap: word-wrap;
+            }
+        }
+        @children
+    }
+    touch := TouchArea {
+        enabled: root.clickable;
+        mouse-cursor: root.clickable ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A turning arrow for work in progress.
+export component Spinner inherits Rectangle {
+    in property <length> size: 20px;
+    width: self.size;
+    height: self.size;
+    property <angle> turn: 0deg;
+    Icon {
+        source: Icons.refresh;
+        size: root.size;
+        tint: Palette.muted;
+        transform-rotation: root.turn;
+    }
+    Timer {
+        interval: 16ms;
+        running: true;
+        triggered => {
+            root.turn = mod(root.turn + 6deg, 360deg);
         }
     }
 }

@@ -1,0 +1,646 @@
+import { ScrollView } from "std-widgets.slint";
+import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Field, Divider, SectionLabel, Segment, ListRow } from "theme.slint";
+import { AppState, SessionItem, InviteItem, MemberItem } from "state.slint";
+
+component NavEntry inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> selected;
+    callback clicked;
+    height: 38px;
+    border-radius: 6px;
+    background: root.selected ? Palette.active : touch.has-hover ? Palette.hover : transparent;
+    HorizontalLayout {
+        padding-left: 10px;
+        spacing: 10px;
+        Icon {
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            size: 16px;
+            tint: root.selected ? Palette.text : Palette.muted;
+        }
+        Text {
+            text: root.text;
+            color: root.selected ? Palette.text : Palette.muted;
+            font-weight: root.selected ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+    accessible-role: button;
+    accessible-label: root.text;
+}
+
+component PageTitle inherits Text {
+    color: Palette.text;
+    font-size: Type.title;
+    font-weight: 800;
+}
+
+component Explainer inherits Text {
+    color: Palette.muted;
+    wrap: word-wrap;
+}
+
+export component AccountSettings inherits Rectangle {
+    in property <bool> narrow;
+    callback close();
+    background: Palette.bg;
+    TouchArea { }
+    HorizontalLayout {
+        if !root.narrow: Rectangle {
+            width: 240px;
+            background: Palette.panel;
+            VerticalLayout {
+                padding: 16px;
+                padding-top: 24px;
+                spacing: 2px;
+                alignment: start;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    SectionLabel {
+                        height: 28px;
+                        text: "SETTINGS";
+                    }
+                }
+                NavEntry {
+                    text: "My account";
+                    icon: Icons.key;
+                    selected: AppState.settings-page == "account";
+                    clicked => {
+                        AppState.show-settings-page("account");
+                    }
+                }
+                NavEntry {
+                    text: "Devices";
+                    icon: Icons.devices;
+                    selected: AppState.settings-page == "devices";
+                    clicked => {
+                        AppState.show-settings-page("devices");
+                    }
+                }
+                NavEntry {
+                    text: "Notifications";
+                    icon: Icons.bell;
+                    selected: AppState.settings-page == "notifications";
+                    clicked => {
+                        AppState.show-settings-page("notifications");
+                    }
+                }
+                NavEntry {
+                    text: "Privacy and data";
+                    icon: Icons.shield-check;
+                    selected: AppState.settings-page == "privacy";
+                    clicked => {
+                        AppState.show-settings-page("privacy");
+                    }
+                }
+                NavEntry {
+                    text: "About";
+                    icon: Icons.info;
+                    selected: AppState.settings-page == "about";
+                    clicked => {
+                        AppState.show-settings-page("about");
+                    }
+                }
+                Rectangle {
+                    height: 12px;
+                }
+                Divider { }
+                Rectangle {
+                    height: 8px;
+                }
+                NavEntry {
+                    text: "Log out";
+                    icon: Icons.log-out;
+                    clicked => {
+                        AppState.log-out();
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                height: 56px;
+                padding-left: 16px;
+                padding-right: 12px;
+                spacing: 4px;
+                if root.narrow: HorizontalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    for page in [
+                        { id: "account", label: "Account" },
+                        { id: "devices", label: "Devices" },
+                        { id: "notifications", label: "Alerts" },
+                        { id: "privacy", label: "Data" },
+                    ]: Segment {
+                        y: 12px;
+                        text: page.label;
+                        selected: AppState.settings-page == page.id;
+                        clicked => {
+                            AppState.show-settings-page(page.id);
+                        }
+                    }
+                }
+                if !root.narrow: Rectangle {
+                    horizontal-stretch: 1;
+                }
+                IconButton {
+                    y: 12px;
+                    icon: Icons.close;
+                    tooltip: "Close settings";
+                    clicked => {
+                        root.close();
+                    }
+                }
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                HorizontalLayout {
+                    alignment: start;
+                    padding-left: root.narrow ? 16px : 40px;
+                    padding-right: 16px;
+                    VerticalLayout {
+                        width: min(560px, root.width - (root.narrow ? 32px : 320px));
+                        spacing: 14px;
+                        padding-bottom: 32px;
+                        alignment: start;
+
+                        if AppState.settings-page == "account": VerticalLayout {
+                            spacing: 14px;
+                            PageTitle {
+                                text: "My account";
+                            }
+                            HorizontalLayout {
+                                spacing: 14px;
+                                Avatar {
+                                    size: 56px;
+                                    initials: AppState.me-initials;
+                                    tone: AppState.me-tone;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: AppState.me;
+                                        color: Palette.text;
+                                        font-size: Type.large;
+                                        font-weight: 700;
+                                    }
+                                    Text {
+                                        text: (AppState.me-role != "" ? AppState.me-role : "Member") + " on " + AppState.server-name;
+                                        color: Palette.muted;
+                                    }
+                                }
+                            }
+                            Divider { }
+                            Text {
+                                text: "Change password";
+                                color: Palette.text;
+                                font-weight: 700;
+                            }
+                            Explainer {
+                                text: "Your account belongs to this server only. Changing the password logs out your other devices.";
+                            }
+                            Field {
+                                placeholder: "Current password";
+                                password: true;
+                                text <=> AppState.password-current;
+                            }
+                            Field {
+                                placeholder: "New password (at least 12 characters)";
+                                password: true;
+                                text <=> AppState.password-new;
+                                accepted => {
+                                    AppState.change-password();
+                                }
+                            }
+                            if AppState.settings-error != "": Text {
+                                text: AppState.settings-error;
+                                color: Palette.danger;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                ActionButton {
+                                    text: "Change password";
+                                    kind: "primary";
+                                    enabled: AppState.password-current != "" && AppState.password-new != "";
+                                    clicked => {
+                                        AppState.change-password();
+                                    }
+                                }
+                            }
+                        }
+
+                        if AppState.settings-page == "devices": VerticalLayout {
+                            spacing: 14px;
+                            PageTitle {
+                                text: "Devices";
+                            }
+                            Explainer {
+                                text: "Where you're logged in to " + AppState.server-name + ". Log out any device you don't recognise or no longer use.";
+                            }
+                            for session in AppState.sessions: ListRow {
+                                title: session.label + (session.current ? " · this device" : "");
+                                detail: session.detail;
+                                has-icon: true;
+                                icon: Icons.devices;
+                                if !session.current: ActionButton {
+                                    y: (parent.height - self.height) / 2;
+                                    text: "Log out";
+                                    small: true;
+                                    clicked => {
+                                        AppState.revoke-session(session.id);
+                                    }
+                                }
+                            }
+                        }
+
+                        if AppState.settings-page == "notifications": VerticalLayout {
+                            spacing: 14px;
+                            PageTitle {
+                                text: "Notifications";
+                            }
+                            Explainer {
+                                text: "When Campfire tells you about new messages on " + AppState.server-name + ". You can also mute a single channel from the server menu.";
+                            }
+                            for mode in [
+                                { id: "all", label: "Every message", detail: "In channels you haven't muted." },
+                                { id: "mentions", label: "Only when someone mentions me", detail: "When a message says @" + AppState.me + " or @everyone, and direct messages." },
+                                { id: "nothing", label: "Nothing", detail: "Unread counts still show; nothing pops up." },
+                            ]: ListRow {
+                                title: mode.label;
+                                detail: mode.detail;
+                                clickable: true;
+                                clicked => {
+                                    AppState.set-default-notify(mode.id);
+                                }
+                                Rectangle {
+                                    y: (parent.height - self.height) / 2;
+                                    width: 20px;
+                                    height: 20px;
+                                    border-radius: 10px;
+                                    border-width: 2px;
+                                    border-color: AppState.default-notify == mode.id ? Palette.accent : Palette.faint;
+                                    Rectangle {
+                                        width: 10px;
+                                        height: 10px;
+                                        border-radius: 5px;
+                                        background: AppState.default-notify == mode.id ? Palette.accent : transparent;
+                                    }
+                                }
+                            }
+                        }
+
+                        if AppState.settings-page == "privacy": VerticalLayout {
+                            spacing: 14px;
+                            PageTitle {
+                                text: "Privacy and data";
+                            }
+                            Explainer {
+                                text: "Everything you post lives on " + AppState.server-name + "'s server, run by its owner. Nobody else, including Campfire's makers, receives a copy.";
+                            }
+                            ListRow {
+                                title: "Download my data";
+                                detail: "A file with your account, messages, reactions, and the list of images you shared.";
+                                has-icon: true;
+                                icon: Icons.download;
+                                ActionButton {
+                                    y: (parent.height - self.height) / 2;
+                                    text: "Download";
+                                    small: true;
+                                    clicked => {
+                                        AppState.export-account();
+                                    }
+                                }
+                            }
+                            ListRow {
+                                title: "Delete my account";
+                                detail: "Erases your account on this server with every message, reaction, and image you posted. This can't be undone.";
+                                has-icon: true;
+                                icon: Icons.trash;
+                                ActionButton {
+                                    y: (parent.height - self.height) / 2;
+                                    text: "Delete";
+                                    small: true;
+                                    kind: "danger";
+                                    clicked => {
+                                        AppState.delete-account();
+                                    }
+                                }
+                            }
+                            if root.narrow: ActionButton {
+                                text: "Log out";
+                                has-icon: true;
+                                icon: Icons.log-out;
+                                clicked => {
+                                    AppState.log-out();
+                                }
+                            }
+                        }
+
+                        if AppState.settings-page == "about": VerticalLayout {
+                            spacing: 14px;
+                            PageTitle {
+                                text: "About Campfire";
+                            }
+                            Explainer {
+                                text: "Campfire " + AppState.app-version + ". A chat app for friends, on a server one of you runs. No ads, no tracking, no third parties.";
+                            }
+                            Explainer {
+                                text: "This app keeps your saved servers in " + AppState.data-folder;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component ServerSettings inherits Rectangle {
+    in property <bool> narrow;
+    callback close();
+    background: Palette.bg;
+    TouchArea { }
+    HorizontalLayout {
+        if !root.narrow: Rectangle {
+            width: 240px;
+            background: Palette.panel;
+            VerticalLayout {
+                padding: 16px;
+                padding-top: 24px;
+                spacing: 2px;
+                alignment: start;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    SectionLabel {
+                        height: 28px;
+                        text: AppState.server-name;
+                        overflow: elide;
+                    }
+                }
+                if AppState.can-manage-server: NavEntry {
+                    text: "Overview";
+                    icon: Icons.server;
+                    selected: AppState.server-page == "overview";
+                    clicked => {
+                        AppState.show-server-page("overview");
+                    }
+                }
+                if AppState.can-invite: NavEntry {
+                    text: "Invites";
+                    icon: Icons.link;
+                    selected: AppState.server-page == "invites";
+                    clicked => {
+                        AppState.show-server-page("invites");
+                    }
+                }
+                NavEntry {
+                    text: "Members";
+                    icon: Icons.users;
+                    selected: AppState.server-page == "members";
+                    clicked => {
+                        AppState.show-server-page("members");
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                height: 56px;
+                padding-left: 16px;
+                padding-right: 12px;
+                spacing: 2px;
+                if root.narrow: HorizontalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    if AppState.can-manage-server: Segment {
+                        y: 12px;
+                        text: "Overview";
+                        selected: AppState.server-page == "overview";
+                        clicked => {
+                            AppState.show-server-page("overview");
+                        }
+                    }
+                    if AppState.can-invite: Segment {
+                        y: 12px;
+                        text: "Invites";
+                        selected: AppState.server-page == "invites";
+                        clicked => {
+                            AppState.show-server-page("invites");
+                        }
+                    }
+                    Segment {
+                        y: 12px;
+                        text: "Members";
+                        selected: AppState.server-page == "members";
+                        clicked => {
+                            AppState.show-server-page("members");
+                        }
+                    }
+                }
+                if !root.narrow: Rectangle {
+                    horizontal-stretch: 1;
+                }
+                IconButton {
+                    y: 12px;
+                    icon: Icons.close;
+                    tooltip: "Close settings";
+                    clicked => {
+                        root.close();
+                    }
+                }
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                HorizontalLayout {
+                    alignment: start;
+                    padding-left: root.narrow ? 16px : 40px;
+                    padding-right: 16px;
+                    VerticalLayout {
+                        width: min(560px, root.width - (root.narrow ? 32px : 320px));
+                        spacing: 14px;
+                        padding-bottom: 32px;
+                        alignment: start;
+
+                        if AppState.server-page == "overview": VerticalLayout {
+                            spacing: 14px;
+                            PageTitle {
+                                text: "Overview";
+                            }
+                            SectionLabel {
+                                text: "SERVER NAME";
+                            }
+                            Field {
+                                text <=> AppState.server-name-edit;
+                            }
+                            SectionLabel {
+                                text: "KEEP MESSAGES FOR";
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                alignment: start;
+                                for choice in [
+                                    { days: "0", label: "Forever" },
+                                    { days: "30", label: "30 days" },
+                                    { days: "90", label: "90 days" },
+                                    { days: "365", label: "1 year" },
+                                ]: Segment {
+                                    text: choice.label;
+                                    selected: AppState.message-retention == choice.days;
+                                    clicked => {
+                                        AppState.message-retention = choice.days;
+                                    }
+                                }
+                            }
+                            SectionLabel {
+                                text: "KEEP IMAGES FOR";
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                alignment: start;
+                                for choice in [
+                                    { days: "0", label: "Forever" },
+                                    { days: "30", label: "30 days" },
+                                    { days: "90", label: "90 days" },
+                                    { days: "365", label: "1 year" },
+                                ]: Segment {
+                                    text: choice.label;
+                                    selected: AppState.media-retention == choice.days;
+                                    clicked => {
+                                        AppState.media-retention = choice.days;
+                                    }
+                                }
+                            }
+                            Explainer {
+                                text: "Older messages and images are deleted for good, from everyone. GIFs saved to the library are kept.";
+                            }
+                            SectionLabel {
+                                text: "IMAGE STORAGE";
+                            }
+                            Rectangle {
+                                height: 8px;
+                                border-radius: 4px;
+                                background: Palette.raised;
+                                Rectangle {
+                                    x: 0;
+                                    width: parent.width * max(0.01, min(1, AppState.storage-fraction));
+                                    border-radius: 4px;
+                                    background: AppState.storage-fraction > 0.9 ? Palette.danger : Palette.accent;
+                                }
+                            }
+                            Text {
+                                text: AppState.storage-used;
+                                color: Palette.muted;
+                                font-size: Type.small;
+                            }
+                            if AppState.settings-error != "": Text {
+                                text: AppState.settings-error;
+                                color: Palette.danger;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                ActionButton {
+                                    text: "Save changes";
+                                    kind: "primary";
+                                    clicked => {
+                                        AppState.save-server();
+                                    }
+                                }
+                            }
+                        }
+
+                        if AppState.server-page == "invites": VerticalLayout {
+                            spacing: 14px;
+                            PageTitle {
+                                text: "Invites";
+                            }
+                            Explainer {
+                                text: "Links that still work. The links themselves can't be shown again; revoke any you no longer trust.";
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                ActionButton {
+                                    text: "New invite link";
+                                    kind: "primary";
+                                    has-icon: true;
+                                    icon: Icons.link;
+                                    clicked => {
+                                        AppState.open-invite();
+                                    }
+                                }
+                            }
+                            if AppState.invites.length == 0: Text {
+                                text: "No invite links are active.";
+                                color: Palette.faint;
+                            }
+                            for invite in AppState.invites: ListRow {
+                                title: invite.title;
+                                detail: invite.detail;
+                                has-icon: true;
+                                icon: Icons.link;
+                                ActionButton {
+                                    y: (parent.height - self.height) / 2;
+                                    text: "Revoke";
+                                    small: true;
+                                    clicked => {
+                                        AppState.revoke-invite(invite.id);
+                                    }
+                                }
+                            }
+                        }
+
+                        if AppState.server-page == "members": VerticalLayout {
+                            spacing: 14px;
+                            PageTitle {
+                                text: "Members";
+                            }
+                            Explainer {
+                                text: "Click someone to change their role or remove them. Removed members can come back with a new invite; banned members can't until you lift the ban.";
+                            }
+                            for member in AppState.members: ListRow {
+                                title: member.name;
+                                detail: (member.role != "" ? member.role : "Member") + " · joined " + member.joined;
+                                clickable: true;
+                                clicked => {
+                                    AppState.open-profile(member.id);
+                                }
+                                Avatar {
+                                    y: (parent.height - self.height) / 2;
+                                    size: 28px;
+                                    initials: member.initials;
+                                    tone: member.tone;
+                                    presence: member.online ? "online" : "offline";
+                                }
+                            }
+                            if AppState.removed-members.length > 0: SectionLabel {
+                                text: "REMOVED AND BANNED";
+                            }
+                            for member in AppState.removed-members: ListRow {
+                                title: member.name;
+                                detail: member.status == "banned" ? "Banned" : "Removed; can rejoin with an invite";
+                                if member.status == "banned" && AppState.can-moderate: ActionButton {
+                                    y: (parent.height - self.height) / 2;
+                                    text: "Lift ban";
+                                    small: true;
+                                    clicked => {
+                                        AppState.unban(member.id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

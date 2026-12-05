@@ -1,17 +1,17 @@
 //! One background task per server: connect, log in, stream events, and
 //! reconnect with backoff when the connection drops. Everything it learns is
-//! posted to the UI thread as an [`Update`].
+//! handed to the UI thread as a [`Job`].
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use campfire_client::proto::{
-    ChannelId, ErrorCode, Event, InviteLink, Message, ServerAddress, Snapshot, close,
-};
+use campfire_client::proto::{ErrorCode, InviteLink, ServerAddress, close};
 use campfire_client::{Client, ClientError, Session};
 
+use crate::controller::{Controller, Job};
+
 pub type ServerKey = u64;
-pub type Poster = Arc<dyn Fn(Update) + Send + Sync>;
+pub type Poster = Arc<dyn Fn(Job) + Send + Sync>;
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -28,110 +28,73 @@ pub enum Auth {
     },
 }
 
-pub enum Update {
-    Status {
-        key: ServerKey,
-        text: String,
-    },
-    /// Logged in with a new session token worth saving.
-    Authed {
-        key: ServerKey,
-        session: Session,
-    },
-    /// The first login of a join or login attempt failed; give up.
-    AuthFailed {
-        key: ServerKey,
-        message: String,
-    },
-    /// The saved session no longer works; the user must log in again.
-    SessionEnded {
-        key: ServerKey,
-    },
-    Ready {
-        key: ServerKey,
-        client: Arc<Client>,
-        snapshot: Snapshot,
-    },
-    Event {
-        key: ServerKey,
-        event: Event,
-    },
-    History {
-        key: ServerKey,
-        channel: ChannelId,
-        messages: Vec<Message>,
-    },
-    HistoryFailed {
-        key: ServerKey,
-        channel: ChannelId,
-        message: String,
-    },
-    SendFailed {
-        text: String,
-        message: String,
-    },
-    InviteCreated {
-        link: String,
-    },
-    Notice(String),
-}
-
 /// How this device appears in the account's list of sessions.
 pub fn device_label() -> String {
-    let system = match std::env::consts::OS {
-        "linux" => "Linux",
-        "windows" => "Windows",
-        "macos" => "macOS",
-        "android" => "Android",
-        other => other,
-    };
-    if cfg!(target_os = "android") {
-        "Android phone".into()
-    } else {
-        format!("{system} desktop")
+    match std::env::consts::OS {
+        "android" => "Android phone".into(),
+        "linux" => "Linux computer".into(),
+        "windows" => "Windows computer".into(),
+        "macos" => "Mac".into(),
+        other => format!("{other} device"),
     }
 }
 
 /// A short explanation of a failure, fit for showing to a person.
 pub fn describe(error: &ClientError) -> String {
     match error {
-        ClientError::Api(api) => api.message.clone(),
+        ClientError::Api(api) => {
+            let mut message = api.message.clone();
+            if let Some(first) = message.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            message
+        }
         ClientError::Connection(_) | ClientError::Connect(_) | ClientError::Resolve(_) => {
-            "Can't reach the server. Check the link and that the server is running.".into()
+            "Can't reach the server. Check the link, your connection, and that the server is running.".into()
         }
         other => other.to_string(),
     }
 }
 
+/// Why the server ended the connection for good, if it did.
+fn ended_reason(client: &Client) -> Option<&'static str> {
+    match client.server_close_code()? {
+        close::SESSION_ENDED => Some("You were logged out on this device."),
+        close::REMOVED => {
+            Some("A moderator removed you from this server. A new invite brings you back.")
+        }
+        close::BANNED => Some("You were banned from this server."),
+        close::ACCOUNT_DELETED => Some("Your account on this server was deleted."),
+        _ => None,
+    }
+}
+
 pub async fn run(key: ServerKey, address: ServerAddress, mut auth: Auth, post: Poster) {
-    let status = |text: &str| {
-        post(Update::Status {
-            key,
-            text: text.into(),
-        })
-    };
+    let status = |text: String| post(Box::new(move |c: &mut Controller| c.set_status(key, text)));
     let mut backoff = Duration::from_secs(1);
     let mut first_attempt = true;
     loop {
         let fresh_login = !matches!(auth, Auth::Resume(_));
-        let attempt = connect_and_login(&address, &auth).await;
-        let (client, mut events, session) = match attempt {
+        let (client, mut events, session) = match connect_and_login(&address, &auth).await {
             Ok(connected) => connected,
             Err(error) => {
                 let rejected = matches!(&error, ClientError::Api(api)
-                    if api.code == ErrorCode::InvalidCredentials);
+                    if matches!(api.code, ErrorCode::InvalidCredentials | ErrorCode::Forbidden));
                 if first_attempt && fresh_login {
-                    post(Update::AuthFailed {
-                        key,
-                        message: describe(&error),
-                    });
+                    let message = describe(&error);
+                    post(Box::new(move |c: &mut Controller| {
+                        c.auth_failed(key, message)
+                    }));
                     return;
                 }
                 if rejected {
-                    post(Update::SessionEnded { key });
+                    let message = describe(&error);
+                    post(Box::new(move |c: &mut Controller| {
+                        c.session_ended(key, message)
+                    }));
                     return;
                 }
-                status(&format!("Offline · retrying in {}s", backoff.as_secs()));
+                status(format!("Offline · retrying in {}s", backoff.as_secs()));
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 continue;
@@ -139,35 +102,36 @@ pub async fn run(key: ServerKey, address: ServerAddress, mut auth: Auth, post: P
         };
         first_attempt = false;
         if fresh_login {
-            post(Update::Authed {
-                key,
-                session: session.clone(),
-            });
+            let session = session.clone();
+            post(Box::new(move |c: &mut Controller| c.authed(key, session)));
         }
         auth = Auth::Resume(session.token);
 
         let client = Arc::new(client);
         match client.snapshot().await {
-            Ok(snapshot) => post(Update::Ready {
-                key,
-                client: client.clone(),
-                snapshot,
-            }),
+            Ok(snapshot) => {
+                let client = client.clone();
+                post(Box::new(move |c: &mut Controller| {
+                    c.ready(key, client, snapshot)
+                }));
+            }
             Err(error) => {
-                status(&describe(&error));
+                status(describe(&error));
                 tokio::time::sleep(backoff).await;
                 continue;
             }
         }
         backoff = Duration::from_secs(1);
         while let Some(event) = events.recv().await {
-            post(Update::Event { key, event });
+            post(Box::new(move |c: &mut Controller| c.event(key, event)));
         }
-        if client.server_close_code() == Some(close::SESSION_ENDED) {
-            post(Update::SessionEnded { key });
+        if let Some(reason) = ended_reason(&client) {
+            post(Box::new(move |c: &mut Controller| {
+                c.session_ended(key, reason.into())
+            }));
             return;
         }
-        status("Connection lost · reconnecting");
+        status("Reconnecting…".into());
         tokio::time::sleep(backoff).await;
     }
 }
@@ -177,20 +141,15 @@ async fn connect_and_login(
     auth: &Auth,
 ) -> Result<(Client, campfire_client::Events, Session), ClientError> {
     let (client, events) = Client::connect(address).await?;
+    let device = device_label();
     let session = match auth {
         Auth::Resume(token) => client.resume(token).await,
         Auth::Register {
             invite,
             username,
             password,
-        } => {
-            client
-                .register(invite, username, password, &device_label())
-                .await
-        }
-        Auth::Login { username, password } => {
-            client.login(username, password, &device_label()).await
-        }
+        } => client.register(invite, username, password, &device).await,
+        Auth::Login { username, password } => client.login(username, password, &device).await,
     };
     match session {
         Ok(session) => Ok((client, events, session)),

@@ -1,8 +1,14 @@
 //! The Campfire chat app. The same code runs on desktop and Android; only the
 //! entry points differ.
 
+mod actions;
 mod controller;
+mod emoji;
+mod media;
+mod platform;
+mod render;
 mod store;
+mod text;
 mod worker;
 
 use std::path::PathBuf;
@@ -19,6 +25,7 @@ pub fn run(data_dir: PathBuf) -> Result<(), slint::PlatformError> {
         .build()
         .map_err(|error| slint::PlatformError::Other(error.to_string()))?;
     let ui = AppWindow::new()?;
+    ui.set_touch_screen(cfg!(target_os = "android"));
     controller::install(&ui, runtime.handle().clone(), store::Store::new(data_dir));
     ui.run()?;
     drop(ui);

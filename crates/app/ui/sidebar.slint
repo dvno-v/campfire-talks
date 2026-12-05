@@ -1,0 +1,407 @@
+import { ScrollView } from "std-widgets.slint";
+import { Palette, Type, Icons, Icon, IconButton, Avatar, Badge, Divider, SectionLabel } from "theme.slint";
+import { AppState, ServerItem, ChannelItem, MemberItem } from "state.slint";
+
+component RailButton inherits Rectangle {
+    in property <ServerItem> item;
+    callback clicked;
+    width: 72px;
+    height: 56px;
+    // The pill on the left edge: tall when active, a dot when unread.
+    Rectangle {
+        x: 0;
+        width: 4px;
+        height: root.item.active ? 36px : touch.has-hover ? 18px : root.item.unread ? 8px : 0px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 2px;
+        background: Palette.text;
+        animate height { duration: 150ms; easing: ease-out; }
+    }
+    Rectangle {
+        width: 48px;
+        height: 48px;
+        border-radius: root.item.active || touch.has-hover ? 16px : 24px;
+        background: root.item.active ? Palette.accent : touch.has-hover ? root.item.tone : Palette.raised;
+        opacity: root.item.online ? 1 : 0.6;
+        animate border-radius, background { duration: 150ms; }
+        Text {
+            text: root.item.initials;
+            color: root.item.active ? Palette.accent-text : Palette.text;
+            font-size: 16px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    if root.item.mentions > 0: Badge {
+        x: 44px;
+        y: 34px;
+        count: root.item.mentions;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+    Tooltip {
+        text: @markdown("\{root.item.name}");
+    }
+    accessible-role: button;
+    accessible-label: root.item.name;
+}
+
+export component ServerRail inherits Rectangle {
+    width: 72px;
+    background: Palette.rail;
+    VerticalLayout {
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 2px;
+        alignment: start;
+        // The app's mark.
+        Rectangle {
+            height: 56px;
+            Rectangle {
+                width: 48px;
+                height: 48px;
+                border-radius: 16px;
+                background: Palette.panel;
+                Icon {
+                    source: Icons.flame;
+                    size: 26px;
+                    tint: Palette.accent;
+                }
+            }
+        }
+        Rectangle {
+            height: 10px;
+            Rectangle {
+                width: 32px;
+                height: 2px;
+                border-radius: 1px;
+                background: Palette.border;
+            }
+        }
+        for server in AppState.servers: RailButton {
+            item: server;
+            clicked => {
+                AppState.select-server(server.key);
+            }
+        }
+        Rectangle {
+            height: 56px;
+            add := Rectangle {
+                width: 48px;
+                height: 48px;
+                border-radius: add-touch.has-hover ? 16px : 24px;
+                background: add-touch.has-hover ? Palette.online : Palette.raised;
+                animate border-radius, background { duration: 150ms; }
+                Icon {
+                    source: Icons.plus;
+                    size: 22px;
+                    tint: add-touch.has-hover ? Palette.rail : Palette.online;
+                }
+                add-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        AppState.add-server();
+                    }
+                }
+                Tooltip {
+                    text: @markdown("Join another server");
+                }
+                accessible-role: button;
+                accessible-label: "Join another server";
+            }
+        }
+    }
+}
+
+component ChannelRow inherits Rectangle {
+    in property <ChannelItem> item;
+    callback clicked;
+    height: root.item.direct ? 42px : 34px;
+    border-radius: 6px;
+    background: root.item.active ? Palette.active : touch.has-hover ? Palette.hover : transparent;
+    accessible-role: button;
+    accessible-label: (root.item.direct ? "Conversation with " : "Channel ") + root.item.name;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 8px;
+        if !root.item.direct: Icon {
+            y: (parent.height - self.height) / 2;
+            source: Icons.hash;
+            size: 18px;
+            tint: root.item.active || root.item.unread ? Palette.text : Palette.faint;
+        }
+        if root.item.direct: Avatar {
+            y: (parent.height - self.height) / 2;
+            size: 30px;
+            initials: root.item.initials;
+            tone: root.item.tone;
+            presence: root.item.presence;
+        }
+        Text {
+            text: root.item.name;
+            color: root.item.active || root.item.unread ? Palette.text : Palette.muted;
+            font-weight: root.item.unread ? 700 : 500;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if root.item.muted: Icon {
+            y: (parent.height - self.height) / 2;
+            source: Icons.bell-off;
+            size: 14px;
+            tint: Palette.faint;
+        }
+        if root.item.mentions > 0: Badge {
+            y: (parent.height - self.height) / 2;
+            count: root.item.mentions;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component ChannelSidebar inherits Rectangle {
+    background: Palette.panel;
+    VerticalLayout {
+        // Server header: opens the server menu.
+        header := Rectangle {
+            height: 52px;
+            background: header-touch.has-hover ? Palette.hover : transparent;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 12px;
+                spacing: 6px;
+                Text {
+                    text: AppState.server-name;
+                    color: Palette.text;
+                    font-weight: 700;
+                    font-size: Type.large - 1px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: AppState.overlay == "server-menu" ? Icons.close : Icons.chevron-down;
+                    size: 18px;
+                }
+            }
+            header-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    AppState.overlay = AppState.overlay == "server-menu" ? "" : "server-menu";
+                }
+            }
+            accessible-role: button;
+            accessible-label: "Server menu for " + AppState.server-name;
+        }
+        Divider { }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 8px;
+                spacing: 2px;
+                alignment: start;
+                HorizontalLayout {
+                    height: 36px;
+                    padding-left: 8px;
+                    SectionLabel {
+                        text: "CHANNELS";
+                        horizontal-stretch: 1;
+                    }
+                    if AppState.can-manage-channels: IconButton {
+                        y: 4px;
+                        size: 28px;
+                        icon-size: 16px;
+                        icon: Icons.plus;
+                        tooltip: "Create a channel";
+                        clicked => {
+                            AppState.new-channel();
+                        }
+                    }
+                }
+                for channel in AppState.channels: ChannelRow {
+                    item: channel;
+                    clicked => {
+                        AppState.select-channel(channel.id);
+                    }
+                }
+                HorizontalLayout {
+                    height: 44px;
+                    padding-left: 8px;
+                    padding-top: 8px;
+                    SectionLabel {
+                        text: "DIRECT MESSAGES";
+                        horizontal-stretch: 1;
+                    }
+                    IconButton {
+                        y: 4px;
+                        size: 28px;
+                        icon-size: 16px;
+                        icon: Icons.compose;
+                        tooltip: "Start a conversation";
+                        clicked => {
+                            AppState.open-new-direct();
+                        }
+                    }
+                }
+                if AppState.directs.length == 0: HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text {
+                        text: "Message someone privately: press the pen above.";
+                        color: Palette.faint;
+                        font-size: Type.small;
+                        wrap: word-wrap;
+                    }
+                }
+                for direct in AppState.directs: ChannelRow {
+                    item: direct;
+                    clicked => {
+                        AppState.select-channel(direct.id);
+                    }
+                }
+            }
+        }
+        // Who I am, with settings.
+        Rectangle {
+            height: 56px;
+            background: Palette.rail.with-alpha(0.55);
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 8px;
+                spacing: 10px;
+                Avatar {
+                    y: (parent.height - self.height) / 2;
+                    size: 36px;
+                    initials: AppState.me-initials;
+                    tone: AppState.me-tone;
+                    presence: AppState.connection-status == "" ? "online" : "offline";
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: AppState.me;
+                        color: Palette.text;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: AppState.connection-status != "" ? AppState.connection-status : AppState.me-role != "" ? AppState.me-role : "Online";
+                        color: Palette.muted;
+                        font-size: Type.small;
+                        overflow: elide;
+                    }
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    icon: Icons.settings;
+                    tooltip: "Settings";
+                    clicked => {
+                        AppState.open-settings();
+                    }
+                }
+            }
+        }
+    }
+}
+
+component MemberRow inherits Rectangle {
+    in property <MemberItem> item;
+    height: 44px;
+    border-radius: 6px;
+    background: touch.has-hover ? Palette.hover : transparent;
+    opacity: root.item.online ? 1 : 0.55;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 10px;
+        Avatar {
+            y: (parent.height - self.height) / 2;
+            size: 32px;
+            initials: root.item.initials;
+            tone: root.item.tone;
+            presence: root.item.online ? "online" : "offline";
+        }
+        Text {
+            text: root.item.name;
+            color: Palette.text;
+            font-weight: 500;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if root.item.role == "Owner": Icon {
+            y: (parent.height - self.height) / 2;
+            source: Icons.crown;
+            size: 15px;
+            tint: Palette.warning;
+        }
+        if root.item.role == "Admin" || root.item.role == "Moderator": Icon {
+            y: (parent.height - self.height) / 2;
+            source: Icons.shield;
+            size: 15px;
+            tint: root.item.role == "Admin" ? Palette.accent : Palette.link;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            AppState.open-profile(root.item.id);
+        }
+    }
+    Tooltip {
+        text: @markdown("\{root.item.role != "" ? root.item.role : "Member"}");
+    }
+}
+
+export component MemberPanel inherits Rectangle {
+    background: Palette.panel;
+    ScrollView {
+        VerticalLayout {
+            padding: 12px;
+            spacing: 2px;
+            alignment: start;
+            HorizontalLayout {
+                padding-left: 8px;
+                SectionLabel {
+                    height: 28px;
+                    text: "ONLINE — " + AppState.online-count;
+                }
+            }
+            for member in AppState.members: Rectangle {
+                height: member.online ? row.preferred-height : 0px;
+                visible: member.online;
+                row := MemberRow {
+                    item: member;
+                }
+            }
+            HorizontalLayout {
+                padding-left: 8px;
+                SectionLabel {
+                    height: 36px;
+                    vertical-alignment: bottom;
+                    text: "OFFLINE — " + (AppState.members.length - AppState.online-count);
+                }
+            }
+            for member in AppState.members: Rectangle {
+                height: !member.online ? row2.preferred-height : 0px;
+                visible: !member.online;
+                row2 := MemberRow {
+                    item: member;
+                }
+            }
+        }
+    }
+}
