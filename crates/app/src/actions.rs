@@ -107,7 +107,9 @@ pub fn wire(ui: &AppWindow) {
     });
     state.on_start_reply(|id| {
         with(|c| {
-            c.editing = None;
+            if c.editing.take().is_some() {
+                c.restore_draft();
+            }
             c.replying = Some(i64::from(id));
         })
     });
@@ -530,8 +532,13 @@ impl Controller {
         }
     }
 
-    /// Keep what was being typed in the conversation being left.
+    /// Keep what was being typed in the conversation being left. While
+    /// editing, the box holds the message being edited, and what was typed
+    /// before is already kept.
     fn stash_draft(&mut self) {
+        if self.editing.is_some() {
+            return;
+        }
         let Some((key, channel)) = self.current.zip(self.current().and_then(|s| s.channel)) else {
             return;
         };
@@ -541,6 +548,16 @@ impl Controller {
         } else {
             self.draft_texts.insert((key, channel), draft);
         }
+    }
+
+    /// Put back what was being typed before editing a message.
+    fn restore_draft(&mut self) {
+        let kept = self
+            .current
+            .zip(self.current().and_then(|s| s.channel))
+            .and_then(|pair| self.draft_texts.get(&pair).cloned())
+            .unwrap_or_default();
+        self.ui().global::<AppState>().set_draft(kept.into());
     }
 
     fn after_switch(&mut self) {
@@ -720,10 +737,8 @@ impl Controller {
     }
 
     fn cancel_compose(&mut self) {
-        let ui = self.ui();
-        let state = ui.global::<AppState>();
         if self.editing.take().is_some() {
-            state.set_draft(SharedString::new());
+            self.restore_draft();
         }
         self.replying = None;
         replace(&self.models.suggestions, Vec::new());
@@ -747,7 +762,7 @@ impl Controller {
                 }
             };
             self.editing = None;
-            state.set_draft(SharedString::new());
+            self.restore_draft();
             self.spawn(async move {
                 let result = client.edit_message(id, &body).await;
                 move |c: &mut Controller| {
