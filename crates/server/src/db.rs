@@ -191,7 +191,7 @@ END;
 ];
 
 /// Default ceiling for uploaded images, changeable by the owner.
-pub const DEFAULT_STORAGE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_STORAGE_LIMIT: u64 = 2_000_000_000;
 
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);

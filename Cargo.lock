@@ -1004,16 +1004,23 @@ name = "campfire-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "campfire-server",
+ "chrono",
  "dirs",
  "getrandom 0.4.3",
  "igd-next",
+ "keyring",
+ "open",
  "qrcode",
+ "rfd",
  "serde",
  "serde_json",
  "slint",
  "slint-build",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

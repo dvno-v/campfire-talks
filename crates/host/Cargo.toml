@@ -11,15 +11,22 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 campfire-server = { version = "0.1.0", path = "../server" }
+chrono = "0.4.45"
 dirs = "7.0.0"
 getrandom = "0.4.3"
 igd-next = { version = "0.18.0", default-features = false, features = ["aio_tokio"] }
+keyring = "4.2.0"
+open = "5.4.5"
 qrcode = { version = "0.15.0", default-features = false }
+rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 slint = "1.19.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "net", "macros"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
 
 [build-dependencies]
 slint-build = "1.19.1"

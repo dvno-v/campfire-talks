@@ -1,71 +1,897 @@
-import { LineEdit, ScrollView } from "std-widgets.slint";
-import { Palette, Divider, ActionButton } from "theme.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Palette, Type, Icons, Icon, IconButton, ActionButton, Field, Divider, SectionLabel, Segment, Toggle, Modal } from "theme.slint";
+
+export { Palette }
+
+export global Host {
+    // "setup" or "hosting".
+    in-out property <string> screen: "setup";
+    // "starting", "running", "stopped", or "failed".
+    in property <string> state: "stopped";
+    in property <string> state-detail;
+    in property <string> notice;
+    // "", "restore", "passphrase".
+    in-out property <string> dialog;
+
+    // Setup.
+    in-out property <string> setup-name;
+    in-out property <string> setup-port: "7443";
+    in property <string> setup-error;
+    callback create();
+    callback restore-instead();
+
+    // Hosting.
+    in property <string> server-name;
+    in property <string> owner-link;
+    in property <image> owner-qr;
+    in property <string> invite-link;
+    in property <image> invite-qr;
+    in-out property <int> invite-uses: 10;
+    in-out property <int> invite-days: 7;
+    in property <string> people;
+    in property <string> online-names;
+    in property <string> local-address;
+    in property <string> public-address;
+    in property <bool> port-ok;
+    in property <string> port-summary;
+    in property <string> port-advice;
+    in-out property <string> advertise-override;
+    callback start-server();
+    callback stop-server();
+    callback new-invite();
+    callback copy(string);
+    callback open-in-app(string);
+    callback set-advertise(string);
+
+    // Backups.
+    in property <string> backup-folder;
+    in property <string> last-backup;
+    in property <bool> has-passphrase;
+    in-out property <bool> daily-backups;
+    in property <bool> backing-up;
+    in-out property <string> passphrase;
+    in-out property <string> passphrase-again;
+    in property <string> dialog-error;
+    in property <string> restore-file;
+    callback back-up-now();
+    callback choose-backup-folder();
+    callback open-backup-folder();
+    callback set-daily-backups(bool);
+    callback ask-passphrase();
+    callback save-passphrase();
+    callback choose-restore-file();
+    callback restore();
+
+    // Storage and retention.
+    in property <string> storage-database;
+    in property <string> storage-images;
+    in property <string> storage-limit;
+    in property <float> storage-fraction;
+    in-out property <string> message-retention: "0";
+    in-out property <string> media-retention: "0";
+    in-out property <string> limit-gb: "2";
+    callback save-settings();
+
+    // Logs.
+    in property <string> logs;
+    in-out property <bool> show-logs;
+
+    // This computer.
+    in-out property <bool> start-on-login;
+    in-out property <bool> keep-in-tray: true;
+    in property <bool> tray-available: true;
+    callback set-start-on-login(bool);
+    callback set-keep-in-tray(bool);
+}
 
 component Card inherits Rectangle {
     in property <string> title;
-    background: Palette.panel;
-    border-radius: 12px;
+    in property <image> icon;
+    in property <bool> highlight;
+    border-radius: 14px;
+    background: root.highlight ? Palette.accent-soft : Palette.panel;
     border-width: 1px;
-    border-color: Palette.border;
+    border-color: root.highlight ? Palette.accent.with-alpha(0.5) : Palette.border;
     VerticalLayout {
         padding: 18px;
-        spacing: 10px;
-        Text {
-            text: root.title;
-            color: Palette.faint;
-            font-size: 11px;
-            font-weight: 700;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 10px;
+            Icon {
+                y: (parent.height - self.height) / 2;
+                source: root.icon;
+                size: 18px;
+                tint: root.highlight ? Palette.accent : Palette.muted;
+            }
+            Text {
+                text: root.title;
+                color: Palette.text;
+                font-size: Type.large;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
         }
         @children
     }
 }
 
-component Muted inherits Text {
+component Explainer inherits Text {
     color: Palette.muted;
     wrap: word-wrap;
 }
 
-// A link with copy and QR code.
-component LinkBox inherits VerticalLayout {
+component LinkWithQr inherits VerticalLayout {
     in property <string> link;
     in property <image> qr;
-    in property <bool> narrow;
     spacing: 12px;
-    field := LineEdit {
-        text: root.link;
-        read-only: true;
-    }
     HorizontalLayout {
-        alignment: start;
         spacing: 16px;
         Rectangle {
-            width: 168px;
-            height: 168px;
-            background: white;
-            border-radius: 8px;
+            width: 132px;
+            height: 132px;
+            border-radius: 10px;
+            background: #ffffff;
             Image {
-                x: 8px;
-                y: 8px;
-                width: 152px;
-                height: 152px;
+                width: 116px;
+                height: 116px;
                 source: root.qr;
                 image-rendering: pixelated;
             }
         }
         VerticalLayout {
-            alignment: start;
+            alignment: center;
             spacing: 10px;
-            ActionButton {
-                text: "Copy link";
-                primary: true;
-                clicked => {
-                    field.select-all();
-                    field.copy();
+            Field {
+                text: root.link;
+                read-only: true;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                ActionButton {
+                    text: "Copy link";
+                    kind: "primary";
+                    has-icon: true;
+                    icon: Icons.copy;
+                    clicked => {
+                        Host.copy(root.link);
+                    }
+                }
+                @children
+            }
+        }
+    }
+}
+
+component Row inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 12px;
+    Text {
+        text: root.label;
+        color: Palette.muted;
+        width: 120px;
+    }
+    Text {
+        text: root.value;
+        color: Palette.text;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+}
+
+component SetupScreen inherits Rectangle {
+    background: Palette.bg;
+    Rectangle {
+        y: -root.height * 0.25;
+        width: root.width * 1.2;
+        height: root.height * 0.9;
+        background: @radial-gradient(circle, Palette.accent.with-alpha(0.14) 0%, transparent 70%);
+    }
+    VerticalLayout {
+        alignment: center;
+        padding: 16px;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: min(460px, root.width - 32px);
+                height: card.preferred-height;
+                border-radius: 16px;
+                background: Palette.panel;
+                border-width: 1px;
+                border-color: Palette.border;
+                drop-shadow-blur: 30px;
+                drop-shadow-color: #00000080;
+                card := VerticalLayout {
+                    padding: 28px;
+                    spacing: 14px;
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 64px;
+                            height: 64px;
+                            border-radius: 20px;
+                            background: Palette.accent-soft;
+                            Icon {
+                                source: Icons.flame;
+                                size: 36px;
+                                tint: Palette.accent;
+                            }
+                        }
+                    }
+                    Text {
+                        text: "Host a Campfire server";
+                        color: Palette.text;
+                        font-size: Type.hero;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    Explainer {
+                        text: "Your friends will connect to this computer, so it needs to be on while you chat. Everything you share stays here.";
+                        horizontal-alignment: center;
+                    }
+                    SectionLabel {
+                        text: "NAME YOUR SERVER";
+                    }
+                    Field {
+                        placeholder: "Friday Night";
+                        text <=> Host.setup-name;
+                        accepted => {
+                            Host.create();
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Explainer {
+                            text: "Port (change only if 7443 is taken)";
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Field {
+                            width: 100px;
+                            text <=> Host.setup-port;
+                        }
+                    }
+                    if Host.setup-error != "": Text {
+                        text: Host.setup-error;
+                        color: Palette.danger;
+                        wrap: word-wrap;
+                    }
+                    ActionButton {
+                        text: "Start hosting";
+                        kind: "primary";
+                        enabled: Host.setup-name != "";
+                        clicked => {
+                            Host.create();
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        ActionButton {
+                            text: "Restore a server from a backup";
+                            kind: "ghost";
+                            small: true;
+                            clicked => {
+                                Host.restore-instead();
+                            }
+                        }
+                    }
                 }
             }
-            Muted {
-                text: "Send it over something you trust: whoever has the link can join.";
-                max-width: 260px;
+        }
+    }
+}
+
+component StatusPill inherits Rectangle {
+    height: 30px;
+    width: row.preferred-width + 24px;
+    border-radius: 15px;
+    background: Host.state == "running" ? Palette.online.with-alpha(0.15) : Host.state == "failed" ? Palette.danger-soft : Palette.raised;
+    row := HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 9px;
+            height: 9px;
+            border-radius: 4.5px;
+            background: Host.state == "running" ? Palette.online : Host.state == "failed" ? Palette.danger : Host.state == "starting" ? Palette.warning : Palette.faint;
+        }
+        Text {
+            text: Host.state == "running" ? "Running" : Host.state == "starting" ? "Starting" : Host.state == "failed" ? "Problem" : "Stopped";
+            color: Palette.text;
+            font-weight: 600;
+            font-size: Type.small + 1px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component BackupsCard inherits Card {
+    title: "Backups";
+    icon: Icons.save;
+    Explainer {
+        text: Host.last-backup != "" ? Host.last-backup : "No backup yet. A backup holds every account, message, and image, and the server's identity, so friends' apps keep working after a restore.";
+    }
+    if !Host.has-passphrase: Explainer {
+        text: "Backups are encrypted with a passphrase you choose. Without it a backup can't be opened, so write it down somewhere safe.";
+        color: Palette.warning;
+    }
+    Row {
+        label: "Saved in";
+        value: Host.backup-folder;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        ActionButton {
+            text: Host.backing-up ? "Backing up…" : "Back up now";
+            kind: "primary";
+            enabled: !Host.backing-up;
+            has-icon: true;
+            icon: Icons.save;
+            clicked => {
+                Host.back-up-now();
+            }
+        }
+        ActionButton {
+            text: "Change folder";
+            kind: "ghost";
+            clicked => {
+                Host.choose-backup-folder();
+            }
+        }
+        IconButton {
+            y: 4px;
+            icon: Icons.folder-open;
+            tooltip: "Open the backup folder";
+            clicked => {
+                Host.open-backup-folder();
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Text {
+                text: "Back up every day";
+                color: Palette.text;
+                font-weight: 600;
+            }
+            Explainer {
+                text: "While this app runs. The last seven are kept.";
+                font-size: Type.small;
+            }
+        }
+        Toggle {
+            y: 4px;
+            checked <=> Host.daily-backups;
+            toggled(on) => {
+                Host.set-daily-backups(on);
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        ActionButton {
+            text: Host.has-passphrase ? "Change passphrase" : "Set passphrase";
+            small: true;
+            has-icon: true;
+            icon: Icons.key;
+            clicked => {
+                Host.ask-passphrase();
+            }
+        }
+        ActionButton {
+            text: "Restore…";
+            small: true;
+            kind: "ghost";
+            has-icon: true;
+            icon: Icons.refresh;
+            clicked => {
+                Host.dialog = "restore";
+            }
+        }
+    }
+}
+
+component StorageCard inherits Card {
+    title: "Storage and history";
+    icon: Icons.hard-drive;
+    Rectangle {
+        height: 8px;
+        border-radius: 4px;
+        background: Palette.raised;
+        Rectangle {
+            x: 0;
+            width: parent.width * max(0.01, min(1, Host.storage-fraction));
+            border-radius: 4px;
+            background: Host.storage-fraction > 0.9 ? Palette.danger : Palette.accent;
+        }
+    }
+    Row {
+        label: "Messages";
+        value: Host.storage-database;
+    }
+    Row {
+        label: "Images";
+        value: Host.storage-images + " of " + Host.storage-limit;
+    }
+    SectionLabel {
+        text: "IMAGE STORAGE LIMIT";
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        for choice in ["1", "2", "5", "10", "25"]: Segment {
+            text: choice + " GB";
+            selected: Host.limit-gb == choice;
+            clicked => {
+                Host.limit-gb = choice;
+            }
+        }
+    }
+    SectionLabel {
+        text: "KEEP MESSAGES";
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        for choice in [{ days: "0", label: "Forever" }, { days: "30", label: "30 days" }, { days: "90", label: "90 days" }, { days: "365", label: "1 year" }]: Segment {
+            text: choice.label;
+            selected: Host.message-retention == choice.days;
+            clicked => {
+                Host.message-retention = choice.days;
+            }
+        }
+    }
+    SectionLabel {
+        text: "KEEP IMAGES";
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        for choice in [{ days: "0", label: "Forever" }, { days: "30", label: "30 days" }, { days: "90", label: "90 days" }, { days: "365", label: "1 year" }]: Segment {
+            text: choice.label;
+            selected: Host.media-retention == choice.days;
+            clicked => {
+                Host.media-retention = choice.days;
+            }
+        }
+    }
+    Explainer {
+        text: "Older messages and images are deleted for good, for everyone. GIFs saved to the server's library are kept.";
+        font-size: Type.small;
+    }
+    HorizontalLayout {
+        alignment: start;
+        ActionButton {
+            text: "Save";
+            enabled: Host.state == "running";
+            clicked => {
+                Host.save-settings();
+            }
+        }
+    }
+}
+
+component ComputerCard inherits Card {
+    title: "This computer";
+    icon: Icons.devices;
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Text {
+                text: "Start when I log in";
+                color: Palette.text;
+                font-weight: 600;
+            }
+            Explainer {
+                text: "Campfire Host starts in the background so your server is up whenever this computer is.";
+                font-size: Type.small;
+            }
+        }
+        Toggle {
+            y: 4px;
+            checked <=> Host.start-on-login;
+            toggled(on) => {
+                Host.set-start-on-login(on);
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Text {
+                text: "Keep running when I close the window";
+                color: Palette.text;
+                font-weight: 600;
+            }
+            Explainer {
+                text: Host.tray-available ? "Find Campfire Host again by its icon in the system tray, or by starting it again." : "Find Campfire Host again by starting it again from your apps.";
+                font-size: Type.small;
+            }
+        }
+        Toggle {
+            y: 4px;
+            checked <=> Host.keep-in-tray;
+            toggled(on) => {
+                Host.set-keep-in-tray(on);
+            }
+        }
+    }
+}
+
+component LogsCard inherits Card {
+    title: "Activity log";
+    icon: Icons.info;
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        ActionButton {
+            text: Host.show-logs ? "Hide" : "Show";
+            small: true;
+            clicked => {
+                Host.show-logs = !Host.show-logs;
+            }
+        }
+        if Host.show-logs: ActionButton {
+            text: "Copy";
+            small: true;
+            kind: "ghost";
+            has-icon: true;
+            icon: Icons.copy;
+            clicked => {
+                Host.copy(Host.logs);
+            }
+        }
+    }
+    if Host.show-logs: Rectangle {
+        height: 220px;
+        border-radius: 8px;
+        background: Palette.rail;
+        ScrollView {
+            Text {
+                x: 10px;
+                width: parent.width - 20px;
+                text: Host.logs != "" ? Host.logs : "Nothing yet.";
+                color: Palette.muted;
+                font-family: "monospace";
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+component Dashboard inherits Rectangle {
+    in property <bool> narrow;
+    background: Palette.bg;
+    VerticalLayout {
+        // Header.
+        Rectangle {
+            height: 64px;
+            background: Palette.panel;
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 16px;
+                spacing: 12px;
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: Icons.flame;
+                    size: 26px;
+                    tint: Palette.accent;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: Host.server-name;
+                        color: Palette.text;
+                        font-size: Type.large + 1px;
+                        font-weight: 800;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: Host.state == "running" ? "Friends can connect while this app is running." : Host.state-detail;
+                        color: Palette.muted;
+                        font-size: Type.small;
+                        overflow: elide;
+                    }
+                }
+                StatusPill {
+                    y: (parent.height - self.height) / 2;
+                }
+                if Host.state == "running" || Host.state == "starting": ActionButton {
+                    y: (parent.height - self.height) / 2;
+                    text: "Stop";
+                    has-icon: true;
+                    icon: Icons.power;
+                    clicked => {
+                        Host.stop-server();
+                    }
+                }
+                if Host.state == "stopped" || Host.state == "failed": ActionButton {
+                    y: (parent.height - self.height) / 2;
+                    text: "Start";
+                    kind: "primary";
+                    has-icon: true;
+                    icon: Icons.play;
+                    clicked => {
+                        Host.start-server();
+                    }
+                }
+            }
+            Divider {
+                y: parent.height - 1px;
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            HorizontalLayout {
+                padding: 20px;
+                spacing: 20px;
+                alignment: center;
+                // Left column: what you do with the server.
+                VerticalLayout {
+                    width: root.narrow ? root.width - 40px : min(520px, (root.width - 60px) / 2);
+                    spacing: 20px;
+                    alignment: start;
+                    if Host.owner-link != "" && Host.state == "running": Card {
+                        title: "Step 1: claim your server";
+                        icon: Icons.crown;
+                        highlight: true;
+                        Explainer {
+                            text: "Open this link in the Campfire app to create your own account. The first person to use it becomes the owner, so use it now and don't share it.";
+                        }
+                        LinkWithQr {
+                            link: Host.owner-link;
+                            qr: Host.owner-qr;
+                            ActionButton {
+                                text: "Open in Campfire";
+                                has-icon: true;
+                                icon: Icons.external-link;
+                                clicked => {
+                                    Host.open-in-app(Host.owner-link);
+                                }
+                            }
+                        }
+                    }
+                    Card {
+                        title: "Invite friends";
+                        icon: Icons.user-plus;
+                        if Host.invite-link == "": VerticalLayout {
+                            spacing: 12px;
+                            Explainer {
+                                text: "Make a link for friends. They paste it into the Campfire app, or scan the code with their phone.";
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                alignment: start;
+                                for choice in [1, 5, 10, 25]: Segment {
+                                    text: choice == 1 ? "1 person" : choice + " people";
+                                    selected: Host.invite-uses == choice;
+                                    clicked => {
+                                        Host.invite-uses = choice;
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                alignment: start;
+                                for choice in [1, 7, 30]: Segment {
+                                    text: choice == 1 ? "for 1 day" : "for " + choice + " days";
+                                    selected: Host.invite-days == choice;
+                                    clicked => {
+                                        Host.invite-days = choice;
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                ActionButton {
+                                    text: "Create invite link";
+                                    kind: "primary";
+                                    enabled: Host.state == "running";
+                                    has-icon: true;
+                                    icon: Icons.link;
+                                    clicked => {
+                                        Host.new-invite();
+                                    }
+                                }
+                            }
+                        }
+                        if Host.invite-link != "": VerticalLayout {
+                            spacing: 12px;
+                            Explainer {
+                                text: "Works for " + (Host.invite-uses == 1 ? "one person" : Host.invite-uses + " people") + " over the next " + (Host.invite-days == 1 ? "day" : Host.invite-days + " days") + ". Send it somewhere private.";
+                            }
+                            LinkWithQr {
+                                link: Host.invite-link;
+                                qr: Host.invite-qr;
+                                ActionButton {
+                                    text: "Make another";
+                                    kind: "ghost";
+                                    clicked => {
+                                        Host.new-invite();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Card {
+                        title: "Who's here";
+                        icon: Icons.users;
+                        Text {
+                            text: Host.people != "" ? Host.people : "Nobody has joined yet.";
+                            color: Palette.text;
+                            font-weight: 600;
+                        }
+                        if Host.online-names != "": Explainer {
+                            text: "Online now: " + Host.online-names;
+                        }
+                    }
+                    Card {
+                        title: "Connection";
+                        icon: Host.port-ok ? Icons.wifi : Icons.wifi-off;
+                        Text {
+                            text: Host.port-summary;
+                            color: Host.port-ok ? Palette.online : Palette.warning;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        if Host.port-advice != "": Explainer {
+                            text: Host.port-advice;
+                        }
+                        Row {
+                            label: "On your network";
+                            value: Host.local-address;
+                        }
+                        Row {
+                            label: "On the internet";
+                            value: Host.public-address;
+                        }
+                        Divider { }
+                        Explainer {
+                            text: "Address in invite links. Leave empty to use the one detected above, or enter a domain name if you have one.";
+                            font-size: Type.small;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field {
+                                placeholder: "Detected automatically";
+                                text <=> Host.advertise-override;
+                                accepted => {
+                                    Host.set-advertise(self.text);
+                                }
+                            }
+                            ActionButton {
+                                text: "Use";
+                                clicked => {
+                                    Host.set-advertise(Host.advertise-override);
+                                }
+                            }
+                        }
+                    }
+                    if root.narrow: BackupsCard { }
+                    if root.narrow: StorageCard { }
+                    if root.narrow: ComputerCard { }
+                    if root.narrow: LogsCard { }
+                }
+                // Right column: looking after it.
+                if !root.narrow: VerticalLayout {
+                    width: min(520px, (root.width - 60px) / 2);
+                    spacing: 20px;
+                    alignment: start;
+                    BackupsCard { }
+                    StorageCard { }
+                    ComputerCard { }
+                    LogsCard { }
+                }
+            }
+        }
+    }
+}
+
+component PassphraseDialog inherits Modal {
+    title: Host.has-passphrase ? "Change the backup passphrase" : "Choose a backup passphrase";
+    card-width: 440px;
+    Explainer {
+        text: "Backups are encrypted with it. Pick something long that you'll remember, and write it down: if it's lost, so are the backups. This computer remembers it so daily backups can run.";
+    }
+    Field {
+        placeholder: "Passphrase (at least 8 characters)";
+        password: true;
+        text <=> Host.passphrase;
+    }
+    Field {
+        placeholder: "The same again";
+        password: true;
+        text <=> Host.passphrase-again;
+        accepted => {
+            Host.save-passphrase();
+        }
+    }
+    if Host.dialog-error != "": Text {
+        text: Host.dialog-error;
+        color: Palette.danger;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        ActionButton {
+            text: "Cancel";
+            kind: "ghost";
+            clicked => {
+                root.close();
+            }
+        }
+        ActionButton {
+            text: "Save";
+            kind: "primary";
+            enabled: Host.passphrase != "";
+            clicked => {
+                Host.save-passphrase();
+            }
+        }
+    }
+}
+
+component RestoreDialog inherits Modal {
+    title: "Restore from a backup";
+    card-width: 460px;
+    Explainer {
+        text: "This replaces everything on this server with the backup: accounts, messages, images, and its identity. The current data is kept in a folder beside it, just in case.";
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Field {
+            placeholder: "Choose a .campfire-backup file";
+            text: Host.restore-file;
+            read-only: true;
+        }
+        ActionButton {
+            text: "Choose…";
+            clicked => {
+                Host.choose-restore-file();
+            }
+        }
+    }
+    Field {
+        placeholder: "The backup's passphrase";
+        password: true;
+        text <=> Host.passphrase;
+        accepted => {
+            Host.restore();
+        }
+    }
+    if Host.dialog-error != "": Text {
+        text: Host.dialog-error;
+        color: Palette.danger;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        ActionButton {
+            text: "Cancel";
+            kind: "ghost";
+            clicked => {
+                root.close();
+            }
+        }
+        ActionButton {
+            text: "Restore";
+            kind: "danger";
+            enabled: Host.restore-file != "" && Host.passphrase != "";
+            clicked => {
+                Host.restore();
             }
         }
     }
@@ -73,256 +899,83 @@ component LinkBox inherits VerticalLayout {
 
 export component HostWindow inherits Window {
     title: "Campfire Host";
-    preferred-width: 760px;
-    preferred-height: 860px;
+    icon: @image-url("icons/app-icon.png");
+    preferred-width: 1100px;
+    preferred-height: 760px;
     min-width: 360px;
-    min-height: 520px;
+    min-height: 480px;
     background: Palette.bg;
+    default-font-family: "Inter";
     default-font-size: 14px;
+    property <bool> narrow: self.width < 900px;
 
-    // "setup" or "hosting"
-    in-out property <string> screen: "setup";
-
-    in-out property <string> setup-name;
-    in-out property <string> setup-port: "7443";
-    in property <string> setup-error;
-    callback create(string, string);
-
-    in property <string> server-name;
-    // "starting", "running", "stopped", or "failed"
-    in property <string> state: "stopped";
-    in property <string> state-detail;
-    in property <string> owner-link;
-    in property <image> owner-qr;
-    in property <string> invite-link;
-    in property <image> invite-qr;
-    in property <string> local-address;
-    in property <string> public-address;
-    in property <bool> port-ok;
-    in property <string> port-summary;
-    in property <string> port-advice;
-    in property <string> people;
-    in property <string> online-names;
-    in property <string> notice;
-    in-out property <string> advertise-override;
-    callback start-server();
-    callback stop-server();
-    callback new-invite();
-    callback set-advertise(string);
-
-    if root.screen == "setup": VerticalLayout {
-        alignment: center;
-        padding: 24px;
-        HorizontalLayout {
-            alignment: center;
-            VerticalLayout {
-                width: min(420px, root.width - 48px);
-                spacing: 12px;
-                Text {
-                    text: "🔥 Host a Campfire";
-                    font-size: 28px;
-                    font-weight: 800;
-                    color: Palette.text;
-                    horizontal-alignment: center;
-                }
-                Muted {
-                    text: "This computer becomes the server. Keep the app open while friends chat.";
-                    horizontal-alignment: center;
-                }
-                Rectangle { height: 4px; }
-                LineEdit {
-                    placeholder-text: "Server name, like Friday Night";
-                    text <=> root.setup-name;
-                    accepted => {
-                        root.create(root.setup-name, root.setup-port);
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 10px;
-                    Muted {
-                        text: "UDP port";
-                        vertical-alignment: center;
-                    }
-                    LineEdit {
-                        text <=> root.setup-port;
-                        input-type: InputType.number;
-                    }
-                }
-                if root.setup-error != "": Text {
-                    text: root.setup-error;
-                    color: Palette.danger;
-                    wrap: word-wrap;
-                    horizontal-alignment: center;
-                }
-                ActionButton {
-                    text: "Start hosting";
-                    primary: true;
-                    clicked => {
-                        root.create(root.setup-name, root.setup-port);
-                    }
-                }
-            }
+    if Host.screen == "setup": SetupScreen { }
+    if Host.screen == "hosting": Dashboard {
+        narrow: root.narrow;
+    }
+    if Host.dialog == "passphrase": PassphraseDialog {
+        close => {
+            Host.dialog = "";
         }
     }
-
-    if root.screen == "hosting": ScrollView {
-        VerticalLayout {
-            padding: 20px;
-            spacing: 14px;
-            alignment: start;
-
-            HorizontalLayout {
-                spacing: 12px;
-                Rectangle {
-                    width: 12px;
-                    height: 12px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 6px;
-                    background: root.state == "running" ? Palette.online : root.state == "failed" ? Palette.danger : Palette.faint;
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    Text {
-                        text: root.server-name;
-                        color: Palette.text;
-                        font-size: 22px;
-                        font-weight: 800;
-                        overflow: elide;
-                    }
-                    Muted {
-                        text: root.state == "running" ? "Running" : root.state == "starting" ? root.state-detail : root.state == "failed" ? "Couldn't start: " + root.state-detail : "Stopped";
-                        color: root.state == "failed" ? Palette.danger : Palette.muted;
-                    }
-                }
-                if root.state == "running" || root.state == "starting": ActionButton {
-                    text: "Stop";
-                    enabled: root.state == "running";
-                    clicked => {
-                        root.stop-server();
-                    }
-                }
-                if root.state == "stopped" || root.state == "failed": ActionButton {
-                    text: "Start";
-                    primary: true;
-                    clicked => {
-                        root.start-server();
-                    }
-                }
-            }
-
-            if root.state == "running" && root.owner-link != "": Card {
-                title: "STEP 1 · BECOME THE OWNER";
-                Muted {
-                    text: "Open this one-time link in the Campfire app and create your account. It stops working once used.";
-                }
-                LinkBox {
-                    link: root.owner-link;
-                    qr: root.owner-qr;
-                }
-            }
-
-            if root.state == "running": Card {
-                title: "INVITE FRIENDS";
-                if root.invite-link == "": Muted {
-                    text: "Each link works for 10 people over 7 days.";
-                }
-                if root.invite-link != "": LinkBox {
-                    link: root.invite-link;
-                    qr: root.invite-qr;
-                }
-                HorizontalLayout {
-                    alignment: start;
-                    ActionButton {
-                        text: root.invite-link == "" ? "Create invite link" : "Create another";
-                        primary: root.invite-link == "";
-                        clicked => {
-                            root.new-invite();
-                        }
-                    }
-                }
-            }
-
-            if root.state == "running": Card {
-                title: "PEOPLE";
-                Text {
-                    text: root.people;
-                    color: Palette.text;
-                }
-                if root.online-names != "": Muted {
-                    text: root.online-names;
-                }
-            }
-
-            if root.state == "running": Card {
-                title: "NETWORK";
-                Text {
-                    text: (root.port-ok ? "✓ " : "⚠ ") + root.port-summary;
-                    color: root.port-ok ? Palette.online : Palette.accent;
-                    wrap: word-wrap;
-                }
-                Muted {
-                    text: root.port-advice;
-                }
-                Divider { }
-                HorizontalLayout {
-                    spacing: 8px;
-                    Muted {
-                        text: "This computer";
-                        width: 130px;
-                    }
-                    Text {
-                        text: root.local-address;
-                        color: Palette.text;
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    Muted {
-                        text: "Router reports";
-                        width: 130px;
-                    }
-                    Text {
-                        text: root.public-address;
-                        color: Palette.text;
-                    }
-                }
-                Muted {
-                    text: "Address used in invite links (leave empty to detect):";
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    LineEdit {
-                        placeholder-text: "e.g. 203.0.113.5 or myhome.example.net";
-                        text <=> root.advertise-override;
-                        accepted => {
-                            root.set-advertise(root.advertise-override);
-                        }
-                    }
-                    ActionButton {
-                        text: "Use";
-                        clicked => {
-                            root.set-advertise(root.advertise-override);
-                        }
-                    }
-                }
-            }
+    if Host.dialog == "restore": RestoreDialog {
+        close => {
+            Host.dialog = "";
         }
     }
-
-    if root.notice != "": Rectangle {
-        y: root.height - self.height - 24px;
+    if Host.notice != "": Rectangle {
+        y: root.height - self.height - 32px;
         x: (root.width - self.width) / 2;
-        width: min(notice-text.preferred-width + 32px, root.width - 32px);
-        height: notice-text.preferred-height + 20px;
-        border-radius: 8px;
-        background: Palette.raised;
+        width: min(notice-text.preferred-width + 36px, root.width - 32px);
+        height: notice-text.preferred-height + 22px;
+        border-radius: 10px;
+        background: Palette.active;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000080;
         notice-text := Text {
-            x: 16px;
-            width: parent.width - 32px;
-            text: root.notice;
+            x: 18px;
+            width: parent.width - 36px;
+            text: Host.notice;
             color: Palette.text;
             wrap: word-wrap;
+            horizontal-alignment: center;
             vertical-alignment: center;
+        }
+    }
+}
+
+export component HostTray inherits SystemTrayIcon {
+    icon: @image-url("icons/flame-color.png");
+    tooltip: "Campfire Host";
+    title: "Campfire Host";
+    in property <bool> running;
+    callback open();
+    callback toggle-server();
+    callback quit();
+    clicked => {
+        root.open();
+    }
+    Menu {
+        MenuItem {
+            title: "Open Campfire Host";
+            activated => {
+                root.open();
+            }
+        }
+        MenuItem {
+            title: root.running ? "Stop the server" : "Start the server";
+            activated => {
+                root.toggle-server();
+            }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Quit";
+            activated => {
+                root.quit();
+            }
         }
     }
 }
