@@ -22,6 +22,7 @@ it over QUIC. There is no web server, reverse proxy, or browser involved.
 | `server` | proto, quinn, rustls, rusqlite | Identity, storage, authentication, authorization, event fan-out |
 | `serverd` | server, clap | Command line: flags, printing the owner link, signal handling |
 | `client-core` | proto, quinn, rustls | Connecting with a pinned fingerprint, typed requests, event channel |
+| `app` | client-core, slint, tokio | The chat app: Slint UI, saved servers, one background worker per server |
 
 Boundary rules:
 
@@ -61,6 +62,22 @@ Each app keeps one QUIC connection per server:
 Every request reloads the session and user from the database, so an ended
 session or changed role applies to the very next request. The wire format is in
 [PROTOCOL.md](PROTOCOL.md).
+
+## Inside the app
+
+The app has two kinds of threads. The Slint UI thread owns all state in one
+controller: saved servers, snapshots, loaded messages, and the Slint models the
+UI draws from. A small Tokio runtime runs one worker per server, which
+connects, logs in, forwards events, and reconnects with backoff (1 second up to
+30) when the connection drops. Workers never touch state directly; they post
+updates to the UI thread, so there is no locking around app state.
+
+After every reconnect the app refetches the snapshot and the open channel's
+history rather than trying to work out what it missed. Lists are updated row
+by row, so a list keeps its scroll position as messages arrive.
+
+The UI is one `.slint` file with a phone layout below 720px wide: navigation
+and conversation take turns on the screen instead of sitting side by side.
 
 ## Events
 

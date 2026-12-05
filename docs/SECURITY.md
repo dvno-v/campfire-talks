@@ -64,7 +64,8 @@ compromised server, app, or device can read them.
   characters in messages.
 - Malformed requests are answered with `InvalidInput`. Internal failures are
   logged on the server and reported to the app only as a generic error.
-- Campfire's own crates contain no `unsafe` code.
+- Campfire's own crates contain no `unsafe` code, apart from the
+  `#[unsafe(no_mangle)]` attribute Android needs on the app's entry point.
 
 ## Known gaps
 
@@ -84,6 +85,11 @@ compromised server, app, or device can read them.
 - Password change, session list, remote session revocation, kick, ban, account
   deletion, and export are not implemented yet (Milestone 4).
 - Backups are a manual, unencrypted copy of the data directory.
+- The app keeps session tokens in a plain file (owner-only on Linux and macOS,
+  app-private on Android), not in the platform's credential store.
+- Android builds from CI are signed with a throwaway key unless the repository
+  has a signing key configured, so a build cannot prove it came from the same
+  place as the last one.
 - Losing the data directory loses the server's identity; everyone must be
   invited again.
 

@@ -9,17 +9,17 @@ no public discovery, and no third-party services between you and your friends.
 It collects only the data a feature actually needs.
 
 > **Status: early rewrite.** Campfire is being rebuilt from a Python web app
-> into native Rust apps. The server and its protocol work and are tested; the
-> chat app and the server manager are next. Nothing is compatible with the old
-> version, which lives on in git history at `94b5155`. See the
-> [roadmap](ROADMAP.md).
+> into native Rust apps. The server and the desktop chat app work for text
+> chat; the Android build and the server manager are next. Nothing is
+> compatible with the old version, which lives on in git history at
+> `94b5155`. See the [roadmap](ROADMAP.md).
 
 ## The pieces
 
 | Piece | What it is | State |
 | --- | --- | --- |
 | `campfire-server` | The server: one binary, one UDP port, no domain name, no Docker | Working |
-| Chat app | Desktop (Linux, Windows, macOS) and Android, built with Slint | Next |
+| Chat app | Desktop (Linux, Windows, macOS) and Android, built with Slint | Text chat works on desktop; Android APK builds in CI, untested on phones |
 | Server manager | Desktop app that hosts a server on your own PC in a few clicks | Planned |
 
 ## Invite links
@@ -50,6 +50,25 @@ to reach UDP port 7443 on that machine; the
 [self-hosting guide](docs/SELF-HOSTING.md) covers port forwarding, running it as
 a service, backups, and upgrades.
 
+## Use the app
+
+On desktop:
+
+```bash
+cargo run --release -p campfire-app
+```
+
+Paste an invite link, pick a username and a password, and you're in. The app
+remembers the server and logs back in on its own next time. Set
+`CAMPFIRE_APP_DIR` to keep data somewhere else, for example to run two copies
+side by side as two different people.
+
+On Android, download the `campfire-android` APK from the latest successful
+[CI run](https://github.com/dvno-v/campfire-talks/actions/workflows/rust.yml)
+and install it (Android will ask you to allow installs from that source). Until
+the project has a fixed signing key, uninstall the previous build before
+installing a new one.
+
 ## Develop
 
 ```bash
@@ -64,6 +83,10 @@ cargo fmt --all
 | `crates/server` | The server as a library, so the manager app can embed it |
 | `crates/serverd` | The headless `campfire-server` binary |
 | `crates/client-core` | Connection logic shared by the desktop and Android apps |
+| `crates/app` | The Slint chat app; one crate builds the desktop binary and the Android library |
+
+On Linux the app needs the fontconfig development package to build
+(`libfontconfig-dev` on Debian and Ubuntu).
 
 ## Documentation
 

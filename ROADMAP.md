@@ -45,13 +45,18 @@ Status: complete
 
 ## Milestone 2 — Chat app
 
-Status: next
+Status: in progress
 
-- [ ] Slint app for desktop and Android from one codebase
-- [ ] Join with an invite link, log in, stay logged in with a saved session
-- [ ] Server list, channel list, message view with history paging, composer
-- [ ] Reconnect automatically and resync after a dropped connection
-- [ ] Android APK built in CI
+- [x] Slint app for desktop and Android from one codebase
+- [x] Join with an invite link, log in, stay logged in with a saved session
+- [x] Server list, channel list, message view with history paging, composer
+- [x] Reconnect automatically and resync after a dropped connection
+- [x] Phone layout below 720px wide
+- [ ] Android APK built in CI and tested on real phones
+- [ ] Open `campfire://` links straight into the app on desktop and Android
+- [ ] Multi-line composer, day dividers, unread markers
+- [ ] Session tokens in the platform credential store
+- [ ] Consistent colour emoji (some fall back to outline glyphs today)
 
 ## Milestone 3 — Server manager
 

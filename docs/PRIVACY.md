@@ -35,11 +35,23 @@ The server logs its listening address at startup and internal errors. It does
 not log requests, usernames, IP addresses, or message contents. The one
 sensitive thing it prints is the one-time owner link on a fresh server.
 
-## What the apps store
+## What the app stores
 
-Documented once the apps exist (Milestone 2). The plan: the list of servers
-you joined with their fingerprints, and a session token per server, kept in the
-platform's credential store where one is available.
+One file, `servers.json`, listing each server you joined: its address,
+certificate fingerprint, name, your username, and your session token. Messages
+are not saved on the device; they are fetched from the server each time.
+
+| Platform | Location |
+| --- | --- |
+| Linux | `~/.local/share/campfire/`, file mode 0600 |
+| macOS | `~/Library/Application Support/campfire/`, file mode 0600 |
+| Windows | `%APPDATA%\campfire\`, inside your user profile |
+| Android | The app's private storage |
+
+The session token is as good as your password for that server until it expires
+or you log out, so anyone who can read that file can act as you. Moving tokens
+into the platform's credential store is planned. When the server ends a
+session, the app deletes its token from the file.
 
 ## Honest boundary
 
