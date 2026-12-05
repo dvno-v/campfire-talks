@@ -5,7 +5,7 @@ import { ServerRail, ChannelSidebar, MemberPanel } from "sidebar.slint";
 import { MessageList, Composer } from "messages.slint";
 import { EmojiPicker, GifPicker, SaveGifDialog, ImageViewer, InviteDialog, ConfirmDialog, ProfileCard, NewDirectDialog, SearchPanel, ChannelEditor, ServerMenu } from "overlays.slint";
 import { AccountSettings, ServerSettings } from "settings.slint";
-import { CallView, CallStrip, ScreenViewer } from "calls.slint";
+import { CallView, CallStrip, ScreenViewer, IncomingCall } from "calls.slint";
 
 export { AppState, Palette, Emoji }
 
@@ -341,6 +341,11 @@ export component AppWindow inherits Window {
         }
     }
 
+    if AppState.ringing-name != "": IncomingCall {
+        x: (root.width - self.width) / 2;
+        y: 16px;
+        width: min(460px, root.width - 24px);
+    }
     // Transient notice.
     if AppState.notice != "": Rectangle {
         y: root.height - self.height - 96px;

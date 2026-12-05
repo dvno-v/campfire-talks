@@ -84,6 +84,10 @@ mod imp {
     pub fn ask_for_microphone() {}
 
     pub fn notify(title: &str, body: &str) {
+        // Screenshots of the app shouldn't pop up on the desktop.
+        if std::env::var_os("CAMPFIRE_APP_PREVIEW").is_some() {
+            return;
+        }
         let (title, body) = (title.to_owned(), body.to_owned());
         std::thread::spawn(move || {
             let _ = notify_rust::Notification::new()

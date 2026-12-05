@@ -245,6 +245,13 @@ export global AppState {
     callback leave-call();
     callback toggle-call-mute();
     callback toggle-call-deafen();
+    // Someone is calling in a direct conversation.
+    in property <string> ringing-name;
+    in property <string> ringing-initials;
+    in property <color> ringing-tone;
+    in property <string> ringing-place;
+    callback answer-call();
+    callback dismiss-call();
     // Screens.
     in property <bool> can-share-screen;
     in property <bool> call-sharing;

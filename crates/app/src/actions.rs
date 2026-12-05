@@ -44,6 +44,13 @@ pub fn wire(ui: &AppWindow) {
 
     state.on_join_call(|channel| with(|c| c.join_call(i64::from(channel))));
     state.on_leave_call(|| with(Controller::leave_call));
+    state.on_answer_call(|| with(Controller::answer_call));
+    state.on_dismiss_call(|| {
+        with(|c| {
+            c.ringing = None;
+            c.render();
+        })
+    });
     state.on_toggle_share_screen(|| {
         with(|c| {
             c.toggle_share_screen();
@@ -471,7 +478,7 @@ impl Controller {
         server.status = "Logging in…".into();
     }
 
-    fn select_server(&mut self, key: ServerKey) {
+    pub fn select_server(&mut self, key: ServerKey) {
         self.stash_draft();
         self.current = Some(key);
         self.after_switch();

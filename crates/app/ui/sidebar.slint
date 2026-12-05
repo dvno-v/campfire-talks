@@ -158,6 +158,13 @@ component ChannelRow inherits Rectangle {
             size: 14px;
             tint: Palette.faint;
         }
+        // A call is going on in this conversation.
+        if root.item.people.length > 0: Icon {
+            y: (parent.height - self.height) / 2;
+            source: Icons.phone;
+            size: 15px;
+            tint: Palette.online;
+        }
         if root.item.mentions > 0: Badge {
             y: (parent.height - self.height) / 2;
             count: root.item.mentions;

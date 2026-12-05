@@ -336,3 +336,67 @@ export component ScreenViewer inherits Rectangle {
         }
     }
 }
+
+// Someone started a call in a direct conversation.
+export component IncomingCall inherits Rectangle {
+    height: row.preferred-height;
+    border-radius: 14px;
+    background: Palette.raised;
+    border-width: 1px;
+    border-color: Palette.online.with-alpha(0.5);
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #00000080;
+    row := HorizontalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        spacing: 12px;
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 44px;
+            height: 44px;
+            border-radius: 22px;
+            border-width: 2px;
+            border-color: Palette.online;
+            Avatar {
+                x: 3px;
+                y: 3px;
+                size: 38px;
+                initials: AppState.ringing-initials;
+                tone: AppState.ringing-tone;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: AppState.ringing-name + " is calling you";
+                color: Palette.text;
+                font-weight: 700;
+                overflow: elide;
+            }
+            Text {
+                text: AppState.ringing-place;
+                color: Palette.muted;
+                font-size: Type.small;
+                overflow: elide;
+            }
+        }
+        ActionButton {
+            y: (parent.height - self.height) / 2;
+            text: "Not now";
+            clicked => {
+                AppState.dismiss-call();
+            }
+        }
+        ActionButton {
+            y: (parent.height - self.height) / 2;
+            text: "Join";
+            kind: "primary";
+            has-icon: true;
+            icon: Icons.phone;
+            clicked => {
+                AppState.answer-call();
+            }
+        }
+    }
+}

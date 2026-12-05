@@ -378,7 +378,7 @@ impl Controller {
                             name: name.into(),
                             direct: true,
                             voice: false,
-                            people: Default::default(),
+                            people: ModelRc::new(VecModel::from(call_people(channel.id))),
                             initials: if others.len() > 1 {
                                 format!("{}", others.len() + 1).into()
                             } else {
@@ -436,6 +436,20 @@ impl Controller {
             })
             .unwrap_or_default();
         state.set_call_place(place.into());
+        let ringing = self.ringing.and_then(|(key, _, caller)| {
+            let server = self.server(key)?;
+            let name = server.username(Some(caller));
+            Some((name, server.name()))
+        });
+        match ringing {
+            Some((name, place)) => {
+                state.set_ringing_initials(text::initials(&name).into());
+                state.set_ringing_tone(text::tone(&name));
+                state.set_ringing_name(name.into());
+                state.set_ringing_place(place.into());
+            }
+            None => state.set_ringing_name(Default::default()),
+        }
         state.set_can_share_screen(cfg!(not(target_os = "android")));
         state.set_call_sharing(any_call.is_some_and(|c| c.sharing));
         state.set_share_starting(any_call.is_some_and(|c| c.share_starting));

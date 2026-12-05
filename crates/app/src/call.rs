@@ -433,6 +433,19 @@ impl Controller {
         }
     }
 
+    /// Join the call that's ringing.
+    pub fn answer_call(&mut self) {
+        let Some((key, channel, _)) = self.ringing.take() else {
+            return;
+        };
+        if self.current != Some(key) {
+            self.select_server(key);
+        }
+        self.select_channel(channel);
+        self.join_call(channel);
+        self.render();
+    }
+
     pub fn leave_call(&mut self) {
         if let Some(call) = self.call.take() {
             call.leave();

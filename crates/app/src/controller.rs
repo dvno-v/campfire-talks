@@ -292,6 +292,10 @@ pub struct Controller {
     // Calls.
     pub call: Option<crate::call::Call>,
     pub joining_call: Option<ChannelId>,
+    /// Someone started a call in a direct conversation: (server, channel,
+    /// caller).
+    pub ringing: Option<(ServerKey, ChannelId, UserId)>,
+    pub ring_timer: Timer,
 }
 
 pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
@@ -336,6 +340,8 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
         search_seq: 0,
         call: None,
         joining_call: None,
+        ringing: None,
+        ring_timer: Timer::default(),
     };
     let state = ui.global::<AppState>();
     controller.models.install(&state);
@@ -926,6 +932,18 @@ impl Controller {
                 channel,
                 participants,
             } => {
+                // A call starting in a direct conversation rings the others.
+                let started = server.snapshot.as_ref().is_some_and(|s| {
+                    !s.calls.iter().any(|(id, _)| *id == channel)
+                        && s.channels
+                            .iter()
+                            .any(|c| c.id == channel && c.kind == ChannelKind::Direct)
+                }) && server.notify_mode(channel) != NotifyMode::Nothing;
+                let includes_me = participants.iter().any(|p| Some(p.user) == me);
+                let ended = participants.is_empty();
+                let caller = participants
+                    .first()
+                    .map(|p| (p.user, server.username(Some(p.user)), server.name()));
                 if let Some(snapshot) = &mut server.snapshot {
                     snapshot.calls.retain(|(id, _)| *id != channel);
                     if !participants.is_empty() {
@@ -943,6 +961,39 @@ impl Controller {
                         // Dropped from the call, such as when the channel went.
                         self.call = None;
                     }
+                }
+                let this = |ringing: &Option<(ServerKey, ChannelId, UserId)>| {
+                    ringing.is_some_and(|(k, c, _)| k == key && c == channel)
+                };
+                if ended || includes_me {
+                    if this(&self.ringing) {
+                        self.ringing = None;
+                    }
+                } else if started
+                    && !includes_me
+                    && self.joining_call != Some(channel)
+                    && let Some((user, name, place)) = caller
+                {
+                    self.ringing = Some((key, channel, user));
+                    platform::notify(
+                        &format!("{name} is calling"),
+                        &format!("Join the call in Campfire ({place})"),
+                    );
+                    // Stop ringing after a minute.
+                    self.ring_timer.start(
+                        TimerMode::SingleShot,
+                        Duration::from_secs(60),
+                        move || {
+                            with(|c| {
+                                if c.ringing
+                                    .is_some_and(|(k, ch, _)| k == key && ch == channel)
+                                {
+                                    c.ringing = None;
+                                    c.render();
+                                }
+                            })
+                        },
+                    );
                 }
             }
             Event::ScreenWatchers { count } => {
