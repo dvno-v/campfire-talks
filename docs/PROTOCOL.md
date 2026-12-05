@@ -338,7 +338,9 @@ refused.
 
 | Limit | Value |
 | --- | --- |
-| Logins, registrations, and resumes per IP address | 10 per minute |
+| Logins and registrations per address (IPv6: one /64) | 10 per minute |
+| Resumes per address | 120 per minute |
+| Password checks (`ChangePassword`, `DeleteAccount`) per account | 5 per 10 minutes |
 | Messages per member, across channels | 20 per 10 seconds |
 | Edits, and changes to conversations or the GIF library, per member | 20 per 10 seconds |
 | Reactions per member | 30 per 10 seconds |

@@ -174,7 +174,10 @@ at the top of `crates/server/src/lib.rs`.
 | Event frame size | 256 KiB |
 | Time allowed to log in after connecting | 10 s, plus up to 20 s for a login still being checked |
 | Idle timeout (apps send keep-alives every 10 s) | 30 s |
-| Login, register, and resume attempts per IP address | 10 per minute |
+| Password logins and registrations per address (IPv6: one /64) | 10 per minute |
+| Reconnections with a saved session per address | 120 per minute |
+| Password checks for one account while logged in | 5 per 10 minutes |
+| Passwords hashed or checked at once | 2 |
 
 ## Why not microservices
 

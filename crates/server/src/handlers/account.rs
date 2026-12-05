@@ -9,16 +9,17 @@ use campfire_proto::{
 };
 use rusqlite::{OptionalExtension, params};
 
-use super::{Failure, Outcome, Payload, Reply, blocking, fail, is_unique_violation};
+use super::{Failure, Outcome, Payload, Reply, fail, hashing, is_unique_violation};
 use crate::connection::Conn;
 use crate::{Audience, SessionTarget, State, auth, db, now};
 
 pub(super) async fn authenticate(
     state: &State,
     conn: &Arc<Conn>,
+    limiter: &auth::RateLimiter<std::net::IpAddr>,
     attempt: impl Future<Output = Outcome<(String, User)>>,
 ) -> Outcome {
-    if !state.auth_limiter.allow(conn.address) {
+    if !limiter.allow(conn.address) {
         return Err(fail(
             ErrorCode::RateLimited,
             "too many attempts; wait a minute",
@@ -121,7 +122,10 @@ pub(super) async fn register(
             let stored = account.password_hash;
             let candidate = password.clone();
             let theirs = account.user.status == MemberStatus::Removed
-                && blocking(move || auth::verify_password(&candidate, Some(&stored))).await;
+                && hashing(state, move || {
+                    auth::verify_password(&candidate, Some(&stored))
+                })
+                .await?;
             if !theirs {
                 return Err(fail(ErrorCode::Conflict, "that username is taken"));
             }
@@ -131,7 +135,7 @@ pub(super) async fn register(
     };
     let password_hash = match rejoining {
         Some(_) => None,
-        None => Some(blocking(move || auth::hash_password(&password)).await),
+        None => Some(hashing(state, move || auth::hash_password(&password)).await?),
     };
 
     let token = auth::new_token();
@@ -217,14 +221,14 @@ pub(super) async fn login(
 ) -> Outcome<(String, User)> {
     let found = state.db.call(move |db| find_account(db, &username)).await?;
     let too_long = password.chars().count() > PASSWORD_MAX;
-    let (matched, found) = blocking(move || {
+    let (matched, found) = hashing(state, move || {
         let stored = found
             .as_ref()
             .map(|account| account.password_hash.as_str())
             .filter(|_| !too_long);
         (auth::verify_password(&password, stored), found)
     })
-    .await;
+    .await?;
     let user = match (matched, found) {
         (true, Some(account)) => account.user,
         _ => {
@@ -292,7 +296,15 @@ pub(super) async fn logout(state: &State, conn: &Conn) -> Outcome {
     Ok(Response::Ok)
 }
 
+/// Check the member's own password, at a pace that rules out guessing it
+/// with a stolen session.
 async fn check_password(state: &State, user: UserId, password: String) -> Outcome<()> {
+    if !state.password_limiter.allow(user) {
+        return Err(fail(
+            ErrorCode::RateLimited,
+            "too many password attempts; wait a few minutes and try again",
+        ));
+    }
     let stored: String = state
         .db
         .call(move |db| {
@@ -304,8 +316,10 @@ async fn check_password(state: &State, user: UserId, password: String) -> Outcom
         })
         .await?;
     let too_long = password.chars().count() > PASSWORD_MAX;
-    let matched =
-        blocking(move || !too_long && auth::verify_password(&password, Some(&stored))).await;
+    let matched = hashing(state, move || {
+        !too_long && auth::verify_password(&password, Some(&stored))
+    })
+    .await?;
     if matched {
         Ok(())
     } else {
@@ -325,7 +339,7 @@ pub(super) async fn change_password(
 ) -> Outcome {
     validate::password(&new)?;
     check_password(state, user.id, current).await?;
-    let hash = blocking(move || auth::hash_password(&new)).await;
+    let hash = hashing(state, move || auth::hash_password(&new)).await?;
     state
         .db
         .call(move |db| -> rusqlite::Result<()> {

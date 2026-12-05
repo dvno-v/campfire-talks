@@ -59,9 +59,16 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   re-register.
 - A removed member can only rejoin as their old account by proving its
   password; a wrong password gets "username taken", like any other name.
-- At most 10 login, register, or resume attempts per minute per IP address. A
-  login reveals that an account was removed or banned only after the right
-  password.
+- At most 10 password logins or registrations per minute from one address
+  (for IPv6, one /64 network). Reconnecting with a saved session has its own
+  limit of 120 per minute, since session tokens can't be guessed, so a
+  household or phones sharing a carrier's address can all reconnect after a
+  restart. A login reveals that an account was removed or banned only after
+  the right password.
+- Changing the password or deleting the account checks the current password
+  at most 5 times per 10 minutes per account, so a stolen session can't be
+  used to guess it. At most two passwords are hashed or checked at once,
+  which bounds the memory and CPU Argon2 can take.
 - A connection that does not log in within 10 seconds is closed; a login
   still being checked at that point gets up to 20 seconds more.
 
@@ -209,9 +216,12 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   included.
 - The owner link is printed to the terminal or service journal. Anyone who can
   read that output before it is used can claim the server.
-- The rate limit is per IP address, held in memory, and reset on restart. There
-  is no per-account lockout, so an attacker with many addresses is slowed only
-  by Argon2's cost.
+- Rate limits are per address, held in memory, and reset on restart. Logins
+  have no per-account lockout, so an attacker with many addresses is slowed
+  only by Argon2's cost and the two-at-a-time limit on password checks, which
+  also means such an attacker can slow down everyone's password logins.
+  Reconnecting with a saved session doesn't check a password and isn't
+  slowed.
 - A backup is only as safe as its passphrase. Campfire Host stores the
   passphrase on the hosting computer, which already holds the unencrypted
   data; the encryption protects copies kept elsewhere.

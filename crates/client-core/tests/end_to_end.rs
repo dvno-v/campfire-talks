@@ -811,6 +811,46 @@ async fn one_address_gets_a_share_of_the_connections() {
 }
 
 #[tokio::test]
+async fn reconnecting_apps_are_not_mistaken_for_password_guessing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _owner, _owner_events, _) = server_with_owner(dir.path()).await;
+    let (birch, _, _) = join(&server, "birch").await;
+    let (client, _) = Client::connect(server.address()).await.unwrap();
+    let session = client.login("ash", PASSWORD, DEVICE).await.unwrap();
+    client.close().await;
+
+    // Many devices behind one address come back after a restart.
+    for _ in 0..15 {
+        let (device, _) = Client::connect(server.address()).await.unwrap();
+        device.resume(&session.token).await.unwrap();
+        device.close().await;
+    }
+
+    // Password logins keep their own, strict limit.
+    let (guesser, _) = Client::connect(server.address()).await.unwrap();
+    let mut codes = Vec::new();
+    for _ in 0..10 {
+        codes.push(api_code(
+            guesser.login("ash", "not the password", DEVICE).await,
+        ));
+    }
+    assert_eq!(codes.last(), Some(&ErrorCode::RateLimited));
+
+    // Checking the password with a session is paced per account too.
+    let mut codes = Vec::new();
+    for _ in 0..6 {
+        codes.push(api_code(
+            birch
+                .change_password("not the password", "another long password")
+                .await,
+        ));
+    }
+    assert_eq!(codes[0], ErrorCode::InvalidCredentials);
+    assert_eq!(codes[5], ErrorCode::RateLimited);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn logout_ends_the_session_everywhere() {
     let dir = tempfile::tempdir().unwrap();
     let (server, _owner, _owner_events, _) = server_with_owner(dir.path()).await;

@@ -113,7 +113,7 @@ async fn run(
             device,
         } => {
             let attempt = account::register(state, invite, username, password, device);
-            account::authenticate(state, conn, attempt).await?
+            account::authenticate(state, conn, &state.auth_limiter, attempt).await?
         }
         R::Login {
             username,
@@ -121,10 +121,11 @@ async fn run(
             device,
         } => {
             let attempt = account::login(state, username, password, device);
-            account::authenticate(state, conn, attempt).await?
+            account::authenticate(state, conn, &state.auth_limiter, attempt).await?
         }
         R::Resume { token } => {
-            account::authenticate(state, conn, account::resume(state, token)).await?
+            let attempt = account::resume(state, token);
+            account::authenticate(state, conn, &state.resume_limiter, attempt).await?
         }
         R::Logout => account::logout(state, conn).await?,
         other => {
@@ -288,9 +289,23 @@ fn pace(limiter: &crate::auth::RateLimiter<UserId>, user: UserId) -> Outcome<()>
     }
 }
 
-/// Run CPU-heavy work, such as password hashing, off the async threads.
+/// Run CPU-heavy work off the async threads.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(work)
         .await
         .expect("blocking work panicked")
+}
+
+/// Hash or check a password off the async threads, a few at a time however
+/// many arrive at once.
+async fn hashing<T: Send + 'static>(
+    state: &State,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Outcome<T> {
+    let _permit = state
+        .password_jobs
+        .acquire()
+        .await
+        .map_err(|error| Failure::Internal(error.into()))?;
+    Ok(blocking(work).await)
 }

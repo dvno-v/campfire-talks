@@ -49,7 +49,20 @@ const FRESH_RECEIVE_WINDOW: u32 = 256 * 1024;
 /// until its image has been processed.
 const UPLOADS_PER_MEMBER: usize = 2;
 const EVENT_BUFFER: usize = 1024;
+/// Password logins and registrations per address (IPv6: /64) per minute.
 const AUTH_ATTEMPTS_PER_MINUTE: u32 = 10;
+/// Reconnections with a saved session per address per minute. Session tokens
+/// are 256-bit random values, so this limit is about load, not guessing, and
+/// leaves room for many devices behind one address coming back at once.
+const RESUMES_PER_MINUTE: u32 = 120;
+/// Password checks for one member's account (changing the password or
+/// deleting the account) in [`PASSWORD_CHECK_WINDOW`], so a stolen session
+/// can't be used to guess the password.
+const PASSWORD_CHECKS_PER_WINDOW: u32 = 5;
+const PASSWORD_CHECK_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Passwords hashed or checked at the same time; each takes 19 MiB and a CPU
+/// core for a moment.
+const PASSWORD_JOBS: usize = 2;
 /// Messages one member may send in [`MESSAGE_WINDOW`], across all channels.
 const MESSAGES_PER_WINDOW: u32 = 20;
 const MESSAGE_WINDOW: Duration = Duration::from_secs(10);
@@ -127,6 +140,9 @@ pub(crate) struct State {
     pub db: db::Db,
     pub hub: broadcast::Sender<Arc<Broadcast>>,
     pub auth_limiter: auth::RateLimiter<IpAddr>,
+    pub resume_limiter: auth::RateLimiter<IpAddr>,
+    pub password_limiter: auth::RateLimiter<UserId>,
+    pub password_jobs: tokio::sync::Semaphore,
     pub message_limiter: auth::RateLimiter<UserId>,
     pub typing_limiter: auth::RateLimiter<UserId>,
     pub edit_limiter: auth::RateLimiter<UserId>,
@@ -538,6 +554,9 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         db,
         hub: broadcast::channel(EVENT_BUFFER).0,
         auth_limiter: auth::RateLimiter::new(AUTH_ATTEMPTS_PER_MINUTE, Duration::from_secs(60)),
+        resume_limiter: auth::RateLimiter::new(RESUMES_PER_MINUTE, Duration::from_secs(60)),
+        password_limiter: auth::RateLimiter::new(PASSWORD_CHECKS_PER_WINDOW, PASSWORD_CHECK_WINDOW),
+        password_jobs: tokio::sync::Semaphore::new(PASSWORD_JOBS),
         message_limiter: auth::RateLimiter::new(MESSAGES_PER_WINDOW, MESSAGE_WINDOW),
         typing_limiter: auth::RateLimiter::new(MESSAGES_PER_WINDOW, MESSAGE_WINDOW),
         edit_limiter: auth::RateLimiter::new(EDITS_PER_WINDOW, MESSAGE_WINDOW),
@@ -583,6 +602,8 @@ async fn housekeeping(state: Arc<State>) {
     loop {
         interval.tick().await;
         state.auth_limiter.prune();
+        state.resume_limiter.prune();
+        state.password_limiter.prune();
         state.message_limiter.prune();
         state.typing_limiter.prune();
         state.edit_limiter.prune();
