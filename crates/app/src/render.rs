@@ -517,6 +517,12 @@ impl Controller {
 
         let channel = server.channel;
         let loading = channel.is_some_and(|c| server.loading.contains(&c));
+        // Until the newest messages arrive, the channel isn't known to be
+        // empty.
+        let not_loaded = !channel_voice
+            && server.ready()
+            && channel.is_some_and(|c| !server.loaded.contains(&c));
+        state.set_channel_loading(not_loaded);
         let loaded = channel
             .and_then(|c| server.messages.get(&c))
             .is_some_and(|list| !list.is_empty());

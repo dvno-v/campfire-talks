@@ -473,8 +473,14 @@ export component MessageList inherits Rectangle {
         root.stick-to-bottom = true;
         list.content-y = min(0px, list.visible-height - list.content-height);
     }
-    if AppState.messages.length == 0 && AppState.channel-name != "": ChannelIntro {
+    if AppState.messages.length == 0 && AppState.channel-name != "" && !AppState.channel-loading: ChannelIntro {
         y: parent.height - self.preferred-height;
+    }
+    if AppState.messages.length == 0 && AppState.channel-loading: Text {
+        text: "Loading messages…";
+        color: Palette.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
     list := ListView {
         horizontal-scrollbar-policy: always-off;

@@ -317,6 +317,8 @@ export global AppState {
     // Why posting is impossible here, or "".
     in property <string> cannot-post;
     in property <[MessageItem]> messages;
+    // The open channel's newest messages haven't arrived yet.
+    in property <bool> channel-loading;
     in property <bool> has-older;
     in property <bool> loading-older;
     in property <string> typing;

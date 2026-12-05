@@ -33,6 +33,8 @@ pub type Job = Box<dyn FnOnce(&mut Controller) + Send>;
 pub const PAGE: u16 = 50;
 const NOTICE_TIME: Duration = Duration::from_secs(5);
 const TYPING_SHOWN: Duration = Duration::from_secs(6);
+/// How long to wait before asking again for history that failed to load.
+const HISTORY_RETRY: Duration = Duration::from_secs(10);
 pub const TYPING_EVERY: Duration = Duration::from_secs(3);
 /// Media keys kept while joining a call, at most.
 const EARLY_KEYS_MAX: usize = campfire_client::proto::VOICE_MAX_PARTICIPANTS * 2;
@@ -74,7 +76,11 @@ pub struct Server {
     pub messages: HashMap<ChannelId, Vec<Message>>,
     /// Channels whose oldest message has been loaded.
     pub complete: HashSet<ChannelId>,
+    /// Channels whose newest messages have been loaded.
+    pub loaded: HashSet<ChannelId>,
     pub loading: HashSet<ChannelId>,
+    /// When loading a channel's newest messages last failed.
+    pub history_failed: HashMap<ChannelId, Instant>,
     pub channel: Option<ChannelId>,
     /// A word or two for the header, such as "Offline"; empty when ready.
     pub status: String,
@@ -547,7 +553,9 @@ impl Controller {
             snapshot: None,
             messages: HashMap::new(),
             complete: HashSet::new(),
+            loaded: HashSet::new(),
             loading: HashSet::new(),
+            history_failed: HashMap::new(),
             channel: None,
             status: if logged_out {
                 "Logged out".into()
@@ -689,7 +697,9 @@ impl Controller {
         server.generation += 1;
         server.messages.clear();
         server.complete.clear();
+        server.loaded.clear();
         server.loading.clear();
+        server.history_failed.clear();
         server.typing.clear();
         let visible = |id: ChannelId| snapshot.channels.iter().any(|c| c.id == id);
         if !server.channel.is_some_and(visible) {
@@ -769,27 +779,66 @@ impl Controller {
         }
         // Create the entry now so live messages arriving meanwhile are kept.
         server.messages.entry(channel).or_default();
+        let generation = server.generation;
         self.spawn(async move {
             let result = client.history(channel, before, PAGE).await;
-            move |c: &mut Controller| match result {
-                Ok(page) => c.history(key, channel, page),
-                Err(error) => {
-                    if let Some(server) = c.server_mut(key) {
-                        server.loading.remove(&channel);
-                    }
-                    c.notice(worker::describe(&error));
+            move |c: &mut Controller| {
+                // Asked over an earlier connection: everything has been
+                // fetched again since, and this page could leave a gap.
+                if c.server(key).is_none_or(|s| s.generation != generation) {
+                    return;
+                }
+                match result {
+                    Ok(page) => c.history(key, channel, before.is_none(), page),
+                    Err(error) => c.history_failed(key, channel, before.is_none(), &error),
                 }
             }
         });
     }
 
-    /// Merge a page of history: older pages go in front, and live messages
-    /// that arrived while the page was loading are kept.
-    fn history(&mut self, key: ServerKey, channel: ChannelId, mut page: Vec<Message>) {
+    fn history_failed(
+        &mut self,
+        key: ServerKey,
+        channel: ChannelId,
+        newest: bool,
+        error: &campfire_client::ClientError,
+    ) {
         let Some(server) = self.server_mut(key) else {
             return;
         };
         server.loading.remove(&channel);
+        let again = newest && server.history_failed.contains_key(&channel);
+        if newest && !server.loaded.contains(&channel) {
+            // Not loaded after all: forget the entry so it's asked for again,
+            // rather than look like an empty channel.
+            server.messages.remove(&channel);
+            server.history_failed.insert(channel, Instant::now());
+        }
+        if !again {
+            self.notice(format!(
+                "Couldn't load messages: {}",
+                worker::describe(error)
+            ));
+        }
+    }
+
+    /// Merge a page of history: older pages go in front, and live messages
+    /// that arrived while the page was loading are kept.
+    fn history(
+        &mut self,
+        key: ServerKey,
+        channel: ChannelId,
+        newest: bool,
+        mut page: Vec<Message>,
+    ) {
+        let Some(server) = self.server_mut(key) else {
+            return;
+        };
+        server.loading.remove(&channel);
+        if newest {
+            server.loaded.insert(channel);
+            server.history_failed.remove(&channel);
+        }
         if page.len() < PAGE as usize {
             server.complete.insert(channel);
         }
@@ -820,20 +869,24 @@ impl Controller {
                     typing.retain(|(user, _)| Some(*user) != message.author);
                 }
                 let open_here = viewing && server.channel == Some(channel);
+                // Events from between logging in and the snapshot arrive
+                // after it, though the snapshot already counted them.
+                let mut fresh = true;
                 if let Some(state) = server.state_mut(channel) {
+                    fresh = message.id > state.last_message;
                     state.last_message = state.last_message.max(message.id);
                     if mine {
-                        state.last_read = message.id;
+                        state.last_read = state.last_read.max(message.id);
                         state.unread = 0;
                         state.mentions = 0;
-                    } else {
+                    } else if fresh {
                         state.unread += 1;
                         if mentioned {
                             state.mentions += 1;
                         }
                     }
                 }
-                if !mine && !open_here {
+                if !mine && !open_here && fresh {
                     let wanted = match server.notify_mode(channel) {
                         NotifyMode::All => true,
                         NotifyMode::Mentions => mentioned || direct,
@@ -1134,13 +1187,25 @@ impl Controller {
         }
     }
 
-    /// Once a second: forget stale typing notices.
+    /// Once a second: forget stale typing notices, and ask again for the
+    /// open channel's messages if that failed a while ago.
     fn tick(&mut self) {
         let now = Instant::now();
         for server in &mut self.servers {
             for typing in server.typing.values_mut() {
                 typing.retain(|(_, at)| now.duration_since(*at) < TYPING_SHOWN);
             }
+        }
+        let retry = self.current().and_then(|server| {
+            let channel = server.channel?;
+            let failed = *server.history_failed.get(&channel)?;
+            (server.ready()
+                && !server.messages.contains_key(&channel)
+                && now.duration_since(failed) >= HISTORY_RETRY)
+                .then_some((server.key, channel))
+        });
+        if let Some((key, channel)) = retry {
+            self.request_history(key, channel, None);
         }
     }
 
