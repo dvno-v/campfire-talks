@@ -97,6 +97,28 @@ fn find_account(db: &rusqlite::Connection, username: &str) -> rusqlite::Result<O
     .optional()
 }
 
+/// The role a usable invite grants, if the invite is usable.
+fn invite_role(
+    db: &rusqlite::Connection,
+    invite_hash: &[u8; 32],
+    now: i64,
+) -> rusqlite::Result<Option<String>> {
+    db.query_row(
+        "SELECT role FROM invites WHERE code_hash = ?1 AND uses < max_uses
+         AND (expires_at IS NULL OR expires_at > ?2)",
+        params![invite_hash.as_slice(), now],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn unusable_invite() -> Failure {
+    fail(
+        ErrorCode::InvalidCredentials,
+        "that invite is invalid, used up, or expired",
+    )
+}
+
 pub(super) async fn register(
     state: &State,
     invite: String,
@@ -106,28 +128,37 @@ pub(super) async fn register(
 ) -> Outcome<(String, User)> {
     let username = validate::username(&username)?;
     validate::password(&password)?;
+    // The invite comes first: without a usable one, nobody learns anything
+    // about existing accounts, and no password is hashed.
+    let invite_hash = auth::digest(&invite);
+    state
+        .db
+        .call(move |db| invite_role(db, &invite_hash, now()))
+        .await?
+        .ok_or_else(unusable_invite)?;
     let lookup = username.clone();
     let existing = state.db.call(move |db| find_account(db, &lookup)).await?;
 
     // A removed member comes back with their old account by proving it is
-    // theirs; anyone else needs a username nobody has.
+    // theirs; anyone else needs a username nobody has. Like a login, only
+    // the right password learns that an account is banned.
     let rejoining = match existing {
         Some(account) => {
-            if account.user.status == MemberStatus::Banned {
-                return Err(fail(
-                    ErrorCode::Forbidden,
-                    "You are banned from this server.",
-                ));
-            }
             let stored = account.password_hash;
             let candidate = password.clone();
-            let theirs = account.user.status == MemberStatus::Removed
+            let theirs = account.user.status != MemberStatus::Active
                 && hashing(state, move || {
                     auth::verify_password(&candidate, Some(&stored))
                 })
                 .await?;
             if !theirs {
                 return Err(fail(ErrorCode::Conflict, "that username is taken"));
+            }
+            if account.user.status == MemberStatus::Banned {
+                return Err(fail(
+                    ErrorCode::Forbidden,
+                    "You are banned from this server.",
+                ));
             }
             Some(account.user.id)
         }
@@ -140,34 +171,28 @@ pub(super) async fn register(
 
     let token = auth::new_token();
     let session_token = token.clone();
-    let invite_hash = auth::digest(&invite);
     let label = validate::device_label(&device);
     let user = state
         .db
         .call(move |db| -> Outcome<User> {
             let now = now();
             let transaction = db.transaction()?;
-            let role: Option<String> = transaction
-                .query_row(
-                    "SELECT role FROM invites WHERE code_hash = ?1 AND uses < max_uses
-                     AND (expires_at IS NULL OR expires_at > ?2)",
-                    params![invite_hash.as_slice(), now],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let role = role.ok_or_else(|| {
-                fail(
-                    ErrorCode::InvalidCredentials,
-                    "that invite is invalid, used up, or expired",
-                )
-            })?;
+            // Checked again: it may have been used up in the meantime.
+            let role = invite_role(&transaction, &invite_hash, now)?.ok_or_else(unusable_invite)?;
             let role = db::parse_role(&role)?;
             let id = match rejoining {
                 Some(id) => {
-                    transaction.execute(
+                    let reactivated = transaction.execute(
                         "UPDATE users SET status = 'active', role = ?2 WHERE id = ?1 AND status = 'removed'",
                         params![id, db::role_name(role)],
                     )?;
+                    // Banned or deleted since the password was checked.
+                    if reactivated == 0 {
+                        return Err(fail(
+                            ErrorCode::Conflict,
+                            "your account changed while you were joining; try again",
+                        ));
+                    }
                     id
                 }
                 None => {

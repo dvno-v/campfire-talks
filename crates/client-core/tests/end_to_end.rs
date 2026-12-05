@@ -639,6 +639,48 @@ async fn demoted_admins_invites_stop_working() {
 }
 
 #[tokio::test]
+async fn registering_without_an_invite_reveals_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, owner, _owner_events, _) = server_with_owner(dir.path()).await;
+    join(&server, "birch").await;
+    let (_cedar, _, cedar) = join(&server, "cedar").await;
+    owner.remove_member(cedar.user.id, true).await.unwrap();
+
+    let invite = server
+        .create_invite(1, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let mut bogus = invite.clone();
+    bogus.code = "NotAnInviteNotAnInvite".into();
+    let (snoop, _) = Client::connect(server.address()).await.unwrap();
+    for name in ["birch", "cedar", "dawn"] {
+        assert_eq!(
+            api_code(snoop.register(&bogus, name, PASSWORD, DEVICE).await),
+            ErrorCode::InvalidCredentials,
+            "without an invite, {name} looks like any other name"
+        );
+    }
+    // With an invite, a banned name looks taken unless you know its password.
+    assert_eq!(
+        api_code(
+            snoop
+                .register(&invite, "cedar", "somebody else's password", DEVICE)
+                .await
+        ),
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        api_code(snoop.register(&invite, "cedar", PASSWORD, DEVICE).await),
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        api_code(snoop.register(&invite, "birch", PASSWORD, DEVICE).await),
+        ErrorCode::Conflict
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn images_and_the_gif_library() {
     let dir = tempfile::tempdir().unwrap();
     let (server, owner, _owner_events, _) = server_with_owner(dir.path()).await;

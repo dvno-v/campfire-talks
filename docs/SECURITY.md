@@ -36,7 +36,9 @@ end-to-end encrypted. A compromised server, app, or device can read them.
 
 - Registering always needs an invite. A fresh server issues a one-time owner
   invite and replaces it on every start until it is used, so there is no "first
-  visitor becomes the owner" race.
+  visitor becomes the owner" race. The invite is checked first, so without a
+  usable one, registering reveals nothing about which usernames exist and
+  hashes no password.
 - Passwords (12–1024 characters) are hashed with Argon2id (19 MiB, 2 passes,
   1 lane) and a random salt.
 - A login for an unknown username is checked against a dummy hash, so it takes
@@ -58,7 +60,9 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   invite deletes their invites too. Banned accounts can't log in or
   re-register.
 - A removed member can only rejoin as their old account by proving its
-  password; a wrong password gets "username taken", like any other name.
+  password. Without it, the name of a removed or banned account answers
+  "username taken", like any other name; only the right password learns that
+  the account is banned.
 - At most 10 password logins or registrations per minute from one address
   (for IPv6, one /64 network). Reconnecting with a saved session has its own
   limit of 120 per minute, since session tokens can't be guessed, so a
