@@ -104,10 +104,12 @@ Status: planned
 
 ## Milestone 6 — Hosting anywhere and releases
 
-Status: planned
+Status: in progress
 
 - [ ] Server manager installs and manages a server on a VPS over SSH
-- [ ] Signed release builds: desktop apps, Android APK, server binaries
+- [x] Release builds of the desktop apps, Android APK, and server binaries,
+      with SHA-256 sums and Sigstore build provenance; APK signed with the
+      project key
 
 ## Later
 

@@ -11,10 +11,37 @@ No domain name, HTTPS certificate, reverse proxy, or Docker is needed.
 - A computer that stays on: a home PC, a small single-board computer, or a
   cheap VPS. Linux, Windows, and macOS all work.
 - One UDP port friends can reach: 7443 unless you choose another.
-- [Rust](https://rustup.rs) (stable) to build the server, until release
-  binaries exist.
 
-## 1. Build
+## 1. Install
+
+Download `campfire-server` from the
+[latest release](https://github.com/dvno-v/campfire-talks/releases) and check
+it before running it. With the [GitHub CLI](https://cli.github.com), logged in:
+
+```bash
+gh release download --repo dvno-v/campfire-talks --clobber \
+  --pattern 'campfire-server-*-linux-x86_64.tar.gz' --pattern SHA256SUMS
+gh attestation verify SHA256SUMS --repo dvno-v/campfire-talks
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf campfire-server-*-linux-x86_64.tar.gz --strip-components=1
+```
+
+`gh attestation verify` shows that `SHA256SUMS` was made by this repository's
+release workflow, and `sha256sum -c` then shows the download matches it.
+Without the GitHub CLI, download both files from the releases page and run only
+the `sha256sum` line: that catches a damaged download, but not a swapped one.
+
+The result is `campfire-server`, a single self-contained file. Copy it wherever
+you like.
+
+Use `linux-aarch64` instead of `linux-x86_64` on ARM machines, such as an ARM
+VPS or a Raspberry Pi running a 64-bit system. The Linux builds need Ubuntu
+24.04, Debian 13, or another system at least as new; on anything older, build
+from source instead. Windows and macOS builds are in the release too.
+
+### Or build from source
+
+You need [Rust](https://rustup.rs) (stable):
 
 ```bash
 git clone https://github.com/dvno-v/campfire-talks.git
@@ -22,8 +49,7 @@ cd campfire-talks
 cargo build --release -p campfire-serverd
 ```
 
-The result is `target/release/campfire-server`, a single self-contained file.
-Copy it wherever you like.
+The result is `target/release/campfire-server`.
 
 ## 2. Choose the address friends will use
 
@@ -88,7 +114,7 @@ example `sudo ufw allow 7443/udp`.
 ## 5. Run it as a service (Linux)
 
 ```bash
-sudo install -m 0755 target/release/campfire-server /usr/local/bin/
+sudo install -m 0755 campfire-server /usr/local/bin/   # target/release/campfire-server if you built it
 sudo systemctl edit --force --full campfire.service
 ```
 
@@ -151,9 +177,9 @@ links keep working. Anything newer than the backup is lost.
 
 ## Upgrading
 
-Pull the new source, rebuild, replace the binary, and restart. The database
-upgrades itself on start, and there is no downgrade path, so take a backup
-first.
+Download and check the new release as in step 1 (or pull the new source and
+rebuild), replace the binary, and restart. The database upgrades itself on
+start, and there is no downgrade path, so take a backup first.
 
 During the rewrite the protocol changes without notice: upgrade the server and
 the apps together.

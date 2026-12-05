@@ -67,6 +67,22 @@ compromised server, app, or device can read them.
 - Campfire's own crates contain no `unsafe` code, apart from the
   `#[unsafe(no_mangle)]` attribute Android needs on the app's entry point.
 
+### Release builds
+
+- Releases are built by GitHub Actions from the tagged commit, without a build
+  cache, with `cargo build --locked`. Third-party actions are pinned to commit
+  hashes.
+- Every release file, and the `SHA256SUMS` file listing them, has a SLSA build
+  provenance attestation signed through Sigstore with a short-lived
+  certificate tied to the release workflow. `gh attestation verify FILE --repo
+  dvno-v/campfire-talks` checks that a file came from that workflow in this
+  repository and has not changed.
+- The jobs that compile code can only read the repository. Signing the
+  attestations and creating the release happen in a separate job that compiles
+  nothing.
+- Release APKs are signed with the project's Android key, and the release
+  workflow stops rather than sign one with anything else.
+
 ## Known gaps
 
 - No independent audit or penetration test.
@@ -91,9 +107,17 @@ compromised server, app, or device can read them.
   forward the port by hand.
 - The app keeps session tokens in a plain file (owner-only on Linux and macOS,
   app-private on Android), not in the platform's credential store.
-- Android builds from CI are signed with a throwaway key unless the repository
-  has a signing key configured, so a build cannot prove it came from the same
-  place as the last one.
+- Release APKs are signed with the project's key. APKs from CI runs fall back
+  to a throwaway key when the repository has no key configured, and such a
+  build cannot prove it came from the same place as the last one.
+- The Android signing key is a GitHub Actions secret. It is available to the
+  APK build, including the build scripts of every dependency, so it is only as
+  safe as the GitHub account and those dependencies.
+- Windows and macOS builds are not signed with a Microsoft or Apple
+  certificate. Their origin can be checked with `gh attestation verify`, but
+  both systems may warn before running them.
+- A build provenance attestation shows where and from which commit a file was
+  built. It says nothing about whether that code, or any dependency, is safe.
 - Losing the data directory loses the server's identity; everyone must be
   invited again.
 
