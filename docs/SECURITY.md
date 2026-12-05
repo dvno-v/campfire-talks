@@ -85,6 +85,10 @@ compromised server, app, or device can read them.
 - Password change, session list, remote session revocation, kick, ban, account
   deletion, and export are not implemented yet (Milestone 4).
 - Backups are a manual, unencrypted copy of the data directory.
+- Campfire Host opens a UDP port on the home router over UPnP while it runs.
+  UPnP itself is unauthenticated, and any program on the local network can
+  use it the same way; switch it off on the router if that matters to you, and
+  forward the port by hand.
 - The app keeps session tokens in a plain file (owner-only on Linux and macOS,
   app-private on Android), not in the platform's credential store.
 - Android builds from CI are signed with a throwaway key unless the repository

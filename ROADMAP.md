@@ -60,14 +60,16 @@ Status: in progress
 
 ## Milestone 3 — Server manager
 
-Status: planned
+Status: in progress
 
-- [ ] Desktop app that runs the server in-process: "host on this PC"
-- [ ] Automatic router port forwarding (UPnP / NAT-PMP), with a plain
-      explanation when the connection is behind carrier-grade NAT
-- [ ] Invite links with QR codes for phones
-- [ ] Start/stop, tray icon, start on login
-- [ ] Who is online, storage used, logs
+- [x] Desktop app that runs the server in-process: "host on this PC"
+- [x] Automatic router port forwarding over UPnP, with a plain explanation when
+      the router refuses or the connection is behind carrier-grade NAT
+- [x] Invite links with QR codes
+- [x] Start and stop; who is online
+- [ ] NAT-PMP / PCP for routers without UPnP
+- [ ] Tray icon, keep running with the window closed, start on login
+- [ ] Storage used and logs
 - [ ] One-click and scheduled encrypted backups, and restore
 
 ## Milestone 4 — Community features

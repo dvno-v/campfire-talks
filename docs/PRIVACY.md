@@ -55,6 +55,13 @@ or you log out, so anyone who can read that file can act as you. Moving tokens
 into the platform's credential store is planned. When the server ends a
 session, the app deletes its token from the file.
 
+## What Campfire Host stores
+
+`host.json` (server name, port, and any address you typed for invite links) and
+the server's data directory, both under `campfire-host/` in the same per-user
+data folder as the app. To find its public address and open the port it talks
+only to your router, over UPnP on the local network.
+
 ## Honest boundary
 
 The server owner can read every message and see who is connected and when.

@@ -1,8 +1,8 @@
 # Hosting a Campfire server
 
-This guide covers the headless `campfire-server`. The planned server manager
-app will do all of this for you on your own PC; until then, it takes a few
-commands.
+This guide covers the headless `campfire-server`, for a VPS or an always-on
+machine. To host from your own desktop, Campfire Host does all of this for you;
+see the [README](../README.md#host-a-server).
 
 No domain name, HTTPS certificate, reverse proxy, or Docker is needed.
 

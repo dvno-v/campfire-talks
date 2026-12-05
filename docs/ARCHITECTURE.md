@@ -23,6 +23,7 @@ it over QUIC. There is no web server, reverse proxy, or browser involved.
 | `serverd` | server, clap | Command line: flags, printing the owner link, signal handling |
 | `client-core` | proto, quinn, rustls | Connecting with a pinned fingerprint, typed requests, event channel |
 | `app` | client-core, slint, tokio | The chat app: Slint UI, saved servers, one background worker per server |
+| `host` | server, slint, igd-next, qrcode | Campfire Host: runs the server in-process, router port mapping, invite links and QR codes |
 
 Boundary rules:
 
@@ -78,6 +79,20 @@ by row, so a list keeps its scroll position as messages arrive.
 
 The UI is one `.slint` file with a phone layout below 720px wide: navigation
 and conversation take turns on the screen instead of sitting side by side.
+
+## Inside Campfire Host
+
+The manager links the server library and runs it in its own process; there is
+no second program to install or supervise. One background task owns the
+running server and the router mapping, and the UI sends it commands (start,
+stop, new invite, change the advertised address).
+
+To choose the address in invite links, it asks the router over UPnP for its WAN
+address and to forward the UDP port to this computer. A WAN address in a
+private or shared range (such as 100.64.0.0/10) means carrier-grade NAT, so no
+mapping can help and the app says so. The mapping is leased for an hour,
+renewed every half hour, and removed when the server stops. Nothing outside the
+local network is contacted to find the public address.
 
 ## Events
 

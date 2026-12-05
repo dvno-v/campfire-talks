@@ -9,8 +9,8 @@ no public discovery, and no third-party services between you and your friends.
 It collects only the data a feature actually needs.
 
 > **Status: early rewrite.** Campfire is being rebuilt from a Python web app
-> into native Rust apps. The server and the desktop chat app work for text
-> chat; the Android build and the server manager are next. Nothing is
+> into native Rust apps. The server, the desktop chat app, and the server
+> manager work for text chat; the Android app builds but is untested on phones. Nothing is
 > compatible with the old version, which lives on in git history at
 > `94b5155`. See the [roadmap](ROADMAP.md).
 
@@ -20,7 +20,7 @@ It collects only the data a feature actually needs.
 | --- | --- | --- |
 | `campfire-server` | The server: one binary, one UDP port, no domain name, no Docker | Working |
 | Chat app | Desktop (Linux, Windows, macOS) and Android, built with Slint | Text chat works on desktop; Android APK builds in CI, untested on phones |
-| Server manager | Desktop app that hosts a server on your own PC in a few clicks | Planned |
+| Campfire Host | Desktop app that hosts a server on your own PC in a few clicks | Works; no tray icon or backups yet |
 
 ## Invite links
 
@@ -36,9 +36,24 @@ talk to anything else at that address. There is no domain to buy and no
 certificate authority involved: whoever sends you the link vouches for the
 server, so send links over something you trust.
 
-## Run a server
+## Host a server
 
-You need [Rust](https://rustup.rs) (stable).
+The easy way is Campfire Host, a desktop app:
+
+```bash
+cargo run --release -p campfire-host
+```
+
+Name the server and press **Start hosting**. The app runs the server, asks your
+router to open the port (UPnP), and shows a one-time owner link plus invite
+links with QR codes. If your router can't open ports automatically, or your
+internet provider shares one public address between customers (carrier-grade
+NAT), it says so and explains what to do instead. The server runs while the app
+is open. Set `CAMPFIRE_HOST_NO_UPNP=1` to keep it from touching your router.
+
+## Run a headless server
+
+For a VPS or an always-on machine. You need [Rust](https://rustup.rs) (stable).
 
 ```bash
 cargo run --release -p campfire-serverd -- --advertise YOUR.PUBLIC.IP --name "Friends"
@@ -84,6 +99,8 @@ cargo fmt --all
 | `crates/serverd` | The headless `campfire-server` binary |
 | `crates/client-core` | Connection logic shared by the desktop and Android apps |
 | `crates/app` | The Slint chat app; one crate builds the desktop binary and the Android library |
+| `crates/host` | Campfire Host, the desktop server manager |
+| `ui/` | Slint colours and controls shared by both apps |
 
 On Linux the app needs the fontconfig development package to build
 (`libfontconfig-dev` on Debian and Ubuntu).
