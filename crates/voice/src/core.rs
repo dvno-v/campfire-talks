@@ -502,6 +502,35 @@ mod tests {
     }
 
     #[test]
+    fn old_audio_isnt_played_again_after_a_pause() {
+        let key = MediaKey::random(0).unwrap();
+        let mut alice = Core::new(5, 0, key.clone());
+        let mut bob = Core::new(5, 1, MediaKey::random(0).unwrap());
+        bob.add_key(0, key);
+        let datagrams: Vec<Vec<u8>> = (0..40)
+            .filter_map(|step| alice.capture(&tone(step)))
+            .map(|d| media::forward(&d, 0).unwrap())
+            .collect();
+        let mut heard = 0.0;
+        for datagram in &datagrams {
+            bob.receive(datagram);
+            heard += energy(&bob.playout());
+        }
+        assert!(heard > 0.5, "it plays the first time ({heard})");
+        // Alice mutes: Bob's buffer runs dry and starts over.
+        for _ in 0..10 {
+            bob.playout();
+        }
+        // The server sends her old packets again: nothing plays.
+        let mut replayed = 0.0;
+        for datagram in &datagrams {
+            bob.receive(datagram);
+            replayed += energy(&bob.playout());
+        }
+        assert_eq!(replayed, 0.0);
+    }
+
+    #[test]
     fn lost_and_reordered_packets_still_play() {
         let key = MediaKey::random(0).unwrap();
         let mut alice = Core::new(5, 0, key.clone());

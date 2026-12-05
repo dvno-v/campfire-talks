@@ -1313,6 +1313,55 @@ mod tests {
     }
 
     #[test]
+    fn viewers_cant_bury_a_share_in_requests() {
+        // At most so many wait; the rest are dropped.
+        let (messages, _unread) = mpsc::channel();
+        let handle = ShareHandle {
+            messages,
+            queued: Arc::default(),
+        };
+        let passed = (0..200)
+            .filter(|_| handle.request(1, ViewerRequest::Refresh))
+            .count();
+        assert_eq!(passed, REQUESTS_QUEUED);
+
+        // Each viewer gets a share of what's sent again, and all of them
+        // together a bounded amount.
+        let now = Instant::now();
+        let mut allowances = Allowances::new(Quality::Hd720);
+        let first = allowances.pieces(1, now);
+        assert!((50..200).contains(&first), "{first}");
+        allowances.spend(1, first);
+        assert_eq!(allowances.pieces(1, now), 0, "used up");
+        let second = allowances.pieces(2, now);
+        assert!(second > 0, "another viewer still may");
+        allowances.spend(2, second);
+        assert_eq!(allowances.pieces(3, now), 0, "but not past the total");
+        let later = now + Duration::from_secs(1);
+        assert_eq!(allowances.pieces(1, later), first, "it comes back");
+        assert!(allowances.refresh(1, now));
+        assert!(!allowances.refresh(1, now), "not again at once");
+        assert!(allowances.refresh(2, now));
+        assert!(allowances.refresh(1, now + REFRESH_EVERY));
+
+        // And a share sends no more than that, however much is asked.
+        let key = MediaKey::random(0).unwrap();
+        let mut sharer = Sharer::new(1, 0, key, Arc::default(), Quality::Hd720).unwrap();
+        let big = RgbaImage::from_fn(1280, 720, |x, y| {
+            image::Rgba([
+                (x * 7 % 251) as u8,
+                (y * 13 % 241) as u8,
+                (x ^ y) as u8,
+                255,
+            ])
+        });
+        // The first picture, a keyframe, is number 0.
+        let sent = sharer.frame(&big);
+        assert!(sent.len() > 3, "{} pieces", sent.len());
+        assert_eq!(sharer.resend(0, &[], 3).len(), 3);
+    }
+
+    #[test]
     fn resend_requests_list_at_most_what_fits() {
         let many: Vec<u16> = (0..1000).collect();
         let request = resend_request(3, 77, &many);
