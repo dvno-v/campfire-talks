@@ -14,7 +14,7 @@
 mod invite;
 mod wire;
 
-pub use invite::{InviteLink, ParseError, ServerAddress, encode_fingerprint};
+pub use invite::{InviteLink, ParseError, ServerAddress, decode_fingerprint, encode_fingerprint};
 pub use wire::{WireError, decode, encode, read_frame, write_frame};
 
 use serde::{Deserialize, Serialize};

@@ -1,0 +1,714 @@
+import { LineEdit, ListView, ScrollView } from "std-widgets.slint";
+
+export struct ServerItem {
+    key: int,
+    name: string,
+    initials: string,
+    active: bool,
+    online: bool,
+}
+
+export struct ChannelItem {
+    id: int,
+    name: string,
+    active: bool,
+}
+
+export struct MessageItem {
+    id: int,
+    author: string,
+    body: string,
+    time: string,
+    // First message of a run by the same author: shows the author line.
+    first: bool,
+}
+
+export struct MemberItem {
+    name: string,
+    role: string,
+}
+
+export global Palette {
+    out property <color> bg: #15110e;
+    out property <color> panel: #1c1713;
+    out property <color> rail: #100d0a;
+    out property <color> raised: #2a231d;
+    out property <color> hover: #231d18;
+    out property <color> border: #30271f;
+    out property <color> text: #efe6dc;
+    out property <color> muted: #a3968a;
+    out property <color> faint: #6f655b;
+    out property <color> accent: #f08a3c;
+    out property <color> accent-text: #1a120b;
+    out property <color> danger: #e5675a;
+    out property <color> online: #7cc47f;
+}
+
+component Divider inherits Rectangle {
+    height: 1px;
+    background: Palette.border;
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 40px;
+    preferred-width: label.preferred-width + 32px;
+    min-width: self.preferred-width;
+    border-radius: 8px;
+    background: !root.enabled ? Palette.raised.with-alpha(0.5)
+        : root.primary ? (touch.pressed ? Palette.accent.darker(0.15) : touch.has-hover ? Palette.accent.brighter(0.08) : Palette.accent)
+        : (touch.pressed ? Palette.hover : touch.has-hover ? Palette.raised.brighter(0.15) : Palette.raised);
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    label := Text {
+        text: root.text;
+        color: !root.enabled ? Palette.faint : root.primary ? Palette.accent-text : Palette.text;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> tooltip;
+    callback clicked;
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    background: touch.has-hover ? Palette.raised : transparent;
+    accessible-role: button;
+    accessible-label: root.tooltip;
+    Text {
+        text: root.icon;
+        color: touch.has-hover ? Palette.text : Palette.muted;
+        font-size: 17px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component RailButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> online: true;
+    in property <string> tooltip;
+    callback clicked;
+    width: 46px;
+    height: 46px;
+    border-radius: root.active || touch.has-hover ? 15px : 23px;
+    background: root.active ? Palette.accent : touch.has-hover ? Palette.raised : Palette.panel;
+    opacity: root.online ? 1 : 0.55;
+    accessible-role: button;
+    accessible-label: root.tooltip;
+    animate border-radius, background { duration: 120ms; }
+    Text {
+        text: root.label;
+        color: root.active ? Palette.accent-text : Palette.text;
+        font-size: 16px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component ChannelRow inherits Rectangle {
+    in property <string> name;
+    in property <bool> active;
+    callback clicked;
+    height: 34px;
+    border-radius: 6px;
+    background: root.active ? Palette.raised : touch.has-hover ? Palette.hover : transparent;
+    accessible-role: button;
+    accessible-label: "Channel " + root.name;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        Text {
+            text: "#";
+            color: Palette.faint;
+            font-size: 17px;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.name;
+            color: root.active ? Palette.text : Palette.muted;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component MessageRow inherits VerticalLayout {
+    in property <MessageItem> item;
+    padding-left: 18px;
+    padding-right: 18px;
+    padding-top: root.item.first ? 12px : 2px;
+    padding-bottom: 2px;
+    spacing: 2px;
+    if root.item.first: HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        Text {
+            text: root.item.author;
+            color: Palette.accent;
+            font-weight: 700;
+        }
+        Text {
+            text: root.item.time;
+            color: Palette.faint;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+    TextInput {
+        text: root.item.body;
+        read-only: true;
+        single-line: false;
+        wrap: word-wrap;
+        color: Palette.text;
+        selection-background-color: Palette.accent.with-alpha(0.35);
+        selection-foreground-color: Palette.text;
+    }
+}
+
+component JoinScreen inherits Rectangle {
+    in property <bool> busy;
+    in property <string> error;
+    in property <bool> can-cancel;
+    in-out property <string> link;
+    in-out property <string> username;
+    in-out property <string> password;
+    in-out property <bool> login-mode;
+    callback submit();
+    callback cancel();
+    background: Palette.bg;
+
+    VerticalLayout {
+        alignment: center;
+        padding: 24px;
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                width: min(400px, root.width - 48px);
+                spacing: 12px;
+                Text {
+                    text: "🔥 Campfire";
+                    font-size: 30px;
+                    font-weight: 800;
+                    color: Palette.text;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.login-mode ? "Log in to a server you already joined. Any invite link to it will do." : "Paste the invite link a friend sent you, then pick a name.";
+                    color: Palette.muted;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 4px; }
+                LineEdit {
+                    placeholder-text: "campfire://…";
+                    text <=> root.link;
+                    enabled: !root.busy;
+                }
+                LineEdit {
+                    placeholder-text: "Username";
+                    text <=> root.username;
+                    enabled: !root.busy;
+                }
+                LineEdit {
+                    placeholder-text: root.login-mode ? "Password" : "Password (at least 12 characters)";
+                    input-type: InputType.password;
+                    text <=> root.password;
+                    enabled: !root.busy;
+                    accepted => {
+                        root.submit();
+                    }
+                }
+                if root.error != "": Text {
+                    text: root.error;
+                    color: Palette.danger;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+                ActionButton {
+                    text: root.busy ? "Connecting…" : root.login-mode ? "Log in" : "Join";
+                    primary: true;
+                    enabled: !root.busy;
+                    clicked => {
+                        root.submit();
+                    }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    ActionButton {
+                        text: root.login-mode ? "I have an invite" : "I already have an account";
+                        enabled: !root.busy;
+                        clicked => {
+                            root.login-mode = !root.login-mode;
+                        }
+                    }
+                    if root.can-cancel: ActionButton {
+                        text: "Cancel";
+                        enabled: !root.busy;
+                        clicked => {
+                            root.cancel();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Campfire";
+    preferred-width: 1100px;
+    preferred-height: 720px;
+    min-width: 320px;
+    min-height: 480px;
+    background: Palette.bg;
+    default-font-size: 14px;
+
+    // "join" or "chat"
+    in-out property <string> screen: "join";
+
+    // Join screen
+    in property <bool> join-busy;
+    in property <string> join-error;
+    in property <bool> can-cancel-join;
+    in-out property <string> join-link;
+    in-out property <string> join-username;
+    in-out property <string> join-password;
+    in-out property <bool> login-mode;
+    callback join(string, string, string, bool);
+    callback cancel-join();
+
+    // Chat screen
+    in property <[ServerItem]> servers;
+    in property <[ChannelItem]> channels;
+    in property <[MessageItem]> messages;
+    in property <[MemberItem]> members;
+    in property <string> server-name;
+    in property <string> channel-name;
+    in property <string> me;
+    in property <string> connection-status;
+    in property <bool> can-manage;
+    in property <bool> has-older;
+    in property <bool> logged-out;
+    in property <string> invite-link;
+    in property <string> notice;
+    in-out property <string> draft;
+    in-out property <bool> show-nav;
+    in-out property <bool> show-members: true;
+    callback select-server(int);
+    callback add-server();
+    callback select-channel(int);
+    callback send(string);
+    callback load-older();
+    callback create-invite();
+    callback dismiss-invite();
+    callback create-channel(string);
+    callback relogin(string);
+
+    property <bool> narrow: root.width < 720px;
+    property <bool> adding-channel;
+    property <string> new-channel;
+    property <string> relogin-password;
+    property <bool> stick-to-bottom: true;
+
+    if root.screen == "join": JoinScreen {
+        busy: root.join-busy;
+        error: root.join-error;
+        can-cancel: root.can-cancel-join;
+        link <=> root.join-link;
+        username <=> root.join-username;
+        password <=> root.join-password;
+        login-mode <=> root.login-mode;
+        submit => {
+            root.join(root.join-link, root.join-username, root.join-password, root.login-mode);
+        }
+        cancel => {
+            root.cancel-join();
+        }
+    }
+
+    if root.screen == "chat": HorizontalLayout {
+        // Navigation: server rail plus channel list. On a phone it takes the
+        // whole screen when open and is hidden otherwise.
+        if !root.narrow || root.show-nav: HorizontalLayout {
+            horizontal-stretch: root.narrow ? 1 : 0;
+            Rectangle {
+                width: 68px;
+                background: Palette.rail;
+                VerticalLayout {
+                    padding: 11px;
+                    spacing: 9px;
+                    alignment: start;
+                    for server in root.servers: RailButton {
+                        label: server.initials;
+                        tooltip: server.name;
+                        active: server.active;
+                        online: server.online;
+                        clicked => {
+                            root.select-server(server.key);
+                        }
+                    }
+                    RailButton {
+                        label: "+";
+                        tooltip: "Join or log in to another server";
+                        clicked => {
+                            root.add-server();
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                width: root.narrow ? root.width - 68px : 240px;
+                background: Palette.panel;
+                VerticalLayout {
+                    HorizontalLayout {
+                        height: 52px;
+                        padding-left: 16px;
+                        padding-right: 8px;
+                        Text {
+                            text: root.server-name;
+                            color: Palette.text;
+                            font-weight: 700;
+                            font-size: 15px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        if root.can-manage: IconButton {
+                            y: 10px;
+                            icon: "⊕";
+                            tooltip: "Invite friends";
+                            clicked => {
+                                root.create-invite();
+                            }
+                        }
+                    }
+                    Divider { }
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 8px;
+                        padding-top: 14px;
+                        height: 44px;
+                        Text {
+                            text: "CHANNELS";
+                            color: Palette.faint;
+                            font-size: 11px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        if root.can-manage: IconButton {
+                            icon: "+";
+                            tooltip: "Create channel";
+                            clicked => {
+                                root.adding-channel = !root.adding-channel;
+                            }
+                        }
+                    }
+                    if root.adding-channel: HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        LineEdit {
+                            placeholder-text: "new-channel";
+                            text <=> root.new-channel;
+                            accepted => {
+                                root.create-channel(root.new-channel);
+                                root.new-channel = "";
+                                root.adding-channel = false;
+                            }
+                        }
+                    }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 2px;
+                            alignment: start;
+                            for channel in root.channels: ChannelRow {
+                                name: channel.name;
+                                active: channel.active;
+                                clicked => {
+                                    root.select-channel(channel.id);
+                                    root.show-nav = false;
+                                }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        height: 52px;
+                        background: Palette.rail.with-alpha(0.5);
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            spacing: 8px;
+                            Rectangle {
+                                width: 9px;
+                                height: 9px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 4.5px;
+                                background: root.connection-status == "" ? Palette.online : Palette.faint;
+                            }
+                            Text {
+                                text: root.me;
+                                color: Palette.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !root.narrow || !root.show-nav: VerticalLayout {
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                height: 52px;
+                padding-left: root.narrow ? 6px : 18px;
+                padding-right: 10px;
+                spacing: 6px;
+                if root.narrow: IconButton {
+                    y: 10px;
+                    icon: "☰";
+                    tooltip: "Channels and servers";
+                    clicked => {
+                        root.show-nav = true;
+                    }
+                }
+                Text {
+                    text: "# " + root.channel-name;
+                    color: Palette.text;
+                    font-weight: 700;
+                    font-size: 15px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.connection-status;
+                    color: Palette.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if !root.narrow: IconButton {
+                    y: 10px;
+                    icon: "👥";
+                    tooltip: "Members";
+                    clicked => {
+                        root.show-members = !root.show-members;
+                    }
+                }
+            }
+            Divider { }
+            if root.has-older: HorizontalLayout {
+                alignment: center;
+                padding: 6px;
+                ActionButton {
+                    text: "Load older messages";
+                    clicked => {
+                        root.stick-to-bottom = false;
+                        root.load-older();
+                    }
+                }
+            }
+            message-list := ListView {
+                vertical-stretch: 1;
+                for message in root.messages: MessageRow {
+                    item: message;
+                }
+                changed content-height => {
+                    if root.stick-to-bottom {
+                        self.content-y = min(0px, self.visible-height - self.content-height);
+                    }
+                }
+                scrolled => {
+                    root.stick-to-bottom = self.content-y <= self.visible-height - self.content-height + 8px;
+                }
+            }
+            if root.logged-out: HorizontalLayout {
+                padding: 12px;
+                spacing: 8px;
+                Text {
+                    text: "Logged out of this server.";
+                    color: Palette.muted;
+                    vertical-alignment: center;
+                }
+                LineEdit {
+                    placeholder-text: "Password";
+                    input-type: InputType.password;
+                    text <=> root.relogin-password;
+                    accepted => {
+                        root.relogin(root.relogin-password);
+                        root.relogin-password = "";
+                    }
+                }
+                ActionButton {
+                    text: "Log in";
+                    clicked => {
+                        root.relogin(root.relogin-password);
+                        root.relogin-password = "";
+                    }
+                }
+            }
+            if !root.logged-out: HorizontalLayout {
+                padding: 12px;
+                spacing: 8px;
+                LineEdit {
+                    placeholder-text: "Message #" + root.channel-name;
+                    text <=> root.draft;
+                    enabled: root.connection-status == "";
+                    accepted => {
+                        root.stick-to-bottom = true;
+                        root.send(root.draft);
+                    }
+                }
+                ActionButton {
+                    text: "Send";
+                    primary: true;
+                    enabled: root.draft != "" && root.connection-status == "";
+                    clicked => {
+                        root.stick-to-bottom = true;
+                        root.send(root.draft);
+                    }
+                }
+            }
+        }
+
+        if !root.narrow && root.show-members: Rectangle {
+            width: 220px;
+            background: Palette.panel;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 6px;
+                alignment: start;
+                Text {
+                    text: "MEMBERS — " + root.members.length;
+                    color: Palette.faint;
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+                for member in root.members: HorizontalLayout {
+                    spacing: 6px;
+                    height: 28px;
+                    Text {
+                        text: member.name;
+                        color: Palette.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    if member.role != "": Text {
+                        text: member.role;
+                        color: Palette.accent;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    // Invite overlay
+    if root.invite-link != "": Rectangle {
+        background: #000000a0;
+        TouchArea { }
+        Rectangle {
+            width: min(520px, root.width - 32px);
+            height: 200px;
+            border-radius: 12px;
+            background: Palette.panel;
+            border-color: Palette.border;
+            border-width: 1px;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: "Invite friends";
+                    color: Palette.text;
+                    font-size: 18px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Works for 10 people over the next 7 days. Send it somewhere you trust.";
+                    color: Palette.muted;
+                    wrap: word-wrap;
+                }
+                invite-field := LineEdit {
+                    text: root.invite-link;
+                    read-only: true;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    ActionButton {
+                        text: "Copy";
+                        clicked => {
+                            invite-field.select-all();
+                            invite-field.copy();
+                        }
+                    }
+                    ActionButton {
+                        text: "Done";
+                        primary: true;
+                        clicked => {
+                            root.dismiss-invite();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Transient notice
+    if root.notice != "": Rectangle {
+        y: root.height - self.height - 84px;
+        x: (root.width - self.width) / 2;
+        width: min(notice-text.preferred-width + 32px, root.width - 32px);
+        height: notice-text.preferred-height + 20px;
+        border-radius: 8px;
+        background: Palette.raised;
+        notice-text := Text {
+            x: 16px;
+            width: parent.width - 32px;
+            text: root.notice;
+            color: Palette.text;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+    }
+}

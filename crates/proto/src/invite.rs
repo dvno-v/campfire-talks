@@ -45,7 +45,7 @@ pub fn encode_fingerprint(fingerprint: &Fingerprint) -> String {
     URL_SAFE_NO_PAD.encode(fingerprint)
 }
 
-fn decode_fingerprint(raw: &str) -> Result<Fingerprint, ParseError> {
+pub fn decode_fingerprint(raw: &str) -> Result<Fingerprint, ParseError> {
     URL_SAFE_NO_PAD
         .decode(raw)
         .ok()

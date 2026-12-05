@@ -1,0 +1,28 @@
+[package]
+name = "campfire-app"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "Campfire chat app for desktop and Android"
+
+[lib]
+# cdylib is what Android loads; lib is what the desktop binary links.
+crate-type = ["lib", "cdylib"]
+
+[[bin]]
+name = "campfire"
+path = "src/main.rs"
+
+[dependencies]
+campfire-client = { version = "0.1.0", path = "../client-core" }
+chrono = "0.4.45"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+slint = { version = "1.19.1", features = ["backend-android-activity-06"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync"] }
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+dirs = "7.0.0"
