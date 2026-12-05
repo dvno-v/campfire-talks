@@ -187,12 +187,21 @@ end-to-end encrypted. A compromised server, app, or device can read them.
 
 - Call audio and screen pictures are encrypted end to end with keys the
   server can't open; the design is in [CALLS.md](CALLS.md). Everyone in a
-  call sees the same four-word call code exactly when everyone sees the same
-  set of keys.
-- When someone leaves, the rest switch to new keys, so the one who left can't
-  follow what comes after.
+  call sees the same four-word call code when everyone sees the same people
+  with the same keys. The words come from a commit-then-reveal exchange, so
+  a server can't search for keys that happen to give matching words; a check
+  that fails shows a warning instead.
+- When someone joins or leaves, the others switch to new keys, so a newcomer
+  can't read what came before and the one who left can't follow what comes
+  after. A replaced key stops working three seconds later, an older key is
+  never taken back, and each packet opens at most once, so the server can't
+  play old audio again.
 - The server forwards media only within a call, screen pictures and shared
-  sound only to those watching, and at most 1.25 MB/s from each connection.
+  sound only to those watching, and requests for pictures only from those
+  watching. Each connection may send at most 1.25 MB/s, of which 16 kB/s of
+  audio, and the server passes on at most 6.25 MB/s from one member, every
+  copy counted. Call requests that would flood others with events are
+  refused.
 - A screen tile that claims a size other than its place in the picture is
   refused before it is decoded, so another call member can't make a viewer
   allocate a huge image. A video picture is put together from at most 4,096
@@ -255,6 +264,9 @@ end-to-end encrypted. A compromised server, app, or device can read them.
 - The call encryption has not had an independent review, and a malicious
   server can listen in by handing out its own keys unless people compare the
   call code.
+- Every call member holds every other member's media key, so who sent a
+  packet rests on the slot the server stamps on it: a member working with the
+  server could send audio or a screen that others take as someone else's.
 - Watching a screen decodes QOI and JPEG from other call members with the
   `qoi` and `image` crates, and H.264 with OpenH264, which is C++, inside
   the app. Only call members can send it (it is encrypted with their media
