@@ -196,6 +196,10 @@ keeps them), and the image storage limit (at least 64 MB).
   applies the photo's rotation, shrinks anything over 4096 pixels, and makes a
   480-pixel preview. GIF frames are rewritten without loss; comments and other
   extras are dropped.
+- Still images can have at most 50 megapixels. GIFs can be at most 2048
+  pixels a side with 1,000 frames, every frame inside the GIF's size, and
+  width × height × frames (counting at most 300, the frames apps keep) at
+  most 16,777,216, so an app holds one in at most 64 MiB.
 - Uploads refused when the server's image storage is full get `StorageFull`.
 - You can see an image you uploaded, one in the GIF library, or one attached
   to a message in a channel you can read.
@@ -346,6 +350,8 @@ refused.
 | Reactions per member | 30 per 10 seconds |
 | Messages in one `History` or `Search` page | up to 900 KiB encoded |
 | Upload size | 16 MB |
+| Still image size | 50 megapixels |
+| Animation width × height × frames (at most 300 counted) | 16,777,216 |
 | Images decoded at once | 2 |
 | Open connections | 256 |
 | Open connections from one address (IPv6: one /64) | 16 |

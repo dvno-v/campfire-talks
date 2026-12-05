@@ -134,9 +134,13 @@ end-to-end encrypted. A compromised server, app, or device can read them.
 - The server decodes every image and encodes it again, so EXIF, GPS, and other
   metadata never get stored. It applies the photo's rotation first. GIFs are
   rewritten frame by frame without loss, dropping comments and extensions.
-- Decoding has limits on dimensions (12,000 pixels a side), memory (512 MB per
-  image, 64 MB per GIF frame), and frame count (1,000), and at most two images
-  decode at once.
+- Decoding has limits on size (12,000 pixels a side and 50 megapixels,
+  checked before decoding), memory (256 MiB per image, 64 MiB per GIF frame),
+  and frame count (1,000), and at most two images decode at once. Big photos
+  are shrunk by averaging, which needs no memory beyond the result.
+- Every GIF frame must lie inside the GIF's size, and an animation's width ×
+  height × frames (counting at most the 300 frames apps keep) can be at most
+  16,777,216 pixels, so holding one in an app takes at most 64 MiB.
 - Total image storage has a ceiling the owner sets (2 GB by default).
 - Deleting a message, a channel, or an account deletes its image files at
   once, as does a direct conversation that ends because an account was
