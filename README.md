@@ -36,9 +36,50 @@ talk to anything else at that address. There is no domain to buy and no
 certificate authority involved: whoever sends you the link vouches for the
 server, so send links over something you trust.
 
+## Downloads
+
+Each [release](https://github.com/dvno-v/campfire-talks/releases) has builds
+made by GitHub Actions from the tagged commit:
+
+| File | What it is |
+| --- | --- |
+| `campfire-VERSION-PLATFORM` | The chat app |
+| `campfire-host-VERSION-PLATFORM` | Campfire Host |
+| `campfire-server-VERSION-PLATFORM` | The headless server |
+| `campfire-VERSION-android-aarch64.apk` | The chat app for Android |
+| `SHA256SUMS` | The SHA-256 of every file above |
+
+`PLATFORM` is `linux-x86_64`, `windows-x86_64`, or `macos-aarch64` (Apple
+silicon); the server also comes as `linux-aarch64` for ARM machines. Windows
+files are `.zip`, the others `.tar.gz`.
+
+The Linux builds need Ubuntu 24.04, Debian 13, or another system at least as
+new; on older systems, build from source. The Windows and macOS builds are not
+signed with a Microsoft or Apple certificate, so both may warn before running
+them the first time.
+
+Every file has a signed build provenance attestation. To check that a file was
+built by this repository's release workflow and not changed since, use the
+[GitHub CLI](https://cli.github.com), logged in:
+
+```bash
+gh attestation verify campfire-server-v0.2.0-linux-x86_64.tar.gz --repo dvno-v/campfire-talks
+```
+
+Or check `SHA256SUMS` that way once, then the other files against it:
+
+```bash
+gh attestation verify SHA256SUMS --repo dvno-v/campfire-talks
+sha256sum -c SHA256SUMS --ignore-missing    # macOS: shasum -a 256 -c …
+```
+
+`sha256sum -c` without the attestation check catches a damaged download, but
+not a file swapped together with its `SHA256SUMS`.
+
 ## Host a server
 
-The easy way is Campfire Host, a desktop app:
+The easy way is Campfire Host, a desktop app. Download `campfire-host` for your
+system from a [release](#downloads), or build and run it from source:
 
 ```bash
 cargo run --release -p campfire-host
@@ -53,7 +94,14 @@ is open. Set `CAMPFIRE_HOST_NO_UPNP=1` to keep it from touching your router.
 
 ## Run a headless server
 
-For a VPS or an always-on machine. You need [Rust](https://rustup.rs) (stable).
+For a VPS or an always-on machine. Download `campfire-server` from a
+[release](#downloads) and run it:
+
+```bash
+./campfire-server --advertise YOUR.PUBLIC.IP --name "Friends"
+```
+
+Or build and run it from source with [Rust](https://rustup.rs) (stable):
 
 ```bash
 cargo run --release -p campfire-serverd -- --advertise YOUR.PUBLIC.IP --name "Friends"
@@ -67,7 +115,8 @@ a service, backups, and upgrades.
 
 ## Use the app
 
-On desktop:
+On desktop, download `campfire` for your system from a [release](#downloads),
+or build and run it from source:
 
 ```bash
 cargo run --release -p campfire-app
@@ -78,11 +127,14 @@ remembers the server and logs back in on its own next time. Set
 `CAMPFIRE_APP_DIR` to keep data somewhere else, for example to run two copies
 side by side as two different people.
 
-On Android, download the `campfire-android` APK from the latest successful
-[CI run](https://github.com/dvno-v/campfire-talks/actions/workflows/rust.yml)
-and install it (Android will ask you to allow installs from that source). Until
-the project has a fixed signing key, uninstall the previous build before
-installing a new one.
+On Android, download the APK from a [release](#downloads) and install it
+(Android will ask you to allow installs from that source). Release APKs are
+signed with the project's key, so a newer release installs as an update.
+Untested builds of the latest code are attached to
+[CI runs](https://github.com/dvno-v/campfire-talks/actions/workflows/rust.yml)
+as `campfire-android`. If Android refuses to install one over the copy you
+have, the two were signed with different keys; uninstalling first works, but
+deletes the app's saved servers and logins.
 
 ## Develop
 
