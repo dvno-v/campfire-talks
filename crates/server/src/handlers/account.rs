@@ -418,10 +418,12 @@ pub(super) async fn set_notify(
             Ok(())
         })
         .await?;
-    state.publish_to(
-        Audience::Users(vec![user.id]),
-        Event::NotifyChanged { channel, mode },
-    );
+    if state.read_limiter.allow(user.id) {
+        state.publish_to(
+            Audience::Users(vec![user.id]),
+            Event::NotifyChanged { channel, mode },
+        );
+    }
     Ok(Response::Ok)
 }
 

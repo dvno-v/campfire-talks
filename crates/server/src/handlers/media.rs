@@ -5,7 +5,7 @@ use campfire_proto::{
 };
 use rusqlite::{OptionalExtension, params};
 
-use super::{Failure, Outcome, Payload, Reply, blocking, fail};
+use super::{Failure, Outcome, Payload, Reply, blocking, fail, pace};
 use crate::{State, db, media, now};
 
 const GIF_RESULTS: usize = 60;
@@ -233,6 +233,7 @@ pub(super) async fn add_gif(
     tags: Vec<String>,
 ) -> Outcome {
     let tags = validate::gif_tags(&tags)?.join(" ");
+    pace(&state.edit_limiter, user.id)?;
     let gif = state
         .db
         .call(move |db| -> Outcome<Gif> {
@@ -266,6 +267,7 @@ pub(super) async fn add_gif(
 }
 
 pub(super) async fn remove_gif(state: &State, user: User, id: GifId) -> Outcome {
+    pace(&state.edit_limiter, user.id)?;
     let removed = state
         .db
         .call(move |db| -> Outcome<Vec<MediaId>> {

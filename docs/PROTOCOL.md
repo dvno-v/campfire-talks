@@ -118,13 +118,16 @@ lower role than their own (see [roles](#roles)).
 | `Search { query, channel, before }` | member | `Messages` |
 
 - `History` returns up to `limit` messages (1–100), newest first, older than
-  `before` when set.
+  `before` when set. A page stops early rather than pass 900 KiB, so it can
+  hold fewer than `limit` messages while older ones remain: ask again with
+  `before` set to the oldest one received. Only an empty page means there is
+  nothing older. Search pages work the same way.
 - `attachments` are uploads you made in the last hour that aren't attached
   yet, or images in the GIF library.
 - Slow mode applies to members; moderators and above are exempt.
 - `MarkRead` only moves the marker forward.
 - `Search` matches every word, or the start of a word, in channels you can
-  read; 50 results per page, newest first.
+  read; at most 50 results per page, newest first.
 
 ### Members and invites
 
@@ -287,7 +290,7 @@ Acting on someone always needs a higher role than theirs.
 | `NotFound` | No such thing, or not one you can see |
 | `InvalidInput` | Breaks an [input rule](#input-rules) |
 | `Conflict` | Name taken, or already done |
-| `RateLimited` | Too fast: logins, messages, or slow mode |
+| `RateLimited` | Too fast: logins, messages, edits, reactions, or slow mode |
 | `StorageFull` | The server's image storage is full |
 | `Internal` | The server failed; details are in its log only |
 
@@ -332,6 +335,9 @@ refused.
 | --- | --- |
 | Logins, registrations, and resumes per IP address | 10 per minute |
 | Messages per member, across channels | 20 per 10 seconds |
+| Edits, and changes to conversations or the GIF library, per member | 20 per 10 seconds |
+| Reactions per member | 30 per 10 seconds |
+| Messages in one `History` or `Search` page | up to 900 KiB encoded |
 | Upload size | 16 MB |
 | Images decoded at once | 2 |
 | Open connections | 256 |

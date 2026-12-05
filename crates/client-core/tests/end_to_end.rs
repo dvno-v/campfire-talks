@@ -54,8 +54,12 @@ async fn no_event(events: &mut Events) {
 }
 
 fn api_code(result: Result<impl std::fmt::Debug, ClientError>) -> ErrorCode {
+    api_error(result).code
+}
+
+fn api_error(result: Result<impl std::fmt::Debug, ClientError>) -> ApiError {
     match result {
-        Err(ClientError::Api(ApiError { code, .. })) => code,
+        Err(ClientError::Api(error)) => error,
         other => panic!("expected an API error, got {other:?}"),
     }
 }
@@ -382,6 +386,20 @@ async fn messages_can_be_edited_replied_to_reacted_and_deleted() {
             .unwrap()
             .is_empty()
     );
+
+    // Reactions have a pace no person reaches, so nobody can flood everyone's
+    // events.
+    let mut refused = None;
+    for round in 0..40 {
+        if let Err(error) = cedar.react(question.id, "🎉", round % 2 == 0).await {
+            refused = Some(error);
+            break;
+        }
+    }
+    assert_eq!(
+        api_code(Err::<(), _>(refused.unwrap())),
+        ErrorCode::RateLimited
+    );
     server.shutdown().await;
 }
 
@@ -435,6 +453,15 @@ async fn direct_conversations_stay_private() {
     assert_eq!(
         api_code(cedar.history(direct.id, None, 10).await),
         ErrorCode::NotFound
+    );
+    // A message in someone else's conversation looks like no message at all.
+    let missing = api_error(cedar.edit_message(secret.id + 1000, "x").await);
+    assert_eq!(missing.code, ErrorCode::NotFound);
+    assert_eq!(api_error(cedar.edit_message(secret.id, "x").await), missing);
+    assert_eq!(api_error(cedar.delete_message(secret.id).await), missing);
+    assert_eq!(
+        api_error(cedar.react(secret.id, "👍", true).await),
+        api_error(cedar.react(secret.id + 1000, "👍", true).await)
     );
     assert!(
         cedar

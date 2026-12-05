@@ -6,7 +6,7 @@ use campfire_proto::{
 };
 use rusqlite::params;
 
-use super::{Outcome, fail, is_unique_violation, readable};
+use super::{Outcome, fail, is_unique_violation, pace, readable};
 use crate::{Audience, State, db, now};
 
 fn require_admin(user: &User) -> Outcome<()> {
@@ -54,6 +54,7 @@ pub(super) async fn update(
     channel: ChannelId,
     changes: ChannelChanges,
 ) -> Outcome {
+    pace(&state.edit_limiter, user.id)?;
     let channel = state
         .db
         .call(move |db| -> Outcome<Channel> {
@@ -170,6 +171,7 @@ pub(super) async fn delete(state: &State, user: User, channel: ChannelId) -> Out
 }
 
 pub(super) async fn open_direct(state: &State, user: User, members: Vec<UserId>) -> Outcome {
+    pace(&state.edit_limiter, user.id)?;
     let mut wanted: Vec<UserId> = members
         .into_iter()
         .chain(std::iter::once(user.id))
@@ -221,6 +223,7 @@ pub(super) async fn open_direct(state: &State, user: User, members: Vec<UserId>)
 }
 
 pub(super) async fn leave_direct(state: &State, user: User, channel: ChannelId) -> Outcome {
+    pace(&state.edit_limiter, user.id)?;
     let channel = state
         .db
         .call(move |db| -> Outcome<Channel> {

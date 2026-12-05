@@ -276,6 +276,18 @@ fn is_unique_violation(error: &rusqlite::Error) -> bool {
         if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
 }
 
+/// Refuse a member who makes changes faster than any person would.
+fn pace(limiter: &crate::auth::RateLimiter<UserId>, user: UserId) -> Outcome<()> {
+    if limiter.allow(user) {
+        Ok(())
+    } else {
+        Err(fail(
+            ErrorCode::RateLimited,
+            "you're doing that very fast; wait a few seconds",
+        ))
+    }
+}
+
 /// Run CPU-heavy work, such as password hashing, off the async threads.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(work)

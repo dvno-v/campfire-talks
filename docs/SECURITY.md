@@ -68,7 +68,8 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   role may do.
 - Every member can read every text channel. Direct conversations, their
   messages, their images, and their events reach only their members; a
-  channel someone can't read looks the same as one that doesn't exist.
+  channel someone can't read looks the same as one that doesn't exist, and
+  so does a message in it.
 - Only the author can edit a message.
 - An upload can be attached only by whoever uploaded it, within an hour,
   unless it's in the GIF library.
@@ -82,7 +83,12 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   validated as described in [PROTOCOL.md](PROTOCOL.md#input-rules), by the same
   code in the server and the apps.
 - Each member may send 20 messages per 10 seconds across all channels; slow
-  mode can lower that per channel.
+  mode can lower that per channel. Edits (including renaming, starting, or
+  leaving conversations and changing the GIF library) are limited to 20 and
+  reactions to 30 per 10 seconds, so one member can't flood everyone's
+  events.
+- Pages of messages stop before 900 KiB, so long messages can't make a
+  channel too big to load.
 - Search terms are quoted before they reach SQLite's full-text search, so its
   query syntax can't be injected.
 - The apps escape everything people type before drawing it, then apply only

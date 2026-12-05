@@ -37,6 +37,17 @@ const AUTH_ATTEMPTS_PER_MINUTE: u32 = 10;
 /// Messages one member may send in [`MESSAGE_WINDOW`], across all channels.
 const MESSAGES_PER_WINDOW: u32 = 20;
 const MESSAGE_WINDOW: Duration = Duration::from_secs(10);
+/// Edits, and changes to conversations and the GIF library, one member may
+/// make in [`MESSAGE_WINDOW`]. Each sends an event through the shared event
+/// channel, so without a limit one member could flood it and make every app
+/// start over with a fresh snapshot.
+const EDITS_PER_WINDOW: u32 = 20;
+/// Reactions one member may add or remove in [`MESSAGE_WINDOW`].
+const REACTIONS_PER_WINDOW: u32 = 30;
+/// Read positions and notification choices one member's other devices hear
+/// about in [`MESSAGE_WINDOW`]. Beyond that they are still saved, just not
+/// announced until the next snapshot.
+const READ_MARKERS_PER_WINDOW: u32 = 30;
 /// Images decoded at the same time; each can briefly use a lot of memory.
 const MEDIA_JOBS: usize = 2;
 const MEDIA_DIR: &str = "media";
@@ -101,6 +112,9 @@ pub(crate) struct State {
     pub auth_limiter: auth::RateLimiter<IpAddr>,
     pub message_limiter: auth::RateLimiter<UserId>,
     pub typing_limiter: auth::RateLimiter<UserId>,
+    pub edit_limiter: auth::RateLimiter<UserId>,
+    pub reaction_limiter: auth::RateLimiter<UserId>,
+    pub read_limiter: auth::RateLimiter<UserId>,
     pub media_dir: PathBuf,
     pub media_jobs: tokio::sync::Semaphore,
     pub calls: calls::Calls,
@@ -460,6 +474,9 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         auth_limiter: auth::RateLimiter::new(AUTH_ATTEMPTS_PER_MINUTE, Duration::from_secs(60)),
         message_limiter: auth::RateLimiter::new(MESSAGES_PER_WINDOW, MESSAGE_WINDOW),
         typing_limiter: auth::RateLimiter::new(MESSAGES_PER_WINDOW, MESSAGE_WINDOW),
+        edit_limiter: auth::RateLimiter::new(EDITS_PER_WINDOW, MESSAGE_WINDOW),
+        reaction_limiter: auth::RateLimiter::new(REACTIONS_PER_WINDOW, MESSAGE_WINDOW),
+        read_limiter: auth::RateLimiter::new(READ_MARKERS_PER_WINDOW, MESSAGE_WINDOW),
         media_dir,
         media_jobs: tokio::sync::Semaphore::new(MEDIA_JOBS),
         calls: calls::Calls::default(),
@@ -499,6 +516,9 @@ async fn housekeeping(state: Arc<State>) {
         state.auth_limiter.prune();
         state.message_limiter.prune();
         state.typing_limiter.prune();
+        state.edit_limiter.prune();
+        state.reaction_limiter.prune();
+        state.read_limiter.prune();
         if let Err(error) = state.db.call(|db| db::delete_expired(db, now())).await {
             tracing::error!("deleting expired sessions and invites failed: {error}");
         }
