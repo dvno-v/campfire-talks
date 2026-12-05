@@ -1,6 +1,7 @@
 //! The device-independent heart of a call: microphone audio in, encrypted
 //! datagrams out; datagrams in, mixed speaker audio out. Everything is 48 kHz
-//! mono `f32` in 10 ms (capture) and 20 ms (playout) frames.
+//! `f32` in 10 ms (capture) and 20 ms (playout) frames: mono for voices,
+//! stereo for the sound of a screen being watched.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -36,8 +37,12 @@ struct Jitter {
 
 impl Jitter {
     fn new() -> Self {
+        Self::with_channels(Channels::Mono)
+    }
+
+    fn with_channels(channels: Channels) -> Self {
         Self {
-            decoder: Decoder::new(RATE, Channels::Mono).expect("valid decoder settings"),
+            decoder: Decoder::new(RATE, channels).expect("valid decoder settings"),
             packets: BTreeMap::new(),
             next: None,
             playing: false,
@@ -59,8 +64,9 @@ impl Jitter {
         }
     }
 
-    /// The next 20 ms, or `None` while waiting for enough audio.
-    fn pop(&mut self, out: &mut [f32; FRAME]) -> bool {
+    /// The next 20 ms (`FRAME` samples per channel, interleaved), or false
+    /// while waiting for enough audio.
+    fn pop(&mut self, out: &mut [f32]) -> bool {
         if !self.playing {
             if self.packets.len() < START_DEPTH {
                 return false;
@@ -93,13 +99,13 @@ impl Jitter {
         if !decoded {
             out.fill(0.0);
         }
-        let rms = (out.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt();
+        let rms = (out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32).sqrt();
         self.level = self.level.max(rms).max(self.level * LEVEL_DECAY);
         true
     }
 
-    fn conceal(&mut self, out: &mut [f32; FRAME]) -> bool {
-        let mut pcm = [0i16; FRAME];
+    fn conceal(&mut self, out: &mut [f32]) -> bool {
+        let mut pcm = vec![0i16; out.len()];
         match self.decoder.conceal(&mut pcm) {
             Ok(_) => {
                 for (sample, value) in out.iter_mut().zip(pcm) {
@@ -153,6 +159,8 @@ pub struct Core {
     pending: Vec<f32>,
     sequence: u32,
     speakers: HashMap<u16, Jitter>,
+    /// The screen being watched, and its sound.
+    watching: Option<(u16, Jitter)>,
     pub muted: bool,
     pub deafened: bool,
     level: f32,
@@ -187,6 +195,7 @@ impl Core {
             pending: Vec::with_capacity(FRAME),
             sequence: 0,
             speakers: HashMap::new(),
+            watching: None,
             muted: false,
             deafened: false,
             level: 0.0,
@@ -219,6 +228,16 @@ impl Core {
     pub fn forget(&mut self, slot: u16) {
         self.keys.forget(slot);
         self.speakers.remove(&slot);
+        if self.watching.as_ref().is_some_and(|(s, _)| *s == slot) {
+            self.watching = None;
+        }
+    }
+
+    /// Play the sound of the screen shared from `slot`, or of none.
+    pub fn watch(&mut self, slot: Option<u16>) {
+        if self.watching.as_ref().map(|(s, _)| *s) != slot {
+            self.watching = slot.map(|slot| (slot, Jitter::with_channels(Channels::Stereo)));
+        }
     }
 
     /// Feed 10 ms of microphone audio; returns a datagram every 20 ms.
@@ -264,7 +283,7 @@ impl Core {
         let Some((kind, slot, sequence, payload)) = media::parse_forwarded(datagram) else {
             return;
         };
-        if kind != media::AUDIO || slot == self.slot {
+        if slot == self.slot {
             return;
         }
         let header = Header {
@@ -273,26 +292,54 @@ impl Core {
             slot,
             sequence,
         };
+        let jitter = match kind {
+            media::AUDIO => self.speakers.entry(slot).or_insert_with(Jitter::new),
+            media::SCREEN_AUDIO => match &mut self.watching {
+                Some((watched, jitter)) if *watched == slot => jitter,
+                _ => return,
+            },
+            _ => return,
+        };
         if let Some(packet) = self.keys.open(&header, payload) {
-            self.speakers
-                .entry(slot)
-                .or_insert_with(Jitter::new)
-                .push(sequence, packet);
+            jitter.push(sequence, packet);
         }
     }
 
-    /// The next 20 ms of everyone else, mixed. It is also what the echo
-    /// canceller learns to remove from the microphone.
+    /// The next 20 ms of everyone else mixed, in mono.
     pub fn playout(&mut self) -> [f32; FRAME] {
-        let mut mixed = [0.0f32; FRAME];
+        let stereo = self.playout_stereo();
+        let mut mono = [0.0f32; FRAME];
+        for (out, pair) in mono.iter_mut().zip(stereo.as_chunks::<2>().0) {
+            *out = (pair[0] + pair[1]) / 2.0;
+        }
+        mono
+    }
+
+    /// The next 20 ms of everyone else, mixed in stereo (interleaved) with
+    /// the sound of the screen being watched. It is also what the echo
+    /// canceller learns to remove from the microphone.
+    pub fn playout_stereo(&mut self) -> [f32; FRAME * 2] {
+        let mut voices = [0.0f32; FRAME];
         let mut frame = [0.0f32; FRAME];
         for speaker in self.speakers.values_mut() {
             if speaker.pop(&mut frame) {
-                for (out, sample) in mixed.iter_mut().zip(frame) {
+                for (out, sample) in voices.iter_mut().zip(frame) {
                     *out += sample;
                 }
             } else {
                 speaker.level *= LEVEL_DECAY;
+            }
+        }
+        let mut mixed = [0.0f32; FRAME * 2];
+        for (pair, voice) in mixed.as_chunks_mut::<2>().0.iter_mut().zip(voices) {
+            *pair = [voice, voice];
+        }
+        if let Some((_, sound)) = &mut self.watching {
+            let mut shared = [0.0f32; FRAME * 2];
+            if sound.pop(&mut shared) {
+                for (out, sample) in mixed.iter_mut().zip(shared) {
+                    *out += sample;
+                }
             }
         }
         for sample in &mut mixed {
@@ -303,12 +350,16 @@ impl Core {
         }
         // Cues play even when deafened, and go through the echo canceller
         // like everything else, so others don't hear them.
-        for sample in &mut mixed {
+        for pair in mixed.as_chunks_mut::<2>().0 {
             if let Some(cue) = self.cues.pop_front() {
-                *sample = (*sample + cue).clamp(-1.0, 1.0);
+                *pair = pair.map(|s| (s + cue).clamp(-1.0, 1.0));
             }
         }
-        for step in mixed.as_chunks::<STEP>().0 {
+        let mut mono = [0.0f32; FRAME];
+        for (out, pair) in mono.iter_mut().zip(mixed.as_chunks::<2>().0) {
+            *out = (pair[0] + pair[1]) / 2.0;
+        }
+        for step in mono.as_chunks::<STEP>().0 {
             let _ = self.echo.handle_render_frame(step);
         }
         mixed
@@ -426,6 +477,78 @@ mod tests {
             }
         }
         assert!(frames > 15, "most of it plays ({frames} frames)");
+    }
+}
+
+#[cfg(test)]
+mod watching {
+    use super::*;
+    use crate::share::{SOUND_FRAME, SoundSharer};
+
+    fn music(step: usize) -> Vec<f32> {
+        (0..SOUND_FRAME / 2)
+            .flat_map(|i| {
+                let t = (step * SOUND_FRAME / 2 + i) as f32 / RATE as f32;
+                // A different note on each side.
+                [
+                    0.3 * (t * 440.0 * std::f32::consts::TAU).sin(),
+                    0.3 * (t * 660.0 * std::f32::consts::TAU).sin(),
+                ]
+            })
+            .collect()
+    }
+
+    fn sides(frame: &[f32]) -> (f32, f32) {
+        let (mut left, mut right) = (0.0, 0.0);
+        for pair in frame.as_chunks::<2>().0 {
+            left += pair[0] * pair[0];
+            right += pair[1] * pair[1];
+        }
+        (left, right)
+    }
+
+    #[test]
+    fn a_screens_sound_plays_in_stereo_only_while_watched() {
+        let key = MediaKey::random(0).unwrap();
+        let mut sharer = SoundSharer::new(5, 2, key.clone(), Default::default());
+        let mut bob = Core::new(5, 1, MediaKey::random(0).unwrap());
+        bob.add_key(2, key);
+        let datagrams: Vec<Vec<u8>> = (0..40)
+            .flat_map(|step| sharer.push(&music(step)))
+            .map(|d| media::forward(&d, 2).unwrap())
+            .collect();
+
+        // Not watching: nothing.
+        for datagram in &datagrams[..10] {
+            bob.receive(datagram);
+            assert_eq!(sides(&bob.playout_stereo()), (0.0, 0.0));
+        }
+        // Watching someone else: still nothing.
+        bob.watch(Some(7));
+        for datagram in &datagrams[10..20] {
+            bob.receive(datagram);
+            assert_eq!(sides(&bob.playout_stereo()), (0.0, 0.0));
+        }
+        // Watching the sharer: both sides play.
+        bob.watch(Some(2));
+        let (mut left, mut right) = (0.0, 0.0);
+        for datagram in &datagrams[20..] {
+            bob.receive(datagram);
+            let (l, r) = sides(&bob.playout_stereo());
+            left += l;
+            right += r;
+        }
+        assert!(left > 1.0 && right > 1.0, "left {left}, right {right}");
+        // Deafened: silence.
+        bob.deafened = true;
+        bob.watch(None);
+        bob.watch(Some(2));
+        for step in 40..50 {
+            for datagram in sharer.push(&music(step)) {
+                bob.receive(&media::forward(&datagram, 2).unwrap());
+            }
+            assert_eq!(sides(&bob.playout_stereo()), (0.0, 0.0));
+        }
     }
 }
 

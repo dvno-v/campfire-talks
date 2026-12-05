@@ -120,7 +120,18 @@ jobs:
           rustup default stable
       - name: Install system libraries for the app
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libasound2-dev libpipewire-0.3-dev libclang-dev libgbm-dev libegl-dev libxcb1-dev libwayland-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libasound2-dev libpipewire-0.3-dev libclang-dev libgbm-dev libegl-dev libxcb1-dev libwayland-dev nasm
+      # The screen-share video encoder (OpenH264) uses NASM for its x86
+      # assembly. Without NASM it still builds, but runs about three times
+      # slower, so make sure it's there. ARM builds use their own assembly.
+      - name: Install NASM
+        if: runner.os == 'Windows'
+        run: |
+          choco install nasm --no-progress -y
+          echo "C:\Program Files\NASM" >> "$GITHUB_PATH"
+      - name: Check NASM
+        if: runner.os != 'macOS' && runner.arch == 'X64'
+        run: nasm -v
       - name: Build
         run: |
           args=()

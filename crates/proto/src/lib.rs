@@ -706,9 +706,20 @@ pub mod media {
     use super::MEDIA_VERSION;
 
     pub const AUDIO: u8 = 1;
+    /// A piece of a shared screen as still tiles ("sharp text").
     pub const VIDEO: u8 = 2;
     /// Ask a sender for a fresh keyframe; the payload is the sender's slot.
     pub const KEYFRAME_REQUEST: u8 = 3;
+    /// A piece of a shared screen as H.264 video.
+    pub const SCREEN_VIDEO: u8 = 4;
+    /// The sound of a shared screen: stereo Opus.
+    pub const SCREEN_AUDIO: u8 = 5;
+
+    /// Whether `kind` belongs to a screen share, and so goes only to the
+    /// people watching it.
+    pub fn is_screen(kind: u8) -> bool {
+        matches!(kind, VIDEO | SCREEN_VIDEO | SCREEN_AUDIO)
+    }
 
     pub const SENT_HEADER: usize = 6;
     pub const FORWARDED_HEADER: usize = 8;

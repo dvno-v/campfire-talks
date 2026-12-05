@@ -13,6 +13,8 @@ mod links;
 mod media;
 mod platform;
 mod render;
+#[cfg(not(target_os = "android"))]
+mod sound;
 mod store;
 mod text;
 mod worker;

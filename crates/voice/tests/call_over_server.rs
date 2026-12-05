@@ -129,7 +129,7 @@ async fn a_call_carries_sound_end_to_end() {
 
 #[tokio::test]
 async fn a_shared_screen_reaches_the_watcher() {
-    use campfire_voice::share::{Sharer, Viewer};
+    use campfire_voice::share::{Quality, Sharer, Viewer};
     use std::sync::Arc;
 
     let dir = tempfile::tempdir().unwrap();
@@ -164,7 +164,8 @@ async fn a_shared_screen_reaches_the_watcher() {
 
     // Keys would come through ShareKeys, as in the audio test.
     let key = MediaKey::random(0).unwrap();
-    let mut sharer = Sharer::new(room, alice_slot, key.clone(), Arc::default());
+    let mut sharer =
+        Sharer::new(room, alice_slot, key.clone(), Arc::default(), Quality::Text).unwrap();
     let mut viewer = Viewer::new(room);
     viewer.add_key(alice_slot, key);
     viewer.watch(Some(alice_slot));
@@ -206,5 +207,111 @@ async fn a_shared_screen_reaches_the_watcher() {
         same as f64 > 0.95 * f64::from(1280 * 720),
         "almost every pixel arrives exactly ({same}); largest datagram {largest} bytes"
     );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn video_and_sound_reach_only_those_watching() {
+    use campfire_client::proto::media;
+    use campfire_voice::core::{Core, FRAME};
+    use campfire_voice::share::{Quality, Sharer, SoundSharer, Viewer};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = campfire_server::start(Config {
+        data_dir: dir.path().to_path_buf(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        advertise_host: "127.0.0.1".into(),
+        server_name: "Films".into(),
+    })
+    .await
+    .unwrap();
+    let owner_invite = server.owner_invite.clone().unwrap();
+    let (alice, _) = Client::connect(&owner_invite.server).await.unwrap();
+    alice
+        .register(&owner_invite, "alice", PASSWORD, "test")
+        .await
+        .unwrap();
+    let mut others = Vec::new();
+    for name in ["bob", "carol"] {
+        let invite = server
+            .create_invite(1, Duration::from_secs(600))
+            .await
+            .unwrap();
+        let (client, _) = Client::connect(&invite.server).await.unwrap();
+        client
+            .register(&invite, name, PASSWORD, "test")
+            .await
+            .unwrap();
+        others.push(client);
+    }
+    let (bob, carol) = (&others[0], &others[1]);
+    let room = alice.create_channel("room", true).await.unwrap().id;
+    let (alice_slot, _) = alice.join_call(room, [1; 32]).await.unwrap();
+    let mut bob_media = bob.media();
+    let mut carol_media = carol.media();
+    let (bob_slot, _) = bob.join_call(room, [2; 32]).await.unwrap();
+    carol.join_call(room, [3; 32]).await.unwrap();
+    alice.call_state(false, false, true).await.unwrap();
+    // Bob watches; Carol only listens to the call.
+    bob.watch_screen(Some(alice_slot)).await.unwrap();
+
+    let key = MediaKey::random(0).unwrap();
+    let mut sharer = Sharer::new(
+        room,
+        alice_slot,
+        key.clone(),
+        Arc::default(),
+        Quality::Hd720,
+    )
+    .unwrap();
+    let mut sound = SoundSharer::new(room, alice_slot, key.clone(), Arc::default());
+    let mut viewer = Viewer::new(room);
+    viewer.add_key(alice_slot, key.clone());
+    viewer.watch(Some(alice_slot));
+    let mut bob_core = Core::new(room, bob_slot, MediaKey::random(0).unwrap());
+    bob_core.add_key(alice_slot, key);
+    bob_core.watch(Some(alice_slot));
+
+    let screen = |t: u32| {
+        image::RgbaImage::from_fn(1280, 720, |x, y| {
+            image::Rgba([((x + t * 8) % 256) as u8, (y % 256) as u8, 90, 255])
+        })
+    };
+    let mut sent = 0;
+    for t in 0..5 {
+        let mut datagrams = sharer.frame(&screen(t));
+        let samples: Vec<f32> = (0..FRAME * 2)
+            .map(|i| 0.3 * ((i / 2 + t as usize * FRAME) as f32 * 0.05).sin())
+            .collect();
+        datagrams.extend(sound.push(&samples));
+        for datagram in datagrams {
+            alice.send_media(datagram).expect("fits a datagram");
+            sent += 1;
+            tokio::time::sleep(Duration::from_micros(300)).await;
+        }
+    }
+    let mut kinds = Vec::new();
+    while let Ok(Some(datagram)) =
+        tokio::time::timeout(Duration::from_millis(500), bob_media.recv()).await
+    {
+        kinds.push(datagram[1]);
+        viewer.receive(&datagram);
+        bob_core.receive(&datagram);
+    }
+    assert_eq!(kinds.len(), sent, "bob gets every datagram");
+    assert_eq!(
+        kinds.iter().filter(|k| **k == media::SCREEN_AUDIO).count(),
+        5
+    );
+    let picture = viewer.picture().expect("bob sees the video");
+    assert_eq!(picture.dimensions(), (1280, 720));
+    let heard: f32 = (0..5)
+        .map(|_| bob_core.playout_stereo().iter().map(|s| s * s).sum::<f32>())
+        .sum();
+    assert!(heard > 1.0, "bob hears the shared sound ({heard})");
+
+    let carol_got = tokio::time::timeout(Duration::from_millis(300), carol_media.recv()).await;
+    assert!(carol_got.is_err(), "carol, not watching, gets none of it");
     server.shutdown().await;
 }

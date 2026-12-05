@@ -66,6 +66,8 @@ pub fn wire(ui: &AppWindow) {
             c.share_screen(u32::try_from(id).ok());
         })
     });
+    state.on_choose_share_quality(|name| with(|c| c.choose_share_quality(&name)));
+    state.on_set_share_sound(|on| with(|c| c.set_share_sound(on)));
     state.on_watch_screen(|slot| with(|c| c.watch_screen(u16::try_from(slot).ok())));
     state.on_stop_watching(|| with(|c| c.watch_screen(None)));
     state.on_toggle_call_mute(|| {

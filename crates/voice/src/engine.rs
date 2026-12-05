@@ -4,7 +4,7 @@
 //! One thread owns the audio streams (some platforms don't let them move
 //! between threads) and every few milliseconds resamples what the microphone
 //! captured to 48 kHz, feeds it through the core, and keeps the speaker's
-//! queue topped up with the mix.
+//! queue topped up with the mix, in stereo for a watched screen's sound.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,6 +82,8 @@ pub enum Control {
     Muted(bool),
     Deafened(bool),
     Cue(crate::core::Cue),
+    /// Play the sound of the screen shared from this slot, or of none.
+    Watch(Option<u16>),
 }
 
 /// Which microphone and speaker to use, by cpal device id; `None` is the
@@ -236,6 +238,8 @@ fn input_stream<T: SizedSample + Send + 'static>(
     )
 }
 
+/// `queue` holds interleaved stereo. A mono device gets both sides mixed;
+/// on a device with more than two channels, the rest get the mix as well.
 fn output_stream<T: SizedSample + Send + 'static>(
     device: &cpal::Device,
     config: StreamConfig,
@@ -248,8 +252,14 @@ fn output_stream<T: SizedSample + Send + 'static>(
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
             let mut queue = lock(&queue);
             for frame in data.chunks_mut(channels) {
-                let sample = queue.pop_front().unwrap_or(0.0);
-                frame.fill(from_f32(sample));
+                let left = queue.pop_front().unwrap_or(0.0);
+                let right = queue.pop_front().unwrap_or(0.0);
+                let both = from_f32((left + right) / 2.0);
+                frame.fill(both);
+                if let [first, second, ..] = frame {
+                    *first = from_f32(left);
+                    *second = from_f32(right);
+                }
             }
         },
         |error| eprintln!("speaker: {error}"),
@@ -319,6 +329,7 @@ fn apply(core: &mut Core, control: Control) {
         Control::Muted(muted) => core.muted = muted,
         Control::Deafened(deafened) => core.deafened = deafened,
         Control::Cue(cue) => core.cue(cue),
+        Control::Watch(slot) => core.watch(slot),
     }
 }
 
@@ -355,8 +366,10 @@ fn run(
     }
     let mut upsample = input.as_ref().map(|(_, rate)| Resampler::new(*rate, RATE));
     let out_rate = output.as_ref().map(|(_, rate)| *rate);
-    let mut downsample = out_rate.map(|rate| Resampler::new(RATE, rate));
-    let ahead = out_rate.map(|rate| (f64::from(rate) * PLAYBACK_AHEAD.as_secs_f64()) as usize);
+    let mut downsample =
+        out_rate.map(|rate| (Resampler::new(RATE, rate), Resampler::new(RATE, rate)));
+    // Samples of both sides together.
+    let ahead = out_rate.map(|rate| 2 * (f64::from(rate) * PLAYBACK_AHEAD.as_secs_f64()) as usize);
     let mut pending: Vec<f32> = Vec::with_capacity(STEP * 4);
     // Without a speaker, keep time by the clock instead.
     let started = Instant::now();
@@ -378,11 +391,18 @@ fn run(
             }
         }
         match (downsample.as_mut(), ahead) {
-            (Some(downsample), Some(ahead)) => {
+            (Some((left, right)), Some(ahead)) => {
                 while lock(&playback).len() < ahead {
-                    let mixed = core.playout();
-                    let samples = downsample.process(&mixed);
-                    lock(&playback).extend(samples);
+                    let mixed = core.playout_stereo();
+                    let (l, r): (Vec<f32>, Vec<f32>) = mixed
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|p| (p[0], p[1]))
+                        .unzip();
+                    // Both sides resample alike, so they stay the same length.
+                    let (l, r) = (left.process(&l), right.process(&r));
+                    lock(&playback).extend(l.into_iter().zip(r).flat_map(|(l, r)| [l, r]));
                 }
             }
             _ => {

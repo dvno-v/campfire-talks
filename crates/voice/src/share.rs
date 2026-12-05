@@ -2,7 +2,9 @@
 //!
 //! [`Sharer`] and [`Viewer`] turn pictures into encrypted datagrams and back;
 //! [`Sharing`] and [`Watching`] run them on their own threads, with the
-//! sender paced to [`SHARE_RATE`] so a share never floods anyone's upload.
+//! sender paced to its [`Quality`]'s rate so a share never floods anyone's
+//! upload. A share can carry the computer's sound too ([`SoundSharer`]),
+//! which the call's audio engine plays for those watching.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -11,22 +13,93 @@ use std::time::{Duration, Instant};
 
 use campfire_proto::{ChannelId, media};
 use image::RgbaImage;
+use mousiki::{Application, Bitrate, Channels, Signal};
 
+use crate::core::RATE;
 use crate::crypto::{self, Header, Keyring, MediaKey};
 use crate::screen::{Decoder, Encoder};
+use crate::video::{VideoDecoder, VideoEncoder};
 
-/// Bytes per second a share may send: 2 Mbit/s, about a quarter of a
-/// typical home upload per viewer.
-pub const SHARE_RATE: u32 = 250_000;
-/// At most this many pictures a second.
-const FRAME_INTERVAL: Duration = Duration::from_millis(100);
 /// How often a watcher without a picture asks again.
 const ASK_AGAIN: Duration = Duration::from_millis(1500);
+/// A watcher asks for a keyframe at most this often.
+const ASK_GAP: Duration = Duration::from_millis(500);
+
+/// How a screen is shared, chosen by the sharer for each share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quality {
+    /// Still pictures in lossless tiles, up to 10 a second: sharpest for
+    /// documents and code, and the least data.
+    #[default]
+    Text,
+    /// Video fitting 1280×720, 30 pictures a second.
+    Hd720,
+    /// Video fitting 1920×1080, 30 pictures a second.
+    Hd1080,
+}
+
+impl Quality {
+    /// The largest picture sent; bigger screens are scaled down to fit.
+    pub fn max_size(self) -> (u32, u32) {
+        match self {
+            Quality::Text => (crate::screen::MAX_WIDTH, crate::screen::MAX_HEIGHT),
+            Quality::Hd720 => (1280, 720),
+            Quality::Hd1080 => (1920, 1080),
+        }
+    }
+
+    /// How often a picture is taken.
+    pub fn interval(self) -> Duration {
+        match self {
+            Quality::Text => Duration::from_millis(100),
+            Quality::Hd720 | Quality::Hd1080 => Duration::from_micros(33_333),
+        }
+    }
+
+    /// What the video encoder aims at, in bits a second.
+    fn bitrate(self) -> u32 {
+        match self {
+            Quality::Text => 0,
+            Quality::Hd720 => 3_000_000,
+            Quality::Hd1080 => 6_000_000,
+        }
+    }
+
+    /// Bytes a second the share's pictures may send. Video gets room above
+    /// its aim for keyframes, which are several times a normal picture.
+    pub fn send_rate(self) -> u32 {
+        match self {
+            // 2 Mbit/s.
+            Quality::Text => 250_000,
+            other => other.bitrate() / 8 * 7 / 5,
+        }
+    }
+
+    /// The name kept in preferences.
+    pub fn name(self) -> &'static str {
+        match self {
+            Quality::Text => "text",
+            Quality::Hd720 => "720p",
+            Quality::Hd1080 => "1080p",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Quality::Text, Quality::Hd720, Quality::Hd1080]
+            .into_iter()
+            .find(|q| q.name() == name)
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+enum Pictures {
+    Tiles(Encoder),
+    Video(Box<VideoEncoder>),
 }
 
 /// Turns pictures of this device's screen into encrypted datagrams.
@@ -37,17 +110,131 @@ pub struct Sharer {
     /// Shared with any earlier share in the same call, so a sequence number
     /// is never used twice under one key.
     sequence: Arc<AtomicU32>,
-    encoder: Encoder,
+    quality: Quality,
+    pictures: Pictures,
 }
 
 impl Sharer {
+    pub fn new(
+        channel: ChannelId,
+        slot: u16,
+        key: MediaKey,
+        sequence: Arc<AtomicU32>,
+        quality: Quality,
+    ) -> Result<Self, String> {
+        let pictures = match quality {
+            Quality::Text => Pictures::Tiles(Encoder::new()),
+            video => {
+                let fps = 1.0 / video.interval().as_secs_f32();
+                Pictures::Video(Box::new(VideoEncoder::new(video.bitrate(), fps)?))
+            }
+        };
+        Ok(Self {
+            channel,
+            slot,
+            key,
+            sequence,
+            quality,
+            pictures,
+        })
+    }
+
+    pub fn quality(&self) -> Quality {
+        self.quality
+    }
+
+    pub fn set_key(&mut self, key: MediaKey) {
+        self.key = key;
+    }
+
+    /// Send the whole picture next time, for a viewer who just arrived or
+    /// lost some of it.
+    pub fn refresh(&mut self) {
+        match &mut self.pictures {
+            Pictures::Tiles(encoder) => encoder.refresh(),
+            Pictures::Video(encoder) => encoder.refresh(),
+        }
+    }
+
+    /// Whether a still screen should be encoded again.
+    pub fn due(&self) -> bool {
+        match &self.pictures {
+            Pictures::Tiles(encoder) => encoder.due(),
+            Pictures::Video(encoder) => encoder.due(),
+        }
+    }
+
+    /// The datagrams for one picture.
+    pub fn frame(&mut self, image: &RgbaImage) -> Vec<Vec<u8>> {
+        let (kind, pieces) = match &mut self.pictures {
+            Pictures::Tiles(encoder) => (media::VIDEO, encoder.encode(image)),
+            Pictures::Video(encoder) => (media::SCREEN_VIDEO, encoder.encode(image)),
+        };
+        pieces
+            .into_iter()
+            .map(|piece| {
+                let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+                seal(&self.key, self.channel, self.slot, kind, sequence, &piece)
+            })
+            .collect()
+    }
+}
+
+fn seal(
+    key: &MediaKey,
+    channel: ChannelId,
+    slot: u16,
+    kind: u8,
+    sequence: u32,
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let header = Header {
+        channel,
+        kind,
+        slot,
+        sequence,
+    };
+    let mut datagram = media::sent(kind, sequence).to_vec();
+    datagram.extend_from_slice(&crypto::encrypt(key, &header, plaintext));
+    datagram
+}
+
+/// Samples in 20 ms of stereo, one Opus frame of a share's sound.
+pub const SOUND_FRAME: usize = 960 * 2;
+const SOUND_BITRATE: i32 = 128_000;
+const SOUND_MAX_PACKET: usize = 1100;
+/// Quieter than this is silence, and isn't sent.
+const SILENCE: f32 = 1.0 / 32768.0;
+
+/// Turns the sound of a shared screen (48 kHz stereo, interleaved) into
+/// encrypted datagrams, one per 20 ms.
+pub struct SoundSharer {
+    channel: ChannelId,
+    slot: u16,
+    key: MediaKey,
+    /// Numbers this call's sound datagrams across shares; with their own
+    /// kind, they never repeat a nonce.
+    sequence: Arc<AtomicU32>,
+    encoder: mousiki::Encoder,
+    pending: Vec<f32>,
+}
+
+impl SoundSharer {
     pub fn new(channel: ChannelId, slot: u16, key: MediaKey, sequence: Arc<AtomicU32>) -> Self {
+        // Music mode, full band, stereo: films, games, and music sound as
+        // they should.
+        let encoder = mousiki::Encoder::builder(RATE, Channels::Stereo, Application::Audio)
+            .bitrate(Bitrate::Bits(SOUND_BITRATE))
+            .signal(Signal::Music)
+            .build()
+            .expect("valid encoder settings");
         Self {
             channel,
             slot,
             key,
             sequence,
-            encoder: Encoder::new(),
+            encoder,
+            pending: Vec::with_capacity(SOUND_FRAME * 2),
         }
     }
 
@@ -55,33 +242,36 @@ impl Sharer {
         self.key = key;
     }
 
-    /// Send the whole picture next time, for a viewer who just arrived.
-    pub fn refresh(&mut self) {
-        self.encoder.refresh();
+    /// Take 48 kHz interleaved stereo; returns the datagrams for every
+    /// complete 20 ms. Silence isn't sent.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
+        self.pending.extend_from_slice(samples);
+        let mut out = Vec::new();
+        while self.pending.len() >= SOUND_FRAME {
+            let frame: Vec<f32> = self.pending.drain(..SOUND_FRAME).collect();
+            if frame.iter().all(|s| s.abs() < SILENCE) {
+                continue;
+            }
+            let mut packet = [0u8; SOUND_MAX_PACKET];
+            let Ok(size) = self.encoder.encode_float(&frame, &mut packet) else {
+                continue;
+            };
+            let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+            out.push(seal(
+                &self.key,
+                self.channel,
+                self.slot,
+                media::SCREEN_AUDIO,
+                sequence,
+                &packet[..size],
+            ));
+        }
+        out
     }
 
-    pub fn due(&self) -> bool {
-        self.encoder.due()
-    }
-
-    /// The datagrams for one picture.
-    pub fn frame(&mut self, image: &RgbaImage) -> Vec<Vec<u8>> {
-        self.encoder
-            .encode(image)
-            .into_iter()
-            .map(|piece| {
-                let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-                let header = Header {
-                    channel: self.channel,
-                    kind: media::VIDEO,
-                    slot: self.slot,
-                    sequence,
-                };
-                let mut datagram = media::sent(media::VIDEO, sequence).to_vec();
-                datagram.extend_from_slice(&crypto::encrypt(&self.key, &header, &piece));
-                datagram
-            })
-            .collect()
+    /// Forget sound not yet sent, after a pause with nobody watching.
+    pub fn clear(&mut self) {
+        self.pending.clear();
     }
 }
 
@@ -97,7 +287,11 @@ pub struct Viewer {
     channel: ChannelId,
     keys: Keyring,
     watching: Option<u16>,
-    decoder: Decoder,
+    tiles: Decoder,
+    video: VideoDecoder,
+    /// Whether the share is video rather than tiles, going by what came
+    /// last.
+    is_video: bool,
 }
 
 impl Viewer {
@@ -106,7 +300,9 @@ impl Viewer {
             channel,
             keys: Keyring::default(),
             watching: None,
-            decoder: Decoder::default(),
+            tiles: Decoder::default(),
+            video: VideoDecoder::default(),
+            is_video: false,
         }
     }
 
@@ -124,7 +320,9 @@ impl Viewer {
     pub fn watch(&mut self, slot: Option<u16>) {
         if self.watching != slot {
             self.watching = slot;
-            self.decoder = Decoder::default();
+            self.tiles = Decoder::default();
+            self.video = VideoDecoder::default();
+            self.is_video = false;
         }
     }
 
@@ -133,7 +331,7 @@ impl Viewer {
         let Some((kind, slot, sequence, payload)) = media::parse_forwarded(datagram) else {
             return false;
         };
-        if kind != media::VIDEO || Some(slot) != self.watching {
+        if !matches!(kind, media::VIDEO | media::SCREEN_VIDEO) || Some(slot) != self.watching {
             return false;
         }
         let header = Header {
@@ -142,13 +340,38 @@ impl Viewer {
             slot,
             sequence,
         };
-        self.keys
-            .open(&header, payload)
-            .is_some_and(|piece| self.decoder.push(&piece))
+        let Some(piece) = self.keys.open(&header, payload) else {
+            return false;
+        };
+        let video = kind == media::SCREEN_VIDEO;
+        let switched = video != self.is_video;
+        self.is_video = video;
+        let changed = if video {
+            self.video.push(&piece)
+        } else {
+            self.tiles.push(&piece)
+        };
+        changed || (switched && self.picture().is_some())
     }
 
     pub fn picture(&self) -> Option<&RgbaImage> {
-        self.decoder.picture()
+        if self.is_video {
+            self.video.picture()
+        } else {
+            self.tiles.picture()
+        }
+    }
+
+    /// Whether the sharer should be asked for a whole picture: nothing has
+    /// arrived yet, or video lost a picture and is frozen.
+    fn stuck(&self) -> bool {
+        self.watching.is_some()
+            && (self.picture().is_none() || (self.is_video && !self.video.in_step()))
+    }
+
+    /// Whether video just lost a picture; asking clears it.
+    fn take_keyframe_wanted(&mut self) -> bool {
+        self.is_video && self.video.take_keyframe_wanted()
     }
 }
 
@@ -197,43 +420,113 @@ pub enum ShareControl {
     Watchers(u16),
 }
 
+/// Where a share's sound comes from: each call returns what was captured
+/// since the last, as 48 kHz interleaved stereo.
+pub type SoundSource = Box<dyn FnMut() -> Vec<f32> + Send>;
+
+enum SoundControl {
+    SetKey(MediaKey),
+    Watched(bool),
+}
+
+/// Send a share's sound on its own thread, so a big picture waiting for its
+/// turn never holds it up.
+fn sound_thread(
+    mut sharer: SoundSharer,
+    mut source: SoundSource,
+    controls: mpsc::Receiver<SoundControl>,
+    stop: Arc<AtomicBool>,
+    send: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("campfire-share-sound".into())
+        .spawn(move || {
+            let mut watched = true;
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+                while let Ok(control) = controls.try_recv() {
+                    match control {
+                        SoundControl::SetKey(key) => sharer.set_key(key),
+                        SoundControl::Watched(now) => {
+                            if !now {
+                                sharer.clear();
+                            }
+                            watched = now;
+                        }
+                    }
+                }
+                let samples = source();
+                if !watched {
+                    continue;
+                }
+                for datagram in sharer.push(&samples) {
+                    send(datagram);
+                }
+            }
+        })
+        .ok()
+}
+
 /// A screen share running on its own thread.
 pub struct Sharing {
     controls: mpsc::Sender<ShareControl>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    sound: Option<JoinHandle<()>>,
 }
 
 impl Sharing {
-    /// Start sending pictures. `frames` returns the newest picture of the
-    /// screen when there is a new one; `send` sends a datagram.
+    /// Start sending pictures, and sound if there's a `sound` source.
+    /// `frames` returns the newest picture of the screen when there is a new
+    /// one; `send` sends a datagram.
     pub fn start(
         mut sharer: Sharer,
         mut frames: impl FnMut() -> Option<RgbaImage> + Send + 'static,
-        send: impl Fn(Vec<u8>) + Send + 'static,
+        sound: Option<(SoundSharer, SoundSource)>,
+        send: impl Fn(Vec<u8>) + Send + Sync + 'static,
     ) -> Self {
         let (controls, receiver) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let send: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(send);
+        let (sound, sound_controls) = match sound {
+            Some((sound_sharer, source)) => {
+                let (sender, receiver) = mpsc::channel();
+                let thread =
+                    sound_thread(sound_sharer, source, receiver, stop.clone(), send.clone());
+                (thread, Some(sender))
+            }
+            None => (None, None),
+        };
         let worker = {
             let stop = stop.clone();
             std::thread::Builder::new()
                 .name("campfire-share".into())
                 .spawn(move || {
-                    let mut pace = Pace::new(SHARE_RATE);
+                    let interval = sharer.quality().interval();
+                    let mut pace = Pace::new(sharer.quality().send_rate());
                     let mut last: Option<RgbaImage> = None;
                     // Until told otherwise, assume someone is watching.
                     let mut watched = true;
+                    let tell_sound = |control: SoundControl| {
+                        if let Some(sound) = &sound_controls {
+                            let _ = sound.send(control);
+                        }
+                    };
                     while !stop.load(Ordering::Relaxed) {
                         let started = Instant::now();
                         while let Ok(control) = receiver.try_recv() {
                             match control {
-                                ShareControl::SetKey(key) => sharer.set_key(key),
+                                ShareControl::SetKey(key) => {
+                                    tell_sound(SoundControl::SetKey(key.clone()));
+                                    sharer.set_key(key);
+                                }
                                 ShareControl::Refresh => sharer.refresh(),
                                 ShareControl::Watchers(count) => {
                                     if count > 0 && !watched {
                                         sharer.refresh();
                                     }
                                     watched = count > 0;
+                                    tell_sound(SoundControl::Watched(watched));
                                 }
                             }
                         }
@@ -242,7 +535,7 @@ impl Sharing {
                             if fresh.is_some() {
                                 last = fresh;
                             }
-                            std::thread::sleep(FRAME_INTERVAL);
+                            std::thread::sleep(interval);
                             continue;
                         }
                         let picture = match (&fresh, &last) {
@@ -262,7 +555,7 @@ impl Sharing {
                         if fresh.is_some() {
                             last = fresh;
                         }
-                        if let Some(rest) = FRAME_INTERVAL.checked_sub(started.elapsed()) {
+                        if let Some(rest) = interval.checked_sub(started.elapsed()) {
                             std::thread::sleep(rest);
                         }
                     }
@@ -273,6 +566,7 @@ impl Sharing {
             controls,
             stop,
             worker,
+            sound,
         }
     }
 
@@ -288,7 +582,10 @@ impl Sharing {
 impl Drop for Sharing {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
+        for worker in [self.worker.take(), self.sound.take()]
+            .into_iter()
+            .flatten()
+        {
             let _ = worker.join();
         }
     }
@@ -306,7 +603,7 @@ pub enum WatchControl {
 #[derive(Default)]
 struct Latest {
     number: u64,
-    picture: Option<RgbaImage>,
+    picture: Option<Arc<RgbaImage>>,
 }
 
 /// Watching screens, decoded on their own thread.
@@ -333,6 +630,7 @@ impl Watching {
                     let mut asked = Instant::now();
                     let mut changed = false;
                     let mut published = Instant::now();
+                    let mut ask_now = false;
                     while !stop.load(Ordering::Relaxed) {
                         let control = match receiver.recv_timeout(Duration::from_millis(50)) {
                             Ok(control) => Some(control),
@@ -357,20 +655,28 @@ impl Watching {
                             }
                             None => {}
                         }
-                        // Until a picture arrives, keep asking.
+                        // Ask for a whole picture when video loses one, and
+                        // keep asking until a picture arrives.
+                        ask_now |= viewer.take_keyframe_wanted();
                         if let Some(slot) = watching
-                            && viewer.picture().is_none()
-                            && asked.elapsed() >= ASK_AGAIN
+                            && ((ask_now && asked.elapsed() >= ASK_GAP)
+                                || (viewer.stuck() && asked.elapsed() >= ASK_AGAIN))
                         {
                             ask(keyframe_request(slot));
                             asked = Instant::now();
+                            ask_now = false;
                         }
-                        // Publish when things go quiet, or every 50 ms while
-                        // pieces keep coming, not after every piece.
-                        if changed && (quiet || published.elapsed() >= Duration::from_millis(50)) {
+                        // Video pictures are whole: show each at once. Tiles
+                        // come a few at a time: publish when things go quiet,
+                        // or every 50 ms while pieces keep coming.
+                        if changed
+                            && (quiet
+                                || viewer.is_video
+                                || published.elapsed() >= Duration::from_millis(50))
+                        {
                             let mut latest = lock(&latest);
                             latest.number += 1;
-                            latest.picture = viewer.picture().cloned();
+                            latest.picture = viewer.picture().cloned().map(Arc::new);
                             changed = false;
                             published = Instant::now();
                         }
@@ -395,7 +701,7 @@ impl Watching {
     }
 
     /// The picture, if it changed since `seen`, with its number.
-    pub fn picture_since(&self, seen: u64) -> Option<(u64, Option<RgbaImage>)> {
+    pub fn picture_since(&self, seen: u64) -> Option<(u64, Option<Arc<RgbaImage>>)> {
         let latest = lock(&self.latest);
         (latest.number != seen).then(|| (latest.number, latest.picture.clone()))
     }
@@ -428,7 +734,7 @@ mod tests {
     #[test]
     fn a_shared_screen_arrives_encrypted_and_whole() {
         let key = MediaKey::random(3).unwrap();
-        let mut sharer = Sharer::new(9, 2, key.clone(), Arc::default());
+        let mut sharer = Sharer::new(9, 2, key.clone(), Arc::default(), Quality::Text).unwrap();
         let datagrams = sharer.frame(&screen(40));
         assert!(
             datagrams
@@ -465,8 +771,9 @@ mod tests {
     fn sequence_numbers_carry_over_between_shares() {
         let key = MediaKey::random(0).unwrap();
         let sequence = Arc::new(AtomicU32::new(0));
-        let first = Sharer::new(1, 0, key.clone(), sequence.clone()).frame(&screen(1));
-        let second = Sharer::new(1, 0, key, sequence).frame(&screen(1));
+        let sharer = |key, sequence| Sharer::new(1, 0, key, sequence, Quality::Text).unwrap();
+        let first = sharer(key.clone(), sequence.clone()).frame(&screen(1));
+        let second = sharer(key, sequence).frame(&screen(1));
         let number = |d: &Vec<u8>| media::parse_sent(d).unwrap().1;
         let last_of_first = first.iter().map(number).max().unwrap();
         assert!(second.iter().map(number).all(|n| n > last_of_first));
@@ -480,7 +787,14 @@ mod tests {
             let sent = sent.clone();
             let mut noise = 1u32;
             Sharing::start(
-                Sharer::new(1, 0, MediaKey::random(0).unwrap(), Arc::default()),
+                Sharer::new(
+                    1,
+                    0,
+                    MediaKey::random(0).unwrap(),
+                    Arc::default(),
+                    Quality::Text,
+                )
+                .unwrap(),
                 move || {
                     // A new, hard-to-compress screen every time.
                     Some(RgbaImage::from_fn(640, 400, |_, _| {
@@ -491,6 +805,7 @@ mod tests {
                         image::Rgba([a, b, c, 255])
                     }))
                 },
+                None,
                 move |datagram| lock(&sent).push((Instant::now(), datagram.len())),
             )
         };
@@ -502,7 +817,7 @@ mod tests {
         let rate = bytes as f64 / seconds;
         assert!(bytes > 100_000, "it sent ({bytes})");
         assert!(
-            rate <= f64::from(SHARE_RATE) * 1.15,
+            rate <= f64::from(Quality::Text.send_rate()) * 1.15,
             "{rate:.0} bytes a second is over the pace"
         );
     }
@@ -514,11 +829,19 @@ mod tests {
             let sent = sent.clone();
             let mut shade = 0u8;
             Sharing::start(
-                Sharer::new(1, 0, MediaKey::random(0).unwrap(), Arc::default()),
+                Sharer::new(
+                    1,
+                    0,
+                    MediaKey::random(0).unwrap(),
+                    Arc::default(),
+                    Quality::Text,
+                )
+                .unwrap(),
                 move || {
                     shade = shade.wrapping_add(1);
                     Some(screen(shade))
                 },
+                None,
                 move |_| *lock(&sent) += 1,
             )
         };
@@ -550,7 +873,7 @@ mod tests {
             (media::KEYFRAME_REQUEST, &1u16.to_be_bytes()[..])
         );
 
-        let mut sharer = Sharer::new(5, 1, key, Arc::default());
+        let mut sharer = Sharer::new(5, 1, key, Arc::default(), Quality::Text).unwrap();
         for datagram in sharer.frame(&screen(7)) {
             watching.control(WatchControl::Datagram(forwarded(&datagram, 1)));
         }
@@ -563,5 +886,124 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         assert_eq!(picture.dimensions(), (320, 200));
+    }
+
+    #[test]
+    fn a_video_share_arrives_and_asks_again_after_a_loss() {
+        let key = MediaKey::random(0).unwrap();
+        let mut sharer = Sharer::new(9, 2, key.clone(), Arc::default(), Quality::Hd720).unwrap();
+        let mut viewer = Viewer::new(9);
+        viewer.watch(Some(2));
+        viewer.add_key(2, key);
+        let datagrams = sharer.frame(&screen(1));
+        assert!(
+            datagrams
+                .iter()
+                .all(|d| d.len() <= campfire_proto::MEDIA_MAX_BYTES - 2)
+        );
+        assert!(
+            datagrams
+                .iter()
+                .all(|d| media::parse_sent(d).unwrap().0 == media::SCREEN_VIDEO)
+        );
+        for datagram in &datagrams {
+            viewer.receive(&forwarded(datagram, 2));
+        }
+        assert_eq!(viewer.picture().unwrap().dimensions(), (320, 200));
+        assert!(!viewer.stuck());
+
+        // Lose a whole picture; the ones after it can't be shown.
+        sharer.frame(&screen(2));
+        for shade in 3..7 {
+            for datagram in sharer.frame(&screen(shade)) {
+                viewer.receive(&forwarded(&datagram, 2));
+            }
+        }
+        assert!(viewer.take_keyframe_wanted());
+        assert!(viewer.stuck(), "frozen until a keyframe");
+    }
+
+    #[test]
+    fn video_qualities_fit_their_sizes_and_rates() {
+        assert_eq!(Quality::Hd720.max_size(), (1280, 720));
+        assert_eq!(Quality::Hd1080.max_size(), (1920, 1080));
+        // Picture, sound, and voice together stay inside what the server
+        // lets one member send (10 Mbit/s).
+        assert!(Quality::Hd1080.send_rate() + 20_000 < 1_250_000);
+        for quality in [Quality::Text, Quality::Hd720, Quality::Hd1080] {
+            assert_eq!(Quality::from_name(quality.name()), Some(quality));
+        }
+    }
+
+    fn music(step: usize) -> Vec<f32> {
+        (0..SOUND_FRAME / 2)
+            .flat_map(|i| {
+                let t = (step * SOUND_FRAME / 2 + i) as f32 / RATE as f32;
+                let left = 0.3 * (t * 440.0 * std::f32::consts::TAU).sin();
+                let right = 0.3 * (t * 660.0 * std::f32::consts::TAU).sin();
+                [left, right]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sound_is_sent_in_20_ms_packets_and_silence_is_not() {
+        let mut sharer = SoundSharer::new(3, 1, MediaKey::random(0).unwrap(), Arc::default());
+        let half: Vec<f32> = music(0)[..SOUND_FRAME / 2].to_vec();
+        assert!(sharer.push(&half).is_empty(), "waits for 20 ms");
+        let datagrams = sharer.push(&music(1));
+        assert_eq!(datagrams.len(), 1);
+        let (kind, sequence, _) = media::parse_sent(&datagrams[0]).unwrap();
+        assert_eq!((kind, sequence), (media::SCREEN_AUDIO, 0));
+        assert!(
+            datagrams[0].len() <= campfire_proto::MEDIA_MAX_BYTES - 2,
+            "{}",
+            datagrams[0].len()
+        );
+        sharer.clear();
+        assert!(sharer.push(&vec![0.0; SOUND_FRAME * 3]).is_empty());
+        let next = sharer.push(&music(2));
+        assert_eq!(
+            media::parse_sent(&next[0]).unwrap().1,
+            1,
+            "numbers carry on"
+        );
+    }
+
+    #[test]
+    fn sound_goes_out_only_while_watched() {
+        let sent = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let key = MediaKey::random(0).unwrap();
+        let sharing = {
+            let sent = sent.clone();
+            let mut step = 0;
+            let mut started = Instant::now();
+            Sharing::start(
+                Sharer::new(1, 0, key.clone(), Arc::default(), Quality::Text).unwrap(),
+                || None,
+                Some((
+                    SoundSharer::new(1, 0, key, Arc::default()),
+                    Box::new(move || {
+                        // Real time: 20 ms of sound every 20 ms.
+                        let mut out = Vec::new();
+                        while started.elapsed() >= Duration::from_millis(20) {
+                            started += Duration::from_millis(20);
+                            out.extend(music(step));
+                            step += 1;
+                        }
+                        out
+                    }),
+                )),
+                move |datagram| lock(&sent).push(media::parse_sent(&datagram).unwrap().0),
+            )
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let sound = |sent: &[u8]| sent.iter().filter(|k| **k == media::SCREEN_AUDIO).count();
+        assert!(sound(&lock(&sent)) >= 5, "sound flows");
+        sharing.control(ShareControl::Watchers(0));
+        std::thread::sleep(Duration::from_millis(100));
+        let paused = sound(&lock(&sent));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(sound(&lock(&sent)), paused, "nobody watching, no sound");
     }
 }

@@ -266,6 +266,9 @@ pub struct Controller {
     pub tick_timer: Timer,
     pub animation_timer: Timer,
     pub call_timer: Timer,
+    /// Shows a watched screen's new pictures as they come, up to 60 a
+    /// second.
+    pub screen_timer: Timer,
     // Writing.
     pub replying: Option<MessageId>,
     pub editing: Option<MessageId>,
@@ -320,6 +323,7 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
         tick_timer: Timer::default(),
         animation_timer: Timer::default(),
         call_timer: Timer::default(),
+        screen_timer: Timer::default(),
         replying: None,
         editing: None,
         drafts: Vec::new(),
@@ -400,6 +404,20 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
                 if controller.call.is_some() {
                     controller.show_screen();
                     controller.render();
+                }
+            });
+        });
+    controller
+        .screen_timer
+        .start(TimerMode::Repeated, Duration::from_millis(15), || {
+            CONTROLLER.with(|cell| {
+                if let Some(controller) = cell.borrow_mut().as_mut()
+                    && controller
+                        .call
+                        .as_ref()
+                        .is_some_and(|c| c.watched.is_some())
+                {
+                    controller.show_screen();
                 }
             });
         });

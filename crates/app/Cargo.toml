@@ -35,6 +35,20 @@ pollster = "1.0"
 [build-dependencies]
 slint-build = "1.19.1"
 
+# Capturing the computer's sound for a screen share, leaving Campfire out.
+[target.'cfg(target_os = "windows")'.dependencies]
+wasapi = "0.28.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+objc2 = "0.6.5"
+objc2-core-audio-types = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-core-media = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-screen-capture-kit = "0.3.2"
+
 [target.'cfg(not(target_os = "android"))'.dependencies]
 xcap = "0.9.11"
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }

@@ -16,9 +16,9 @@ use campfire_proto::{
 
 use crate::Audience;
 
-/// Bytes per second one member may send, with a burst of one second's worth.
-/// Enough for audio and a screen share.
-const SEND_RATE: f64 = 600_000.0;
+/// Bytes per second one member may send, with a burst of one second's worth:
+/// 10 Mbit/s, enough for audio and a 1080p screen share with its sound.
+const SEND_RATE: f64 = 1_250_000.0;
 
 pub(crate) struct Member {
     pub conn: u64,
@@ -222,7 +222,7 @@ impl Calls {
                 .filter(|m| m.conn != conn && !m.participant.deafened)
                 .map(|m| m.connection.clone())
                 .collect(),
-            media::VIDEO if sender.participant.sharing_screen => call
+            kind if media::is_screen(kind) && sender.participant.sharing_screen => call
                 .members
                 .iter()
                 .filter(|m| m.conn != conn && m.watching == Some(slot))

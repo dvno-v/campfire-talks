@@ -287,6 +287,16 @@ export global AppState {
     in property <bool> screen-waiting;
     callback toggle-share-screen();
     in property <[ScreenItem]> screen-choices;
+    // Still looking for the screens to choose from.
+    in property <bool> screens-loading;
+    // How the next share is sent: "text", "720p", or "1080p".
+    in property <string> share-quality;
+    // Whether the next share includes the computer's sound.
+    in property <bool> share-sound;
+    callback choose-share-quality(string);
+    callback set-share-sound(bool);
+    // Share a screen from screen-choices, or -1 for the main one (or the
+    // system's picker).
     callback share-screen(int);
     callback watch-screen(int);
     callback stop-watching();

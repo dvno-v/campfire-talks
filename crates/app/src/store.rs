@@ -30,6 +30,13 @@ pub struct Prefs {
     pub microphone: Option<String>,
     #[serde(default)]
     pub speaker: Option<String>,
+    /// How the last screen share was sent ("text", "720p", or "1080p"),
+    /// offered again next time.
+    #[serde(default)]
+    pub share_quality: Option<String>,
+    /// Leave the computer's sound out of screen shares.
+    #[serde(default)]
+    pub share_without_sound: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,4 +1,4 @@
-import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton } from "theme.slint";
+import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Toggle } from "theme.slint";
 import { AppState, CallPerson } from "state.slint";
 
 // A small red "LIVE" tag for someone sharing their screen.
@@ -401,8 +401,44 @@ export component IncomingCall inherits Rectangle {
     }
 }
 
-// Which screen to share, when there's more than one and the desktop
-// doesn't ask itself.
+// One way to share, in the share dialog.
+component QualityChoice inherits Rectangle {
+    in property <string> name;
+    in property <string> title;
+    in property <string> detail;
+    horizontal-stretch: 1;
+    height: choice.preferred-height;
+    border-radius: 10px;
+    background: AppState.share-quality == root.name ? Palette.active : touch.has-hover ? Palette.hover : Palette.raised;
+    border-width: 2px;
+    border-color: AppState.share-quality == root.name ? Palette.accent : transparent;
+    accessible-role: button;
+    accessible-label: root.title;
+    choice := VerticalLayout {
+        padding: 10px;
+        spacing: 2px;
+        Text {
+            text: root.title;
+            color: Palette.text;
+            font-weight: 700;
+        }
+        Text {
+            text: root.detail;
+            color: Palette.muted;
+            font-size: Type.small;
+            wrap: word-wrap;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            AppState.choose-share-quality(root.name);
+        }
+    }
+}
+
+// How to share the screen, and which one when there's more than one and
+// the desktop doesn't ask itself.
 export component ScreenPicker inherits Rectangle {
     callback close();
     background: #000000b0;
@@ -442,12 +478,56 @@ export component ScreenPicker inherits Rectangle {
                     }
                 }
             }
-            Text {
+            HorizontalLayout {
+                spacing: 10px;
+                QualityChoice {
+                    name: "text";
+                    title: "Sharp text";
+                    detail: "Crisp documents and code, up to 10 pictures a second";
+                }
+                QualityChoice {
+                    name: "720p";
+                    title: "720p video";
+                    detail: "Smooth at 30 a second; about 3 Mbit/s per viewer";
+                }
+                QualityChoice {
+                    name: "1080p";
+                    title: "1080p video";
+                    detail: "Sharpest video at 30 a second; about 6 Mbit/s per viewer";
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Text {
+                        text: "Share sound";
+                        color: Palette.text;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Everything your computer plays, apart from this call";
+                        color: Palette.muted;
+                        font-size: Type.small;
+                        wrap: word-wrap;
+                    }
+                }
+                Toggle {
+                    y: (parent.height - self.height) / 2;
+                    checked: AppState.share-sound;
+                    accessible-label: "Share sound";
+                    toggled(on) => {
+                        AppState.set-share-sound(on);
+                    }
+                }
+            }
+            if AppState.screen-choices.length > 0: Text {
                 text: "Pick which screen the others see. Everything on it is shared, so close anything private first.";
                 color: Palette.muted;
                 wrap: word-wrap;
             }
-            HorizontalLayout {
+            if AppState.screen-choices.length > 0: HorizontalLayout {
                 spacing: 12px;
                 for screen in AppState.screen-choices: Rectangle {
                     horizontal-stretch: 1;
@@ -492,6 +572,26 @@ export component ScreenPicker inherits Rectangle {
                     }
                     accessible-role: button;
                     accessible-label: "Share " + screen.name;
+                }
+            }
+            if AppState.screen-choices.length == 0: HorizontalLayout {
+                alignment: end;
+                spacing: 10px;
+                Text {
+                    text: "Everything on the screen is shared, so close anything private first.";
+                    color: Palette.muted;
+                    font-size: Type.small;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                ActionButton {
+                    text: AppState.screens-loading ? "Looking for screens…" : "Share";
+                    kind: "primary";
+                    enabled: !AppState.screens-loading;
+                    clicked => {
+                        AppState.share-screen(-1);
+                    }
                 }
             }
         }

@@ -10,7 +10,7 @@ use campfire_client::Client;
 use campfire_client::proto::{ChannelId, SealedKey, VoiceParticipant, media};
 use campfire_voice::crypto::{self, CallIdentity, MediaKey, Route};
 use campfire_voice::engine::{Control, Engine};
-use campfire_voice::share::{ShareControl, WatchControl, Watching};
+use campfire_voice::share::{Quality, ShareControl, WatchControl, Watching};
 use image::RgbaImage;
 use slint::ComponentHandle;
 
@@ -36,16 +36,27 @@ pub struct Call {
     /// Whose screen is being watched.
     pub watched: Option<u16>,
     picture_seen: u64,
-    /// Numbers screen datagrams across shares, so none repeats under a key.
+    /// Number screen pictures and sound across shares, so none repeats under
+    /// a key.
     video_sequence: Arc<AtomicU32>,
+    sound_sequence: Arc<AtomicU32>,
     /// Where keyframe requests go while sharing.
     share_controls: Arc<Mutex<Option<mpsc::Sender<ShareControl>>>>,
     #[cfg(not(target_os = "android"))]
-    share: Option<(campfire_voice::share::Sharing, crate::capture::Capture)>,
+    share: Option<Share>,
     pub sharing: bool,
     pub share_starting: bool,
     /// How many are watching this device's screen.
     pub watchers: u16,
+}
+
+/// A running share and what feeds it; dropping it stops everything.
+#[cfg(not(target_os = "android"))]
+struct Share {
+    // The share first, so it stops before what it reads from.
+    _sharing: campfire_voice::share::Sharing,
+    _capture: crate::capture::Capture,
+    _sound: Option<crate::sound::SoundCapture>,
 }
 
 impl Call {
@@ -155,6 +166,7 @@ impl Call {
         }
         self.watched = slot;
         self.watching.control(WatchControl::Watch(slot));
+        self.engine.control(Control::Watch(slot));
         let client = self.client.clone();
         self.runtime.spawn(async move {
             let _ = client.watch_screen(slot).await;
@@ -163,29 +175,51 @@ impl Call {
 
     /// The watched screen's newest picture, when it changed: `Some(None)`
     /// means nothing has arrived yet.
-    pub fn picture(&mut self) -> Option<Option<RgbaImage>> {
+    pub fn picture(&mut self) -> Option<Option<Arc<RgbaImage>>> {
         let (number, picture) = self.watching.picture_since(self.picture_seen)?;
         self.picture_seen = number;
         Some(picture)
     }
 
+    /// Start sending what `capture` (and `sound`, if any) take. Returns why
+    /// it couldn't start.
     #[cfg(not(target_os = "android"))]
-    fn start_sharing(&mut self, capture: crate::capture::Capture) {
-        use campfire_voice::share::{Sharer, Sharing};
+    fn start_sharing(
+        &mut self,
+        capture: crate::capture::Capture,
+        quality: Quality,
+        sound: Option<crate::sound::SoundCapture>,
+    ) -> Result<(), String> {
+        use campfire_voice::share::{Sharer, Sharing, SoundSharer};
         let sharer = Sharer::new(
             self.channel,
             self.slot,
             self.media_key.clone(),
             self.video_sequence.clone(),
-        );
+            quality,
+        )?;
+        let sound_sharer = sound.as_ref().map(|sound| {
+            let sharer = SoundSharer::new(
+                self.channel,
+                self.slot,
+                self.media_key.clone(),
+                self.sound_sequence.clone(),
+            );
+            (sharer, sound.source())
+        });
         let client = self.client.clone();
-        let sharing = Sharing::start(sharer, capture.frames(), move |datagram| {
+        let sharing = Sharing::start(sharer, capture.frames(), sound_sharer, move |datagram| {
             let _ = client.send_media(datagram);
         });
         *lock(&self.share_controls) = Some(sharing.controls());
-        self.share = Some((sharing, capture));
+        self.share = Some(Share {
+            _sharing: sharing,
+            _capture: capture,
+            _sound: sound,
+        });
         self.sharing = true;
         self.report();
+        Ok(())
     }
 
     pub fn set_watchers(&mut self, count: u16) {
@@ -346,7 +380,7 @@ impl Controller {
             let mut media = receiver.media();
             while let Some(datagram) = media.recv().await {
                 let gone = match datagram.get(1).copied() {
-                    Some(media::VIDEO) => video
+                    Some(media::VIDEO | media::SCREEN_VIDEO) => video
                         .send(WatchControl::Datagram(datagram.to_vec()))
                         .is_err(),
                     Some(media::KEYFRAME_REQUEST) => {
@@ -355,6 +389,7 @@ impl Controller {
                         }
                         false
                     }
+                    // Voices, and the sound of a screen being watched.
                     _ => audio.send(Control::Datagram(datagram.to_vec())).is_err(),
                 };
                 if gone {
@@ -379,6 +414,7 @@ impl Controller {
             watched: None,
             picture_seen: 0,
             video_sequence: Arc::default(),
+            sound_sequence: Arc::default(),
             share_controls,
             #[cfg(not(target_os = "android"))]
             share: None,
@@ -395,8 +431,9 @@ impl Controller {
         }
     }
 
-    /// Start sharing this computer's screen in the call, or stop. With
-    /// several screens and no system picker, ask which one first.
+    /// Start sharing this computer's screen in the call, or stop. Starting
+    /// asks how to share it first, and which screen when there are several
+    /// and no system picker.
     pub fn toggle_share_screen(&mut self) {
         let Some(call) = self.call.as_mut() else {
             return;
@@ -410,18 +447,28 @@ impl Controller {
         }
         #[cfg(not(target_os = "android"))]
         {
+            let ui = self.ui();
+            let state = ui.global::<crate::AppState>();
+            state.set_share_quality(self.share_quality().name().into());
+            state.set_share_sound(!self.prefs.share_without_sound);
+            state.set_screen_choices(slint::ModelRc::default());
+            state.set_screens_loading(!crate::capture::system_picker());
+            state.set_overlay("share-picker".into());
             if crate::capture::system_picker() {
-                self.share_screen(None);
                 return;
             }
-            let forced = std::env::var("CAMPFIRE_APP_PREVIEW").is_ok_and(|p| p == "share-picker");
             self.spawn(async move {
                 let screens = tokio::task::spawn_blocking(crate::capture::screens)
                     .await
                     .unwrap_or_default();
                 move |c: &mut Controller| {
+                    let ui = c.ui();
+                    let state = ui.global::<crate::AppState>();
+                    state.set_screens_loading(false);
+                    // With one screen, there's nothing to pick.
+                    let forced =
+                        std::env::var("CAMPFIRE_APP_PREVIEW").is_ok_and(|p| p == "share-picker");
                     if screens.len() <= 1 && !forced {
-                        c.share_screen(None);
                         return;
                     }
                     let items: Vec<crate::ScreenItem> = screens
@@ -450,13 +497,35 @@ impl Controller {
                                 .unwrap_or_default(),
                         })
                         .collect();
-                    let ui = c.ui();
-                    let state = ui.global::<crate::AppState>();
                     state.set_screen_choices(slint::ModelRc::new(slint::VecModel::from(items)));
-                    state.set_overlay("share-picker".into());
                 }
             });
         }
+    }
+
+    /// How the next share is sent: as last time, or 720p video.
+    pub fn share_quality(&self) -> Quality {
+        self.prefs
+            .share_quality
+            .as_deref()
+            .and_then(Quality::from_name)
+            .unwrap_or(Quality::Hd720)
+    }
+
+    pub fn choose_share_quality(&mut self, name: &str) {
+        if let Some(quality) = Quality::from_name(name) {
+            self.prefs.share_quality = Some(quality.name().into());
+            self.save_prefs();
+            self.ui()
+                .global::<crate::AppState>()
+                .set_share_quality(quality.name().into());
+        }
+    }
+
+    pub fn set_share_sound(&mut self, on: bool) {
+        self.prefs.share_without_sound = !on;
+        self.save_prefs();
+        self.ui().global::<crate::AppState>().set_share_sound(on);
     }
 
     /// Start sharing `screen`, or the main one.
@@ -473,10 +542,17 @@ impl Controller {
             }
             call.share_starting = true;
             let (key, channel) = (call.key, call.channel);
+            let quality = self.share_quality();
+            let with_sound = !self.prefs.share_without_sound;
             self.spawn(async move {
-                let started =
-                    tokio::task::spawn_blocking(move || crate::capture::Capture::start(screen))
-                        .await;
+                let started = tokio::task::spawn_blocking(move || {
+                    let capture = crate::capture::Capture::start(screen, quality)?;
+                    // The screen first: on Wayland, the person may still
+                    // cancel in the system's picker.
+                    let sound = with_sound.then(crate::sound::SoundCapture::start);
+                    Ok((capture, sound))
+                })
+                .await;
                 move |c: &mut Controller| {
                     let Some(call) = c
                         .call
@@ -487,7 +563,18 @@ impl Controller {
                     };
                     call.share_starting = false;
                     match started {
-                        Ok(Ok(capture)) => call.start_sharing(capture),
+                        Ok(Ok((capture, sound))) => {
+                            let (sound, sound_problem) = match sound {
+                                Some(Ok(sound)) => (Some(sound), None),
+                                Some(Err(problem)) => (None, Some(problem)),
+                                None => (None, None),
+                            };
+                            if let Err(problem) = call.start_sharing(capture, quality, sound) {
+                                c.notice(format!("Couldn't share your screen: {problem}"));
+                            } else if let Some(problem) = sound_problem {
+                                c.notice(format!("Sharing without sound: {problem}"));
+                            }
+                        }
                         Ok(Err(crate::capture::Failure::Cancelled)) => {}
                         Ok(Err(crate::capture::Failure::Problem(problem))) => {
                             c.notice(format!("Couldn't share your screen: {problem}"));

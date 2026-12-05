@@ -39,18 +39,122 @@ pub fn fit(width: u32, height: u32, rgba: Vec<u8>) -> Option<RgbaImage> {
     if width <= MAX_WIDTH && height <= MAX_HEIGHT {
         return Some(image);
     }
-    let scale =
-        (f64::from(MAX_WIDTH) / f64::from(width)).min(f64::from(MAX_HEIGHT) / f64::from(height));
-    let (w, h) = (
-        ((f64::from(width) * scale) as u32).max(1),
-        ((f64::from(height) * scale) as u32).max(1),
-    );
-    Some(image::imageops::resize(
-        &image,
-        w,
-        h,
-        image::imageops::FilterType::Triangle,
-    ))
+    let frame = Frame {
+        bytes: image.as_raw(),
+        width,
+        height,
+        stride: width as usize * 4,
+        layout: Layout::Rgba,
+    };
+    frame.fit((MAX_WIDTH, MAX_HEIGHT))
+}
+
+/// How a captured frame's pixels are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// Red, green, blue, and a fourth byte (alpha or padding).
+    Rgba,
+    /// Blue, green, red, and a fourth byte.
+    Bgra,
+    Rgb,
+    Bgr,
+}
+
+impl Layout {
+    pub fn bytes_per_pixel(self) -> usize {
+        match self {
+            Layout::Rgba | Layout::Bgra => 4,
+            Layout::Rgb | Layout::Bgr => 3,
+        }
+    }
+
+    fn swapped(self) -> bool {
+        matches!(self, Layout::Bgra | Layout::Bgr)
+    }
+}
+
+/// A frame as a capture API hands it over: rows of `stride` bytes.
+pub struct Frame<'a> {
+    pub bytes: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub layout: Layout,
+}
+
+impl Frame<'_> {
+    /// An RGBA copy that fits inside `max`, keeping its shape. Scaling is
+    /// bilinear, which at up to half size is the average of the pixels
+    /// covered: fast enough for 30 pictures a second, and a little soft.
+    pub fn fit(&self, max: (u32, u32)) -> Option<RgbaImage> {
+        let (width, height) = (self.width, self.height);
+        let bpp = self.layout.bytes_per_pixel();
+        if width == 0
+            || height == 0
+            || self.stride < width as usize * bpp
+            || self.bytes.len() < self.stride * (height as usize - 1) + width as usize * bpp
+        {
+            return None;
+        }
+        let scale = (f64::from(max.0) / f64::from(width))
+            .min(f64::from(max.1) / f64::from(height))
+            .min(1.0);
+        let (out_w, out_h) = (
+            ((f64::from(width) * scale) as u32).max(1),
+            ((f64::from(height) * scale) as u32).max(1),
+        );
+        let swap = self.layout.swapped();
+        let mut out = Vec::with_capacity(out_w as usize * out_h as usize * 4);
+        if (out_w, out_h) == (width, height) {
+            for row in 0..height as usize {
+                let line = &self.bytes[row * self.stride..][..width as usize * bpp];
+                for p in line.chunks_exact(bpp) {
+                    let (r, b) = if swap { (p[2], p[0]) } else { (p[0], p[2]) };
+                    out.extend_from_slice(&[r, p[1], b, 255]);
+                }
+            }
+            return RgbaImage::from_raw(width, height, out);
+        }
+        // Where each output column and row samples from: the two source
+        // pixels either side of its centre, and how much of the second (of
+        // 256).
+        let taps = |from: u32, to: u32| -> Vec<(usize, usize, u32)> {
+            let step = f64::from(from) / f64::from(to);
+            (0..to)
+                .map(|i| {
+                    let at = ((f64::from(i) + 0.5) * step - 0.5).max(0.0);
+                    let first = (at as usize).min(from as usize - 1);
+                    let second = (first + 1).min(from as usize - 1);
+                    let weight = ((at - first as f64) * 256.0) as u32;
+                    (first, second, weight.min(256))
+                })
+                .collect()
+        };
+        let columns = taps(width, out_w);
+        let (red, blue) = if swap { (2, 0) } else { (0, 2) };
+        // Blend the two source rows first, then across: [r, g, b] per source
+        // pixel, scaled by 256.
+        let mut blended = vec![[0u32; 3]; width as usize];
+        for (top, bottom, down) in taps(height, out_h) {
+            let upper = &self.bytes[top * self.stride..][..width as usize * bpp];
+            let lower = &self.bytes[bottom * self.stride..][..width as usize * bpp];
+            for ((cell, a), b) in blended
+                .iter_mut()
+                .zip(upper.chunks_exact(bpp))
+                .zip(lower.chunks_exact(bpp))
+            {
+                let mix = |c: usize| u32::from(a[c]) * (256 - down) + u32::from(b[c]) * down;
+                *cell = [mix(red), mix(1), mix(blue)];
+            }
+            for &(left, right, across) in &columns {
+                let (a, b) = (blended[left], blended[right]);
+                let mix =
+                    |c: usize| ((a[c] * (256 - across) + b[c] * across + (1 << 15)) >> 16) as u8;
+                out.extend_from_slice(&[mix(0), mix(1), mix(2), 255]);
+            }
+        }
+        RgbaImage::from_raw(out_w, out_h, out)
+    }
 }
 
 pub struct Encoder {
@@ -399,6 +503,75 @@ mod tests {
     fn big_screens_are_scaled_down() {
         let fitted = fit(3840, 2400, vec![0; 3840 * 2400 * 4]).unwrap();
         assert_eq!(fitted.dimensions(), (1920, 1200));
+    }
+
+    #[test]
+    fn frames_are_converted_and_scaled_in_one_go() {
+        // Blue-first with padding at the end of each row, as PipeWire may
+        // hand it over: a 4×2 checkerboard of red and white blocks.
+        let (width, height, stride) = (8u32, 4u32, 40usize);
+        let mut bytes = vec![0u8; stride * height as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let white = (x / 2 + y / 2) % 2 == 0;
+                let pixel = if white {
+                    [255, 255, 255, 0]
+                } else {
+                    [0, 0, 255, 0]
+                };
+                bytes[y * stride + x * 4..][..4].copy_from_slice(&pixel);
+            }
+        }
+        let frame = Frame {
+            bytes: &bytes,
+            width,
+            height,
+            stride,
+            layout: Layout::Bgra,
+        };
+        let same = frame.fit((100, 100)).unwrap();
+        assert_eq!(same.dimensions(), (8, 4));
+        assert_eq!(same.get_pixel(2, 0).0, [255, 0, 0, 255], "red, in RGBA");
+        // Half size: each 2×2 block averages to its own colour exactly.
+        let half = frame.fit((4, 4)).unwrap();
+        assert_eq!(half.dimensions(), (4, 2));
+        assert_eq!(half.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(half.get_pixel(1, 0).0, [255, 0, 0, 255]);
+        // Too short for its claimed size: refused, not a panic.
+        let short = Frame {
+            bytes: &bytes[..50],
+            ..frame
+        };
+        assert!(short.fit((4, 4)).is_none());
+    }
+
+    /// Scaling speed. Run with `cargo test --release -p campfire-voice
+    /// measured_scaling -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, slow in debug builds"]
+    fn measured_scaling() {
+        for (from, to) in [
+            ((2560, 1440), (1920, 1080)),
+            ((1920, 1080), (1280, 720)),
+            ((3840, 2160), (1920, 1080)),
+        ] {
+            let bytes = vec![90u8; from.0 * from.1 * 4];
+            let frame = Frame {
+                bytes: &bytes,
+                width: from.0 as u32,
+                height: from.1 as u32,
+                stride: from.0 * 4,
+                layout: Layout::Bgra,
+            };
+            let started = std::time::Instant::now();
+            for _ in 0..10 {
+                frame.fit(to).unwrap();
+            }
+            println!(
+                "{from:?} → {to:?}: {:.1} ms",
+                started.elapsed().as_secs_f64() * 100.0
+            );
+        }
     }
 
     #[test]

@@ -4,24 +4,36 @@
 //! (the ScreenCast portal) and frames arrive over PipeWire; stopping closes
 //! the portal session, so the desktop's "being shared" indicator goes away.
 //! Elsewhere (X11, Windows, macOS) the person picks a screen in the app when
-//! there's more than one, and it is captured a few times a second.
+//! there's more than one, and it is captured on a timer: 10 times a second
+//! for sharp text, 30 for video.
+//!
+//! Pictures are scaled to fit the share's quality as they're copied out.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use campfire_voice::screen::{Frame, Layout};
+use campfire_voice::share::Quality;
 use image::RgbaImage;
-
-/// How often a picture is taken where the screen has to be polled.
-const POLL: Duration = Duration::from_millis(100);
 
 type Slot = Arc<Mutex<Option<RgbaImage>>>;
 
-fn put(slot: &Slot, picture: RgbaImage) {
-    let (width, height) = picture.dimensions();
-    if let Some(fitted) = campfire_voice::screen::fit(width, height, picture.into_raw()) {
+fn put(slot: &Slot, frame: &Frame<'_>, quality: Quality) {
+    if let Some(fitted) = frame.fit(quality.max_size()) {
         *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(fitted);
     }
+}
+
+fn put_image(slot: &Slot, picture: &RgbaImage, quality: Quality) {
+    let frame = Frame {
+        bytes: picture.as_raw(),
+        width: picture.width(),
+        height: picture.height(),
+        stride: picture.width() as usize * 4,
+        layout: Layout::Rgba,
+    };
+    put(slot, &frame, quality);
 }
 
 pub enum Failure {
@@ -38,15 +50,16 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Start capturing `screen` (from [`screens`]), or the main one. On
-    /// Wayland this shows the system's picker instead and waits for the
-    /// person, so call it away from the interface thread.
-    pub fn start(screen: Option<u32>) -> Result<Self, Failure> {
+    /// Start capturing `screen` (from [`screens`]), or the main one, as
+    /// often and as large as `quality` needs. On Wayland this shows the
+    /// system's picker instead and waits for the person, so call it away
+    /// from the interface thread.
+    pub fn start(screen: Option<u32>, quality: Quality) -> Result<Self, Failure> {
         #[cfg(target_os = "linux")]
         if system_picker() {
-            return wayland::start();
+            return wayland::start(quality);
         }
-        poll(screen)
+        poll(screen, quality)
     }
 
     /// Takes the newest picture, if there's one since last time.
@@ -119,7 +132,7 @@ fn find(screen: Option<u32>) -> Result<xcap::Monitor, Failure> {
 }
 
 /// Take pictures of a screen on a timer.
-fn poll(screen: Option<u32>) -> Result<Capture, Failure> {
+fn poll(screen: Option<u32>, quality: Quality) -> Result<Capture, Failure> {
     let newest = Slot::default();
     let stop = Arc::new(AtomicBool::new(false));
     let (ready, started) = std::sync::mpsc::channel();
@@ -140,7 +153,7 @@ fn poll(screen: Option<u32>) -> Result<Capture, Failure> {
                 // Fail now, not silently later, if pictures can't be taken.
                 match monitor.capture_image() {
                     Ok(first) => {
-                        put(&newest, first);
+                        put_image(&newest, &first, quality);
                         let _ = ready.send(Ok(()));
                     }
                     Err(e) => {
@@ -155,11 +168,14 @@ fn poll(screen: Option<u32>) -> Result<Capture, Failure> {
                         return;
                     }
                 }
+                let interval = quality.interval();
                 while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(POLL);
+                    let started = Instant::now();
                     if let Ok(picture) = monitor.capture_image() {
-                        put(&newest, picture);
+                        put_image(&newest, &picture, quality);
                     }
+                    // Taking the picture counts towards the wait.
+                    std::thread::sleep(interval.saturating_sub(started.elapsed()));
                 }
             })
             .map_err(|e| Failure::Problem(e.to_string()))?;
@@ -177,7 +193,6 @@ fn poll(screen: Option<u32>) -> Result<Capture, Failure> {
 mod wayland {
     use std::os::fd::OwnedFd;
     use std::sync::mpsc;
-    use std::time::Instant;
 
     use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
     use pipewire::context::ContextRc;
@@ -194,8 +209,11 @@ mod wayland {
 
     use super::*;
 
-    /// Frames faster than this are skipped; the share sends ten a second.
-    const MIN_GAP: Duration = Duration::from_millis(80);
+    /// Frames closer together than this share of the quality's interval are
+    /// skipped, as the share wouldn't send them.
+    fn min_gap(quality: Quality) -> Duration {
+        quality.interval() * 4 / 5
+    }
 
     type Portal = (
         Screencast,
@@ -244,40 +262,19 @@ mod wayland {
         Ok((proxy, session, node, fd))
     }
 
-    /// Copy a frame out, dropping any row padding and putting the colours
-    /// in RGBA order.
-    fn convert(
-        bytes: &[u8],
-        info: &VideoInfoRaw,
-        offset: usize,
-        stride: usize,
-    ) -> Option<RgbaImage> {
-        let size = info.size();
-        let (width, height) = (size.width as usize, size.height as usize);
-        let (bpp, swap) = match info.format() {
-            VideoFormat::RGBA | VideoFormat::RGBx => (4, false),
-            VideoFormat::BGRA | VideoFormat::BGRx => (4, true),
-            VideoFormat::RGB => (3, false),
-            VideoFormat::BGR => (3, true),
-            _ => return None,
-        };
-        let stride = if stride == 0 { width * bpp } else { stride };
-        if width == 0 || height == 0 || stride < width * bpp {
-            return None;
+    /// How a frame's pixels are laid out, if it's a layout Campfire reads.
+    fn layout(info: &VideoInfoRaw) -> Option<Layout> {
+        match info.format() {
+            VideoFormat::RGBA | VideoFormat::RGBx => Some(Layout::Rgba),
+            VideoFormat::BGRA | VideoFormat::BGRx => Some(Layout::Bgra),
+            VideoFormat::RGB => Some(Layout::Rgb),
+            VideoFormat::BGR => Some(Layout::Bgr),
+            _ => None,
         }
-        let mut rgba = Vec::with_capacity(width * height * 4);
-        for row in 0..height {
-            let start = offset + row * stride;
-            let line = bytes.get(start..start + width * bpp)?;
-            for p in line.chunks_exact(bpp) {
-                let (r, b) = if swap { (p[2], p[0]) } else { (p[0], p[2]) };
-                rgba.extend_from_slice(&[r, p[1], b, 255]);
-            }
-        }
-        RgbaImage::from_raw(width as u32, height as u32, rgba)
     }
 
-    fn formats() -> Result<Vec<u8>, String> {
+    fn formats(quality: Quality) -> Result<Vec<u8>, String> {
+        let fps = (1.0 / quality.interval().as_secs_f64()).round() as u32;
         let object = pod::object!(
             SpaTypes::ObjectParamFormat,
             ParamType::EnumFormat,
@@ -319,7 +316,7 @@ mod wayland {
                 Choice,
                 Range,
                 Fraction,
-                Fraction { num: 10, denom: 1 },
+                Fraction { num: fps, denom: 1 },
                 Fraction { num: 0, denom: 1 },
                 Fraction { num: 60, denom: 1 }
             ),
@@ -337,6 +334,7 @@ mod wayland {
         fd: OwnedFd,
         node: u32,
         newest: Slot,
+        quality: Quality,
         quit: pipewire::channel::Receiver<()>,
         ready: &mpsc::Sender<Result<(), Failure>>,
     ) -> Result<(), String> {
@@ -354,7 +352,8 @@ mod wayland {
             },
         )
         .map_err(|e| e.to_string())?;
-        let mut last = Instant::now() - MIN_GAP;
+        let gap = min_gap(quality);
+        let mut last: Option<Instant> = None;
         let _listener = stream
             .add_local_listener_with_user_data(VideoInfoRaw::default())
             .param_changed(|_, info, id, param| {
@@ -371,22 +370,36 @@ mod wayland {
                 let Some(mut buffer) = stream.dequeue_buffer() else {
                     return;
                 };
-                if last.elapsed() < MIN_GAP {
+                if last.is_some_and(|last| last.elapsed() < gap) {
                     return;
                 }
+                let Some(layout) = layout(info) else { return };
                 let Some(data) = buffer.datas_mut().first_mut() else {
                     return;
                 };
                 let (offset, stride) = (data.chunk().offset() as usize, data.chunk().stride());
                 let Some(bytes) = data.data() else { return };
-                if let Some(picture) = convert(bytes, info, offset, stride.max(0) as usize) {
-                    last = Instant::now();
-                    put(&newest, picture);
-                }
+                let size = info.size();
+                let Some(bytes) = bytes.get(offset..) else {
+                    return;
+                };
+                let stride = match stride.max(0) as usize {
+                    0 => size.width as usize * layout.bytes_per_pixel(),
+                    stride => stride,
+                };
+                let frame = Frame {
+                    bytes,
+                    width: size.width,
+                    height: size.height,
+                    stride,
+                    layout,
+                };
+                last = Some(Instant::now());
+                put(&newest, &frame, quality);
             })
             .register()
             .map_err(|e| e.to_string())?;
-        let formats = formats()?;
+        let formats = formats(quality)?;
         let mut params = [Pod::from_bytes(&formats).ok_or("bad format list")?];
         stream
             .connect(
@@ -406,7 +419,7 @@ mod wayland {
         Ok(())
     }
 
-    pub fn start() -> Result<Capture, Failure> {
+    pub fn start(quality: Quality) -> Result<Capture, Failure> {
         let newest = Slot::default();
         let (ready, started) = mpsc::channel();
         let (quit, quit_receiver) = pipewire::channel::channel::<()>();
@@ -422,7 +435,7 @@ mod wayland {
                             return;
                         }
                     };
-                    if let Err(problem) = stream(fd, node, newest, quit_receiver, &ready) {
+                    if let Err(problem) = stream(fd, node, newest, quality, quit_receiver, &ready) {
                         let _ = ready.send(Err(Failure::Problem(problem)));
                     }
                     // Ends the share as far as the desktop is concerned.
