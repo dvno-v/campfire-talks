@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -68,7 +68,19 @@ pub fn listen(dir: &Path, show: impl Fn() + Send + 'static) -> std::io::Result<(
 
 /// Starting Campfire Host when the person logs in, in the background.
 pub mod autostart {
-    use super::*;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use std::path::PathBuf;
+
+    /// `reg`, without the console window a windowed app would otherwise
+    /// flash up for it.
+    #[cfg(target_os = "windows")]
+    fn reg() -> std::process::Command {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = std::process::Command::new("reg");
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
 
     #[cfg(target_os = "linux")]
     fn entry() -> Option<PathBuf> {
@@ -95,7 +107,7 @@ pub mod autostart {
         }
         #[cfg(target_os = "windows")]
         {
-            std::process::Command::new("reg")
+            reg()
                 .args([
                     "query",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -149,7 +161,7 @@ pub mod autostart {
         {
             let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
             let status = if on {
-                std::process::Command::new("reg")
+                reg()
                     .args([
                         "add",
                         key,
@@ -161,7 +173,7 @@ pub mod autostart {
                     ])
                     .status()?
             } else {
-                std::process::Command::new("reg")
+                reg()
                     .args(["delete", key, "/v", "Campfire Host", "/f"])
                     .status()?
             };

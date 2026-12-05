@@ -25,7 +25,8 @@ fn put(slot: &Slot, picture: RgbaImage) {
 }
 
 pub enum Failure {
-    /// The person closed the picker.
+    /// The person closed the system's picker (Wayland only).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Cancelled,
     Problem(String),
 }
@@ -105,28 +106,50 @@ pub fn screens() -> Vec<ScreenChoice> {
     screens
 }
 
-/// Take pictures of a screen on a timer.
-fn poll(screen: Option<u32>) -> Result<Capture, Failure> {
+/// The chosen screen, or the main one, or any.
+fn find(screen: Option<u32>) -> Result<xcap::Monitor, Failure> {
     let monitors = xcap::Monitor::all().map_err(|e| Failure::Problem(e.to_string()))?;
-    let monitor = monitors
+    monitors
         .iter()
         .find(|m| screen.is_some() && m.id().ok() == screen)
         .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
         .or(monitors.first())
         .cloned()
-        .ok_or_else(|| Failure::Problem("No screen found to share.".into()))?;
-    // Fail now, not silently later, if pictures can't be taken.
-    let first = monitor
-        .capture_image()
-        .map_err(|e| Failure::Problem(format!("The screen can't be captured: {e}")))?;
+        .ok_or_else(|| Failure::Problem("No screen found to share.".into()))
+}
+
+/// Take pictures of a screen on a timer.
+fn poll(screen: Option<u32>) -> Result<Capture, Failure> {
     let newest = Slot::default();
-    put(&newest, first);
     let stop = Arc::new(AtomicBool::new(false));
+    let (ready, started) = std::sync::mpsc::channel();
     {
         let (newest, stop) = (newest.clone(), stop.clone());
+        // A screen handle can't move between threads on Windows, so the
+        // capture thread finds its own.
         std::thread::Builder::new()
             .name("campfire-capture".into())
             .spawn(move || {
+                let monitor = match find(screen) {
+                    Ok(monitor) => monitor,
+                    Err(failure) => {
+                        let _ = ready.send(Err(failure));
+                        return;
+                    }
+                };
+                // Fail now, not silently later, if pictures can't be taken.
+                match monitor.capture_image() {
+                    Ok(first) => {
+                        put(&newest, first);
+                        let _ = ready.send(Ok(()));
+                    }
+                    Err(e) => {
+                        let _ = ready.send(Err(Failure::Problem(format!(
+                            "The screen can't be captured: {e}"
+                        ))));
+                        return;
+                    }
+                }
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(POLL);
                     if let Ok(picture) = monitor.capture_image() {
@@ -136,6 +159,9 @@ fn poll(screen: Option<u32>) -> Result<Capture, Failure> {
             })
             .map_err(|e| Failure::Problem(e.to_string()))?;
     }
+    started
+        .recv()
+        .unwrap_or_else(|_| Err(Failure::Problem("The screen capture stopped.".into())))?;
     Ok(Capture {
         newest,
         stop: Box::new(move || stop.store(true, Ordering::Relaxed)),
