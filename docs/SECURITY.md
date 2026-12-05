@@ -144,8 +144,13 @@ end-to-end encrypted. A compromised server, app, or device can read them.
 
 - Backups are encrypted with a passphrase in the [age](https://age-encryption.org)
   format (scrypt), so the file alone reveals nothing useful.
+- While a backup is being made, the unencrypted copy of the database sits
+  in a private folder inside the data directory, never beside the backup
+  file, which may be in a synced folder. A copy left behind by a crash is
+  deleted by the next backup.
 - Restoring checks the passphrase, the format, and the database's integrity
-  before touching the server, and keeps the replaced data.
+  before touching the server, and keeps the replaced data. It unpacks only
+  plain files and folders, and refuses a backup holding links.
 - Campfire Host keeps the backup passphrase in the system password store, or
   failing that in an owner-only file beside the server's data, so daily
   backups can run.
