@@ -57,6 +57,9 @@ Status: in progress
 - [ ] Multi-line composer, day dividers, unread markers
 - [ ] Session tokens in the platform credential store
 - [ ] Consistent colour emoji (some fall back to outline glyphs today)
+- [ ] Emoji picker: categories, search by name, recently used, skin tones, and
+      `:shortcode:` completion in the composer. The emoji list ships inside the
+      app; nothing is fetched.
 
 ## Milestone 3 — Server manager
 
@@ -78,7 +81,8 @@ Status: planned. These existed in the old version and need porting.
 
 - [ ] Roles: owner, admin, moderator, member; kick and ban
 - [ ] Message edit and delete
-- [ ] Image sharing with metadata stripping and a storage ceiling
+- [ ] Image sharing (PNG, JPEG, GIF, WebP) with metadata stripping and a
+      storage ceiling; animated GIFs play in the app
 - [ ] Unread markers and notification preferences
 - [ ] Per-channel posting rules and slow mode
 - [ ] Retention windows for messages and images
@@ -108,7 +112,12 @@ Status: planned
 ## Later
 
 - Direct messages and small group chats
-- Reactions, replies, search, spoiler markup
+- Reactions (using the emoji picker), replies, search, spoiler markup
+- GIFs: a library on each server that members add GIFs to and search by tag,
+  so sending a GIF never leaves your server. Builds on image sharing. Searching
+  Tenor or Giphy instead would tell Google or Giphy what everyone searches for
+  and from which address, which breaks principle 1, so that is only an option
+  if a server owner switches it on knowing that.
 
 ## Security gate for every feature
 
