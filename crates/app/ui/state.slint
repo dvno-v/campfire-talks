@@ -244,6 +244,9 @@ export global AppState {
     in property <bool> in-call;
     in property <string> call-place;
     in property <string> call-code;
+    // "checking" while the call code is being worked out, "ready" once
+    // call-code holds its words, "warning" when something didn't add up.
+    in property <string> call-code-status;
     in property <bool> call-muted;
     in property <bool> call-deafened;
     in property <string> call-problem;

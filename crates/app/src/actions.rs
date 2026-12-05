@@ -1415,6 +1415,7 @@ impl Controller {
 
     /// Drop a server from this app.
     fn forget(&mut self, key: ServerKey) {
+        self.end_call_on(key);
         if let Some(server) = self.server(key) {
             server.task.abort();
         }
@@ -1674,6 +1675,7 @@ impl Controller {
 
     fn log_out(&mut self) {
         let Some(key) = self.current else { return };
+        self.end_call_on(key);
         if let Some(client) = self.client() {
             self.runtime.spawn(async move {
                 let _ = client.logout().await;

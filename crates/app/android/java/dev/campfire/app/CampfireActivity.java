@@ -43,6 +43,7 @@ public class CampfireActivity extends NativeActivity {
     private volatile boolean picking;
     private volatile byte[] pickedBytes;
     private volatile String pickedName;
+    private volatile boolean askingMicrophone;
     private int nextNotification = 1;
 
     @Override
@@ -127,11 +128,24 @@ public class CampfireActivity extends NativeActivity {
         }
     }
 
-    /** Ask for the microphone before joining a call. */
+    /** Ask for the microphone before joining a call. Poll microphoneAnswered() for the answer. */
     public void askForMicrophone() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            askingMicrophone = true;
             runOnUiThread(() -> requestPermissions(
                     new String[] {Manifest.permission.RECORD_AUDIO}, ASK_MICROPHONE));
+        }
+    }
+
+    public boolean microphoneAnswered() {
+        return !askingMicrophone;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == ASK_MICROPHONE) {
+            askingMicrophone = false;
         }
     }
 

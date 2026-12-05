@@ -413,6 +413,7 @@ impl Controller {
         state.set_call_muted(any_call.is_some_and(|c| c.muted));
         state.set_call_deafened(any_call.is_some_and(|c| c.deafened));
         state.set_call_code(any_call.map(|c| c.code()).unwrap_or_default().into());
+        state.set_call_code_status(any_call.map_or("", |c| c.code_status()).into());
         state.set_call_problem(
             any_call
                 .and_then(|c| c.problem())

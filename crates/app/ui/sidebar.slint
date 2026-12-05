@@ -334,22 +334,26 @@ component CallPanel inherits Rectangle {
                 accessible-label: "Leave the call";
             }
         }
-        if AppState.call-code != "": HorizontalLayout {
+        if AppState.in-call && AppState.call-code-status != "": HorizontalLayout {
             spacing: 6px;
             Icon {
                 y: (parent.height - self.height) / 2;
-                source: Icons.shield-check;
+                source: AppState.call-code-status == "warning" ? Icons.alert : Icons.shield-check;
                 size: 13px;
-                tint: Palette.faint;
+                tint: AppState.call-code-status == "warning" ? Palette.warning : Palette.faint;
             }
             Text {
-                text: AppState.call-code;
-                color: Palette.faint;
+                text: AppState.call-code-status == "ready" ? AppState.call-code
+                    : AppState.call-code-status == "warning" ? "Call code failed: someone may be listening in"
+                    : "Working out the call code…";
+                color: AppState.call-code-status == "warning" ? Palette.warning : Palette.faint;
                 font-size: 11px;
                 overflow: elide;
                 horizontal-stretch: 1;
                 Tooltip {
-                    text: @markdown("Call code: everyone in the call should see these same four words. If someone's differ, the call may be overheard.");
+                    text: AppState.call-code-status == "warning"
+                        ? @markdown("The server passed on something that didn't add up, so there's no call code to compare. Someone may be listening in; leave the call if it's private.")
+                        : @markdown("Call code: everyone in the call should see these same four words. If someone's differ, the call may be overheard.");
                 }
             }
         }

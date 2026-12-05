@@ -2,20 +2,43 @@
 //! deafen, sharing and watching screens, and leaving. The audio runs in
 //! `campfire_voice::engine`, screens in `campfire_voice::share`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc::TrySendError;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use campfire_client::Client;
-use campfire_client::proto::{ChannelId, SealedKey, VoiceParticipant, media};
-use campfire_voice::crypto::{self, CallIdentity, MediaKey, Route};
-use campfire_voice::engine::{Control, Engine};
-use campfire_voice::share::{Quality, ShareControl, WatchControl, Watching};
+use campfire_client::proto::{ChannelId, CodeStep, SealedKey, UserId, VoiceParticipant, media};
+use campfire_voice::code::{CodeCheck, CodeStatus};
+use campfire_voice::crypto::{CallIdentity, MediaKey, Route};
+use campfire_voice::engine::{Control, Engine, Setup};
+use campfire_voice::share::{
+    Quality, ShareControl, ShareHandle, ViewerRequest, WatchControl, Watching,
+};
 use image::RgbaImage;
 use slint::ComponentHandle;
 
 use crate::controller::Controller;
 use crate::worker::{ServerKey, describe};
+
+thread_local! {
+    /// The join on its way, if any: its number and server. Leaving (or
+    /// joining elsewhere) meanwhile clears it, so its answer is ignored.
+    static JOINING: Cell<Option<(u64, ServerKey)>> = const { Cell::new(None) };
+    static JOIN_ATTEMPTS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// What joining again carries over from a call that ended with its
+/// connection, so a dropped connection doesn't unmute anyone.
+#[derive(Debug, Clone, Copy, Default)]
+struct Carry {
+    muted: bool,
+    deafened: bool,
+    /// Whose screen to go on watching once they're seen sharing.
+    rewatch: Option<UserId>,
+}
 
 pub struct Call {
     pub key: ServerKey,
@@ -27,6 +50,14 @@ pub struct Call {
     client: Arc<Client>,
     runtime: tokio::runtime::Handle,
     pub participants: Vec<VoiceParticipant>,
+    /// The call code's commit-then-reveal exchange.
+    code: CodeCheck,
+    /// Call-code steps, sent in order by one task.
+    code_steps: tokio::sync::mpsc::UnboundedSender<(u32, CodeStep)>,
+    /// Whether a timer will start a held-back round of the call code.
+    code_tick: bool,
+    /// Whose screen to watch once they're seen sharing, after joining again.
+    rewatch: Option<UserId>,
     /// Whether a member list from after this device joined has arrived.
     /// Until then, a list without it is older than the join, not a sign
     /// that it was dropped.
@@ -47,8 +78,8 @@ pub struct Call {
     /// a key.
     video_sequence: Arc<AtomicU32>,
     sound_sequence: Arc<AtomicU32>,
-    /// Where keyframe requests go while sharing.
-    share_controls: Arc<Mutex<Option<mpsc::Sender<ShareControl>>>>,
+    /// Where controls and viewers' requests go while sharing.
+    share_controls: Arc<Mutex<Option<ShareHandle>>>,
     #[cfg(not(target_os = "android"))]
     share: Option<Share>,
     pub sharing: bool,
@@ -67,9 +98,36 @@ struct Share {
 }
 
 impl Call {
+    /// The call code's words, once everyone's part has checked out.
     pub fn code(&self) -> String {
-        let keys: Vec<[u8; 32]> = self.participants.iter().map(|p| p.public_key).collect();
-        crypto::call_code(&keys)
+        match self.code.status() {
+            CodeStatus::Ready(words) => words,
+            _ => String::new(),
+        }
+    }
+
+    /// Where the call code stands: "checking", "ready", or "warning".
+    pub fn code_status(&self) -> &'static str {
+        match self.code.status() {
+            CodeStatus::Checking => "checking",
+            CodeStatus::Ready(_) => "ready",
+            CodeStatus::Warning => "warning",
+        }
+    }
+
+    /// Send call-code steps, and come back for a round held back.
+    fn send_code(&mut self, steps: Vec<(u32, CodeStep)>) {
+        for step in steps {
+            let _ = self.code_steps.send(step);
+        }
+        if !self.code_tick
+            && let Some(wait) = self.code.waiting(Instant::now())
+        {
+            self.code_tick = true;
+            slint::Timer::single_shot(wait, || {
+                crate::controller::with(Controller::call_code_tick);
+            });
+        }
     }
 
     /// Whether `participants` has this device in it, as this call.
@@ -139,8 +197,9 @@ impl Call {
         });
     }
 
-    /// The call's members changed: hand the key to newcomers, and after a
-    /// departure, start over with a new key nobody who left has.
+    /// The call's members changed: start over with a new key that nobody who
+    /// left has, and that nobody who just came had before now, and hand it
+    /// to everyone.
     pub fn update(&mut self, participants: Vec<VoiceParticipant>) {
         let departed: Vec<u16> = self
             .participants
@@ -165,19 +224,22 @@ impl Call {
             self.engine
                 .control(Control::Cue(campfire_voice::core::Cue::Left));
         }
-        if !departed.is_empty() {
-            for slot in &departed {
-                self.engine.control(Control::Forget(*slot));
-                self.watching.control(WatchControl::Forget(*slot));
+        for slot in &departed {
+            self.engine.control(Control::Forget(*slot));
+            self.watching.control(WatchControl::Forget(*slot));
+        }
+        // A newcomer mustn't be able to read what was said before they
+        // came, nor someone who left what's said after.
+        if !first
+            && (arrived || !departed.is_empty())
+            && let Ok(next) = self.media_key.next()
+        {
+            self.media_key = next.clone();
+            self.engine.control(Control::SetKey(next.clone()));
+            if let Some(share) = lock(&self.share_controls).as_ref() {
+                share.control(ShareControl::SetKey(next));
             }
-            if let Ok(next) = self.media_key.next() {
-                self.media_key = next.clone();
-                self.engine.control(Control::SetKey(next.clone()));
-                if let Some(share) = lock(&self.share_controls).as_ref() {
-                    let _ = share.send(ShareControl::SetKey(next));
-                }
-                self.shared.clear();
-            }
+            self.shared.clear();
         }
         // Keys that came before their sender's arrival did.
         let waiting = std::mem::take(&mut self.unopened);
@@ -195,7 +257,20 @@ impl Call {
         {
             self.watch(None);
         }
+        // After joining again, go back to the screen that was being watched.
+        if let Some(user) = self.rewatch
+            && let Some(sharer) = self
+                .participants
+                .iter()
+                .find(|p| p.user == user && p.sharing_screen && p.slot != self.slot)
+                .map(|p| p.slot)
+        {
+            self.rewatch = None;
+            self.watch(Some(sharer));
+        }
         self.share();
+        let steps = self.code.update(&self.participants);
+        self.send_code(steps);
     }
 
     /// Watch the screen shared from `slot`, or stop.
@@ -256,7 +331,7 @@ impl Call {
         let sharing = Sharing::start(sharer, capture.frames(), sound_sharer, move |datagram| {
             let _ = client.send_media(datagram);
         });
-        *lock(&self.share_controls) = Some(sharing.controls());
+        *lock(&self.share_controls) = Some(sharing.handle());
         self.share = Some(Share {
             _sharing: sharing,
             _capture: capture,
@@ -270,7 +345,7 @@ impl Call {
     pub fn set_watchers(&mut self, count: u16) {
         self.watchers = count;
         if let Some(share) = lock(&self.share_controls).as_ref() {
-            let _ = share.send(ShareControl::Watchers(count));
+            share.control(ShareControl::Watchers(count));
         }
     }
 
@@ -345,6 +420,20 @@ impl Call {
         });
         // Dropping the engine stops the audio.
     }
+
+    /// What joining again should keep of this call.
+    fn carry(&self) -> Carry {
+        Carry {
+            muted: self.muted,
+            deafened: self.deafened,
+            rewatch: self.watched.and_then(|slot| {
+                self.participants
+                    .iter()
+                    .find(|p| p.slot == slot)
+                    .map(|p| p.user)
+            }),
+        }
+    }
 }
 
 /// How loud a watched screen's sound plays until changed, in percent:
@@ -366,6 +455,10 @@ impl Controller {
     /// Join the call in `channel` on the current server, leaving any other.
     pub fn join_call(&mut self, channel: ChannelId) {
         let Some(key) = self.current else { return };
+        self.join_with(key, channel, Carry::default());
+    }
+
+    fn join_with(&mut self, key: ServerKey, channel: ChannelId, carry: Carry) {
         if self
             .call
             .as_ref()
@@ -373,14 +466,21 @@ impl Controller {
         {
             return;
         }
-        if let Some(previous) = self.call.take() {
-            previous.leave();
-        }
+        self.abandon_join(Some(key));
+        // Joining on the same server takes the connection out of its other
+        // call by itself, unless joining fails; then it asks to leave.
+        let replaced = match self.call.take() {
+            Some(previous) if previous.key == key => true,
+            Some(previous) => {
+                previous.leave();
+                false
+            }
+            None => false,
+        };
         let Some(client) = self.server(key).and_then(|s| s.client.clone()) else {
             self.notice("Not connected right now.");
             return;
         };
-        crate::platform::ask_for_microphone();
         let identity = match CallIdentity::new() {
             Ok(identity) => identity,
             Err(error) => {
@@ -389,15 +489,30 @@ impl Controller {
             }
         };
         let public = identity.public();
+        let attempt = JOIN_ATTEMPTS.get() + 1;
+        JOIN_ATTEMPTS.set(attempt);
+        JOINING.set(Some((attempt, key)));
         self.joining_call = Some(channel);
         self.early_keys.clear();
         self.spawn(async move {
+            // The call opens the microphone as soon as it starts: let the
+            // person answer the system's question about it first.
+            microphone_permission().await;
             let joined = client.join_call(channel, public).await;
+            if joined.is_err() && replaced {
+                let _ = client.leave_call().await;
+            }
             move |c: &mut Controller| {
+                if JOINING.get().map(|(at, _)| at) != Some(attempt) {
+                    // Left, or joined elsewhere, meanwhile; leaving was
+                    // already asked for, and goes after this.
+                    return;
+                }
+                JOINING.set(None);
                 c.joining_call = None;
                 match joined {
                     Ok((slot, participants)) => {
-                        c.start_call(key, channel, slot, participants, identity, client)
+                        c.start_call(key, channel, slot, participants, identity, client, carry)
                     }
                     Err(error) => c.notice(describe(&error)),
                 }
@@ -405,6 +520,24 @@ impl Controller {
         });
     }
 
+    /// Give up on a join that's on its way, asking its server to take this
+    /// device back out, unless it's `except`'s.
+    fn abandon_join(&mut self, except: Option<ServerKey>) {
+        let Some((_, key)) = JOINING.take() else {
+            return;
+        };
+        self.joining_call = None;
+        if Some(key) != except
+            && let Some(client) = self.server(key).and_then(|s| s.client.clone())
+        {
+            // The client sends it after the join, so it can't be overtaken.
+            self.runtime.spawn(async move {
+                let _ = client.leave_call().await;
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn start_call(
         &mut self,
         key: ServerKey,
@@ -413,17 +546,23 @@ impl Controller {
         participants: Vec<VoiceParticipant>,
         identity: CallIdentity,
         client: Arc<Client>,
+        carry: Carry,
     ) {
         let Ok(media_key) = MediaKey::random(0) else {
             self.notice("Couldn't start the call: no random numbers.");
             return;
         };
         let sender = client.clone();
-        let devices = campfire_voice::engine::Devices {
-            microphone: self.prefs.microphone.clone(),
-            speaker: self.prefs.speaker.clone(),
+        let muted = carry.muted || carry.deafened;
+        let setup = Setup {
+            devices: campfire_voice::engine::Devices {
+                microphone: self.prefs.microphone.clone(),
+                speaker: self.prefs.speaker.clone(),
+            },
+            muted,
+            deafened: carry.deafened,
         };
-        let engine = Engine::start(channel, slot, media_key.clone(), devices, move |datagram| {
+        let engine = Engine::start(channel, slot, media_key.clone(), setup, move |datagram| {
             // Late or dropped audio is better than queued audio.
             let _ = sender.send_media(datagram);
         });
@@ -432,53 +571,70 @@ impl Controller {
         let watching = Watching::start(channel, move |request| {
             let _ = asker.send_media(request);
         });
-        let share_controls: Arc<Mutex<Option<mpsc::Sender<ShareControl>>>> = Arc::default();
+        let share_controls: Arc<Mutex<Option<ShareHandle>>> = Arc::default();
         // Sort what the server passes on: sound to the audio thread,
-        // screens to the watcher, requests for a whole picture to the share.
-        let (audio, video, share) = (
-            engine.controls(),
-            watching.controls(),
+        // screens to the watcher, viewers' requests to the share. Every
+        // queue is bounded: a device that can't keep up drops datagrams
+        // rather than falling further and further behind.
+        let (audio, screens, share) = (
+            engine.datagrams(),
+            watching.datagrams(),
             share_controls.clone(),
         );
         let receiver = client.clone();
         self.runtime.spawn(async move {
-            // Made here: it needs the runtime, which the interface thread lacks.
+            // Made here: it needs the runtime, which the interface thread
+            // lacks. It takes over from the previous call's.
             let mut media = receiver.media();
             while let Some(datagram) = media.recv().await {
-                let gone = match datagram.get(1).copied() {
-                    Some(media::VIDEO | media::SCREEN_VIDEO) => video
-                        .send(WatchControl::Datagram(datagram.to_vec()))
-                        .is_err(),
-                    Some(media::KEYFRAME_REQUEST) => {
-                        if let Some(share) = lock(&share).as_ref() {
-                            let _ = share.send(ShareControl::Refresh);
-                        }
-                        false
+                let Some((kind, from, _, payload)) = media::parse_forwarded(&datagram) else {
+                    continue;
+                };
+                match kind {
+                    media::VIDEO | media::SCREEN_VIDEO => {
+                        let _ = screens.try_send(datagram.to_vec());
                     }
-                    Some(media::RESEND_REQUEST) => {
-                        let wanted =
-                            media::parse_forwarded(&datagram).and_then(|(_, _, _, payload)| {
-                                campfire_voice::share::parse_resend_request(payload)
-                            });
-                        if let Some((number, pieces)) = wanted
+                    media::KEYFRAME_REQUEST => {
+                        if let Some(share) = lock(&share).as_ref() {
+                            share.request(from, ViewerRequest::Refresh);
+                        }
+                    }
+                    media::RESEND_REQUEST => {
+                        if let Some((number, pieces)) =
+                            campfire_voice::share::parse_resend_request(payload)
                             && let Some(share) = lock(&share).as_ref()
                         {
-                            let _ = share.send(ShareControl::Resend(number, pieces));
+                            share.request(from, ViewerRequest::Resend(number, pieces));
                         }
-                        false
                     }
                     // Voices, and the sound of a screen being watched.
-                    _ => audio.send(Control::Datagram(datagram.to_vec())).is_err(),
-                };
-                if gone {
-                    return;
+                    _ => {
+                        if let Err(TrySendError::Disconnected(_)) =
+                            audio.try_send(datagram.to_vec())
+                        {
+                            // The call is over.
+                            return;
+                        }
+                    }
                 }
+            }
+        });
+        let (code_steps, mut steps) = tokio::sync::mpsc::unbounded_channel();
+        let stepper = client.clone();
+        self.runtime.spawn(async move {
+            // In order: a value revealed before its commitment is refused.
+            while let Some((round, step)) = steps.recv().await {
+                let _ = stepper.call_code(round, step).await;
             }
         });
         let mut call = Call {
             key,
             channel,
             slot,
+            code: CodeCheck::new(channel, slot, identity.public()),
+            code_steps,
+            code_tick: false,
+            rewatch: carry.rewatch,
             identity,
             media_key,
             engine,
@@ -488,8 +644,8 @@ impl Controller {
             confirmed: false,
             shared: HashMap::new(),
             unopened: Vec::new(),
-            muted: false,
-            deafened: false,
+            muted,
+            deafened: carry.deafened,
             watching,
             watched: None,
             picture_seen: 0,
@@ -502,6 +658,10 @@ impl Controller {
             share_starting: false,
             watchers: 0,
         };
+        // Muted before the connection dropped: still muted, for everyone.
+        if muted {
+            call.report();
+        }
         // The server announces a join before it answers, so the call's
         // newest member list may have come already: it's newer than the
         // answer's when it has this device in it.
@@ -533,6 +693,16 @@ impl Controller {
         {
             snapshot.calls.retain(|(id, _)| *id != channel);
             snapshot.calls.push((channel, participants));
+        }
+    }
+
+    /// A round of the call code that was held back may start now.
+    pub fn call_code_tick(&mut self) {
+        if let Some(call) = self.call.as_mut() {
+            call.code_tick = false;
+            let steps = call.code.tick();
+            call.send_code(steps);
+            self.render();
         }
     }
 
@@ -830,26 +1000,62 @@ impl Controller {
         );
     }
 
+    /// Leave the call, or stop joining one.
     pub fn leave_call(&mut self) {
+        self.abandon_join(None);
         if let Some(call) = self.call.take() {
             call.leave();
         }
+        self.render();
     }
 
-    /// Calls end with their connection; after a reconnect, join again.
+    /// End any call on `key`'s server, or a join on its way there, such as
+    /// when logging out: the microphone mustn't stay open, and the next
+    /// login mustn't join again.
+    pub fn end_call_on(&mut self, key: ServerKey) {
+        if JOINING.get().is_some_and(|(_, k)| k == key) {
+            self.abandon_join(None);
+        }
+        if self.call.as_ref().is_some_and(|call| call.key == key)
+            && let Some(call) = self.call.take()
+        {
+            call.leave();
+        }
+        self.early_keys.retain(|(k, _, _)| *k != key);
+    }
+
+    /// Calls end with their connection; after a reconnect, join again, as
+    /// muted or deafened as before and watching the same screen.
     pub fn rejoin_call(&mut self, key: ServerKey) {
-        let Some(channel) = self
-            .call
-            .as_ref()
-            .filter(|call| call.key == key)
-            .map(|call| call.channel)
-        else {
+        if !self.call.as_ref().is_some_and(|call| call.key == key) {
+            return;
+        }
+        let Some(call) = self.call.take() else {
             return;
         };
-        self.call = None;
-        let previous = self.current;
-        self.current = Some(key);
-        self.join_call(channel);
-        self.current = previous;
+        let (channel, carry) = (call.channel, call.carry());
+        if call.sharing {
+            self.notice(
+                "Your screen share stopped while reconnecting. Share it again to carry on.",
+            );
+        }
+        // No need to leave: the server let go of the call with the
+        // connection, or takes this device out of it when it joins again.
+        drop(call);
+        self.join_with(key, channel, carry);
+    }
+}
+
+/// Wait for the person to answer the system's question about the
+/// microphone, if it's asking. Only Android asks while the app runs.
+async fn microphone_permission() {
+    crate::platform::ask_for_microphone();
+    // At most a minute; joining without the microphone beats never joining.
+    #[cfg(target_os = "android")]
+    for _ in 0..600 {
+        if crate::android::microphone_answered() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
