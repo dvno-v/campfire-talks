@@ -112,6 +112,37 @@ impl Jitter {
     }
 }
 
+/// Short sounds that tell people something happened in the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cue {
+    /// Someone joined, or you did: two notes going up.
+    Joined,
+    /// Someone left: the same notes going down.
+    Left,
+}
+
+impl Cue {
+    /// The cue as samples at [`RATE`].
+    fn samples(self) -> Vec<f32> {
+        let (low, high) = (659.25, 880.0);
+        let notes = match self {
+            Cue::Joined => [(low, 0.09), (high, 0.13)],
+            Cue::Left => [(high, 0.09), (low, 0.13)],
+        };
+        let mut out = Vec::new();
+        for (frequency, seconds) in notes {
+            let count = (RATE as f32 * seconds) as usize;
+            for i in 0..count {
+                let t = i as f32 / RATE as f32;
+                // Soft start and end, so it doesn't click.
+                let envelope = (i as f32 / 240.0).min(1.0) * ((count - i) as f32 / 960.0).min(1.0);
+                out.push(0.16 * envelope * (t * frequency * std::f32::consts::TAU).sin());
+            }
+        }
+        out
+    }
+}
+
 pub struct Core {
     channel: ChannelId,
     slot: u16,
@@ -125,6 +156,8 @@ pub struct Core {
     pub muted: bool,
     pub deafened: bool,
     level: f32,
+    /// Cue sounds waiting to play.
+    cues: std::collections::VecDeque<f32>,
 }
 
 impl Core {
@@ -157,6 +190,15 @@ impl Core {
             muted: false,
             deafened: false,
             level: 0.0,
+            cues: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Play a cue over the call.
+    pub fn cue(&mut self, cue: Cue) {
+        // Don't let cues pile up if many people come and go at once.
+        if self.cues.len() < RATE as usize {
+            self.cues.extend(cue.samples());
         }
     }
 
@@ -258,6 +300,13 @@ impl Core {
         }
         if self.deafened {
             mixed.fill(0.0);
+        }
+        // Cues play even when deafened, and go through the echo canceller
+        // like everything else, so others don't hear them.
+        for sample in &mut mixed {
+            if let Some(cue) = self.cues.pop_front() {
+                *sample = (*sample + cue).clamp(-1.0, 1.0);
+            }
         }
         for step in mixed.as_chunks::<STEP>().0 {
             let _ = self.echo.handle_render_frame(step);
@@ -387,6 +436,24 @@ mod budget {
     /// Bytes per second one speaker sends, measured on a speech-like signal
     /// (a pitched voice with syllable-rate loudness changes and breath
     /// noise). docs/CALLS.md quotes this.
+    #[test]
+    fn cues_play_once_and_quietly() {
+        let mut core = Core::new(1, 0, MediaKey::random(0).unwrap());
+        core.cue(Cue::Joined);
+        let mut energy = 0.0;
+        let mut loudest = 0.0f32;
+        for _ in 0..20 {
+            for s in core.playout() {
+                energy += s * s;
+                loudest = loudest.max(s.abs());
+            }
+        }
+        assert!(energy > 1.0, "it plays");
+        assert!(loudest <= 0.2, "not loud ({loudest})");
+        let after: f32 = core.playout().iter().map(|s| s.abs()).sum();
+        assert_eq!(after, 0.0, "and stops");
+    }
+
     #[test]
     fn measured_bitrate() {
         let mut core = Core::new(1, 0, MediaKey::random(0).unwrap());

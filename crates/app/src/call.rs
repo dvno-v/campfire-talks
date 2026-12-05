@@ -109,7 +109,19 @@ impl Call {
             })
             .map(|old| old.slot)
             .collect();
+        let arrived = participants.iter().any(|p| {
+            p.slot != self.slot && !self.participants.iter().any(|old| old.slot == p.slot)
+        });
+        // The first update is joining: everyone already there "arrives".
+        let first = self.participants.is_empty();
         self.participants = participants;
+        if first || arrived {
+            self.engine
+                .control(Control::Cue(campfire_voice::core::Cue::Joined));
+        } else if !departed.is_empty() {
+            self.engine
+                .control(Control::Cue(campfire_voice::core::Cue::Left));
+        }
         if !departed.is_empty() {
             for slot in &departed {
                 self.engine.control(Control::Forget(*slot));

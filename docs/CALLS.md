@@ -29,6 +29,7 @@ anything, and it cannot read the audio.
 | Capture and playback | cpal, at the device's own rate, resampled to 48 kHz mono. On Windows and macOS you can pick the microphone and speaker in Settings → Calls; on Linux and Android calls follow the system's sound settings. The same page has a microphone test, which only shows a level and sends nothing |
 | Echo cancellation, noise suppression, gain | `aec3`, a Rust port of WebRTC's AEC3 chain, fed with what the speaker plays |
 | Codec | Opus (`mousiki`, a Rust port of libopus) in wideband speech mode, 24 kbit/s, 20 ms frames, in-band forward error correction |
+| Cues | Two soft notes going up when someone joins (or you do), down when someone leaves; they go through the echo canceller, so only you hear them |
 | Loss and jitter | A buffer per speaker starts after 3 packets (60 ms), conceals or rebuilds lost packets, and skips ahead if it falls more than 12 packets behind |
 
 Wideband speech mode (16 kHz audio) is what phone networks call "HD voice";

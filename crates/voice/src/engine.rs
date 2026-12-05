@@ -81,6 +81,7 @@ pub enum Control {
     Forget(u16),
     Muted(bool),
     Deafened(bool),
+    Cue(crate::core::Cue),
 }
 
 /// Which microphone and speaker to use, by cpal device id; `None` is the
@@ -317,6 +318,7 @@ fn apply(core: &mut Core, control: Control) {
         Control::Forget(slot) => core.forget(slot),
         Control::Muted(muted) => core.muted = muted,
         Control::Deafened(deafened) => core.deafened = deafened,
+        Control::Cue(cue) => core.cue(cue),
     }
 }
 
