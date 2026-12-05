@@ -112,7 +112,10 @@ Status: planned
 
 Status: in progress
 
-- [ ] Server manager installs and manages a server on a VPS over SSH
+- [x] Server manager installs and manages a server on a VPS over SSH: install
+      from the matching release (checked against its SHA256SUMS), a hardened
+      systemd service, firewall rules, start/stop/restart, update, invites,
+      logs, and encrypted backups downloaded to this computer
 - [x] Release builds of the desktop apps, Android APK, and server binaries,
       with SHA-256 sums and Sigstore build provenance; APK signed with the
       project key

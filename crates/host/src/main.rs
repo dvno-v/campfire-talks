@@ -7,7 +7,9 @@ mod config;
 mod hosting;
 mod natpmp;
 mod network;
+mod remote;
 mod system;
+mod vps;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -16,6 +18,7 @@ use std::time::Duration;
 
 use campfire_server::proto::ServerChanges;
 use hosting::{Command, Poster, Update};
+use remote::RemoteCommand;
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, SharedString,
     Timer, TimerMode,
@@ -40,6 +43,7 @@ fn data_dir() -> PathBuf {
 }
 
 type Commands = mpsc::UnboundedSender<Command>;
+type Remote = mpsc::UnboundedSender<RemoteCommand>;
 
 fn main() -> Result<(), slint::PlatformError> {
     let data_dir = data_dir();
@@ -71,10 +75,18 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     });
-    let worker = runtime.spawn(hosting::run(data_dir.clone(), receiver, post));
+    let worker = runtime.spawn(hosting::run(data_dir.clone(), receiver, post.clone()));
+    let (remote, remote_receiver) = mpsc::unbounded_channel();
+    let remote_worker = runtime.spawn(remote::run(data_dir.clone(), remote_receiver, post));
 
     let host = ui.global::<Host>();
     host.set_start_on_login(system::autostart::enabled());
+    if let Some(key) = vps::default_key() {
+        host.set_vps_key(key.display().to_string().into());
+    }
+    host.set_backup_folder(config::default_backup_folder().display().to_string().into());
+    host.set_has_passphrase(config::load_passphrase(&data_dir).is_some());
+    let vps_profile = vps::load_profile(&data_dir);
     match config::load(&data_dir) {
         Some(saved) => {
             host.set_screen("hosting".into());
@@ -85,9 +97,18 @@ fn main() -> Result<(), slint::PlatformError> {
             host.set_keep_in_tray(saved.keep_in_tray);
             let _ = commands.send(Command::Start(saved));
         }
-        None => host.set_screen("setup".into()),
+        None => match &vps_profile {
+            Some(profile) => {
+                host.set_screen("vps".into());
+                host.set_server_name(profile.name.clone().into());
+                host.set_vps_address(profile.host.clone().into());
+                host.set_state("starting".into());
+                let _ = remote.send(RemoteCommand::Connect { password: None });
+            }
+            None => host.set_screen("setup".into()),
+        },
     }
-    wire(&ui, &tray, &commands, &data_dir, &logs);
+    wire(&ui, &tray, &commands, &remote, &data_dir, &logs);
 
     // Show the activity log while it's open.
     let log_timer = Timer::default();
@@ -127,10 +148,12 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     slint::run_event_loop_until_quit()?;
     let _ = commands.send(Command::Quit);
+    let _ = remote.send(RemoteCommand::Quit);
     runtime.block_on(async {
         // Stopping removes the router mapping; don't hang forever on a
         // router that stopped answering.
         let _ = tokio::time::timeout(Duration::from_secs(5), worker).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), remote_worker).await;
     });
     drop(tray);
     Ok(())
@@ -173,11 +196,13 @@ fn wire(
     ui: &HostWindow,
     tray: &HostTray,
     commands: &Commands,
+    remote: &Remote,
     data_dir: &Path,
     logs: &system::LogBuffer,
 ) {
     let host = ui.global::<Host>();
     let _ = logs;
+    wire_vps(ui, remote);
 
     let (weak, sender, dir) = (ui.as_weak(), commands.clone(), data_dir.to_path_buf());
     host.on_create(move || {
@@ -228,14 +253,19 @@ fn wire(
         let _ = sender.send(Command::Stop);
     });
 
-    let (weak, sender) = (ui.as_weak(), commands.clone());
+    let (weak, sender, remote_sender) = (ui.as_weak(), commands.clone(), remote.clone());
     host.on_new_invite(move || {
         let Some(ui) = weak.upgrade() else { return };
         let host = ui.global::<Host>();
-        let _ = sender.send(Command::NewInvite {
-            uses: host.get_invite_uses().max(1) as u32,
-            days: host.get_invite_days().max(1) as u64,
-        });
+        let (uses, days) = (
+            host.get_invite_uses().max(1) as u32,
+            host.get_invite_days().max(1) as u64,
+        );
+        if host.get_screen() == "vps" {
+            let _ = remote_sender.send(RemoteCommand::Invite { uses, days });
+        } else {
+            let _ = sender.send(Command::NewInvite { uses, days });
+        }
     });
 
     let weak = ui.as_weak();
@@ -421,6 +451,117 @@ fn wire(
     });
 }
 
+fn wire_vps(ui: &HostWindow, remote: &Remote) {
+    let host = ui.global::<Host>();
+
+    let weak = ui.as_weak();
+    host.on_choose_key(move || {
+        let start = dirs::home_dir().map(|home| home.join(".ssh"));
+        let mut dialog = rfd::FileDialog::new().set_title("Choose your SSH private key");
+        if let Some(start) = start {
+            dialog = dialog.set_directory(start);
+        }
+        if let Some(file) = dialog.pick_file()
+            && let Some(ui) = weak.upgrade()
+        {
+            ui.global::<Host>()
+                .set_vps_key(file.display().to_string().into());
+        }
+    });
+
+    let (weak, sender) = (ui.as_weak(), remote.clone());
+    host.on_install_vps(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let host = ui.global::<Host>();
+        let name = host.get_setup_name().trim().to_owned();
+        let address = host.get_vps_host().trim().to_owned();
+        let user = host.get_vps_user().trim().to_owned();
+        let port = host
+            .get_setup_port()
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p >= 1024);
+        let error = if name.is_empty() || name.chars().count() > 40 {
+            Some("Give the server a name of up to 40 characters.")
+        } else if address.is_empty() || address.contains(char::is_whitespace) {
+            Some("Enter the server's address.")
+        } else if user.is_empty() {
+            Some("Enter the login name, often root.")
+        } else if port.is_none() {
+            Some("Pick a port between 1024 and 65535.")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            host.set_setup_error(error.into());
+            return;
+        }
+        let key =
+            (host.get_vps_auth() == "key").then(|| PathBuf::from(host.get_vps_key().as_str()));
+        let password = Some(host.get_vps_password().to_string()).filter(|p| !p.is_empty());
+        let (host_part, ssh_port) = match address.rsplit_once(':') {
+            Some((name, port)) if port.parse::<u16>().is_ok() && !name.contains(':') => {
+                (name.to_owned(), port.parse().unwrap_or(22))
+            }
+            _ => (address.clone(), 22),
+        };
+        host.set_setup_error(SharedString::new());
+        host.set_server_name(name.clone().into());
+        host.set_vps_address(host_part.clone().into());
+        let _ = sender.send(RemoteCommand::Install {
+            profile: vps::Profile {
+                host: host_part,
+                ssh_port,
+                user,
+                key,
+                name,
+                port: port.unwrap_or(campfire_server::DEFAULT_PORT),
+            },
+            password,
+        });
+    });
+
+    let (weak, sender) = (ui.as_weak(), remote.clone());
+    host.on_vps_login(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let host = ui.global::<Host>();
+        let password = Some(host.get_vps_password().to_string()).filter(|p| !p.is_empty());
+        host.set_vps_password(SharedString::new());
+        let _ = sender.send(RemoteCommand::Connect { password });
+    });
+
+    let sender = remote.clone();
+    host.on_vps_control(move |action| {
+        let _ = sender.send(RemoteCommand::Control(action.to_string()));
+    });
+    let sender = remote.clone();
+    host.on_vps_refresh(move || {
+        let _ = sender.send(RemoteCommand::Refresh);
+    });
+    let sender = remote.clone();
+    host.on_vps_update(move || {
+        let _ = sender.send(RemoteCommand::Update);
+    });
+    let sender = remote.clone();
+    host.on_vps_backup(move || {
+        let _ = sender.send(RemoteCommand::Backup);
+    });
+    let (weak, sender) = (ui.as_weak(), remote.clone());
+    host.on_vps_forget(move || {
+        let _ = sender.send(RemoteCommand::Forget);
+        if let Some(ui) = weak.upgrade() {
+            let host = ui.global::<Host>();
+            host.set_screen("setup".into());
+            host.set_setup_target("vps".into());
+            notice(
+                &ui,
+                "Forgotten here. Campfire keeps running on that server until you stop or remove it there.",
+            );
+        }
+    });
+}
+
 fn apply(ui: &HostWindow, tray: &HostTray, update: Update) {
     let host = ui.global::<Host>();
     match update {
@@ -507,6 +648,46 @@ fn apply(ui: &HostWindow, tray: &HostTray, update: Update) {
         }
         Update::RestoreFailed(error) => host.set_dialog_error(error.into()),
         Update::Notice(text) => notice(ui, text),
+        Update::VpsBusy(busy, step) => {
+            host.set_vps_busy(busy);
+            host.set_vps_step(step.into());
+        }
+        Update::VpsInstalled(link) => {
+            host.set_vps_password(SharedString::new());
+            host.set_screen("vps".into());
+            host.set_state("running".into());
+            let link = link.unwrap_or_default();
+            host.set_owner_qr(qr_image(&link));
+            host.set_owner_link(link.into());
+            tray.set_running(true);
+        }
+        Update::VpsFailed(error) => {
+            if host.get_screen() == "setup" {
+                host.set_setup_error(error.into());
+            } else {
+                host.set_state("failed".into());
+                host.set_state_detail(error.into());
+            }
+        }
+        Update::VpsState(state) => {
+            let shown = match state.as_str() {
+                "active" => "running",
+                "activating" | "reloading" => "starting",
+                "failed" => "failed",
+                _ => "stopped",
+            };
+            host.set_state(shown.into());
+            host.set_state_detail(format!("The service is {state}.").into());
+            tray.set_running(shown == "running");
+        }
+        Update::VpsOwnerLink(link) => {
+            let link = link.unwrap_or_default();
+            if link.as_str() != host.get_owner_link().as_str() {
+                host.set_owner_qr(qr_image(&link));
+                host.set_owner_link(link.into());
+            }
+        }
+        Update::VpsLogs(text) => host.set_vps_logs(text.into()),
     }
 }
 

@@ -59,6 +59,14 @@ pub enum Update {
     Restored,
     RestoreFailed(String),
     Notice(String),
+    // A server on a VPS.
+    VpsBusy(bool, String),
+    VpsInstalled(Option<String>),
+    VpsFailed(String),
+    /// What systemd says: "active", "inactive", "failed"…
+    VpsState(String),
+    VpsOwnerLink(Option<String>),
+    VpsLogs(String),
 }
 
 pub type Poster = Arc<dyn Fn(Update) + Send + Sync>;

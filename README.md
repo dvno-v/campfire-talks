@@ -110,7 +110,15 @@ can't open ports automatically, or your internet provider shares one public
 address between customers (carrier-grade NAT), it says so and explains what to
 do instead.
 
-The server runs while Campfire Host does. Closing the window leaves it running
+Campfire Host can also put the server on a Linux machine you rent (a VPS),
+so it keeps running when your computer is off: choose **On a server I rent**,
+enter its address and login (an SSH key or a password), and press **Install**.
+It downloads the matching `campfire-server` release there, checks it, sets it
+up as a system service, opens the firewall, and then shows the owner link,
+invites, the server's log, and backups, just as for a server at home. This
+needs a published release of the same version as Campfire Host.
+
+When hosting on your own computer, the server runs while Campfire Host does. Closing the window leaves it running
 in the system tray, and it can start when you log in. It also makes encrypted
 backups, on demand or daily, and restores them. Set `CAMPFIRE_HOST_NO_UPNP=1`
 to keep it from touching your router; despite the name, it switches off all
@@ -133,7 +141,10 @@ cargo run --release -p campfire-serverd -- --advertise YOUR.PUBLIC.IP --name "Fr
 ```
 
 On first start the server prints a one-time link for the owner account. Open it
-in the app, pick a username and password, and the server is yours. Friends need
+in the app, pick a username and password, and the server is yours. Later,
+`campfire-server invite --advertise YOUR.PUBLIC.IP` prints invite links,
+`campfire-server backup --to FILE` writes an encrypted backup, and
+`campfire-server restore FILE` brings one back. Friends need
 to reach UDP port 7443 on that machine; the
 [self-hosting guide](docs/SELF-HOSTING.md) covers port forwarding, running it as
 a service, backups, and upgrades.

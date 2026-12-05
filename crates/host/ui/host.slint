@@ -1,10 +1,10 @@
 import { ScrollView } from "std-widgets.slint";
-import { Palette, Type, Icons, Icon, IconButton, ActionButton, Field, Divider, SectionLabel, Segment, Toggle, Modal } from "theme.slint";
+import { Palette, Type, Icons, Icon, IconButton, ActionButton, Field, Divider, SectionLabel, Segment, Toggle, Modal, Spinner } from "theme.slint";
 
 export { Palette }
 
 export global Host {
-    // "setup" or "hosting".
+    // "setup", "hosting" (on this computer), or "vps".
     in-out property <string> screen: "setup";
     // "starting", "running", "stopped", or "failed".
     in property <string> state: "stopped";
@@ -19,6 +19,28 @@ export global Host {
     in property <string> setup-error;
     callback create();
     callback restore-instead();
+    // "here" or "vps".
+    in-out property <string> setup-target: "here";
+
+    // A server on a rented machine, over SSH.
+    in-out property <string> vps-host;
+    in-out property <string> vps-user: "root";
+    // "key" or "password".
+    in-out property <string> vps-auth: "key";
+    in-out property <string> vps-key;
+    in-out property <string> vps-password;
+    in property <bool> vps-busy;
+    in property <string> vps-step;
+    in property <string> vps-address;
+    in property <string> vps-logs;
+    callback choose-key();
+    callback install-vps();
+    callback vps-login();
+    callback vps-control(string);
+    callback vps-refresh();
+    callback vps-update();
+    callback vps-backup();
+    callback vps-forget();
 
     // Hosting.
     in property <string> server-name;
@@ -227,8 +249,26 @@ component SetupScreen inherits Rectangle {
                         horizontal-alignment: center;
                         wrap: word-wrap;
                     }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        Segment {
+                            text: "On this computer";
+                            selected: Host.setup-target == "here";
+                            clicked => {
+                                Host.setup-target = "here";
+                            }
+                        }
+                        Segment {
+                            text: "On a server I rent";
+                            selected: Host.setup-target == "vps";
+                            clicked => {
+                                Host.setup-target = "vps";
+                            }
+                        }
+                    }
                     Explainer {
-                        text: "Your friends will connect to this computer, so it needs to be on while you chat. Everything you share stays here.";
+                        text: Host.setup-target == "here" ? "Your friends will connect to this computer, so it needs to be on while you chat. Everything you share stays here." : "Campfire Host logs in to your Linux server (a VPS) over SSH, installs Campfire there, and keeps it running even when this computer is off.";
                         horizontal-alignment: center;
                     }
                     SectionLabel {
@@ -239,6 +279,62 @@ component SetupScreen inherits Rectangle {
                         text <=> Host.setup-name;
                         accepted => {
                             Host.create();
+                        }
+                    }
+                    if Host.setup-target == "vps": VerticalLayout {
+                        spacing: 10px;
+                        SectionLabel {
+                            text: "THE SERVER";
+                        }
+                        Field {
+                            placeholder: "Its IP address or name, like 203.0.113.5";
+                            text <=> Host.vps-host;
+                            enabled: !Host.vps-busy;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field {
+                                placeholder: "Login, usually root";
+                                text <=> Host.vps-user;
+                                enabled: !Host.vps-busy;
+                            }
+                            Segment {
+                                y: 4px;
+                                text: "SSH key";
+                                selected: Host.vps-auth == "key";
+                                clicked => {
+                                    Host.vps-auth = "key";
+                                }
+                            }
+                            Segment {
+                                y: 4px;
+                                text: "Password";
+                                selected: Host.vps-auth == "password";
+                                clicked => {
+                                    Host.vps-auth = "password";
+                                }
+                            }
+                        }
+                        if Host.vps-auth == "key": HorizontalLayout {
+                            spacing: 8px;
+                            Field {
+                                placeholder: "Private key file";
+                                text <=> Host.vps-key;
+                                enabled: !Host.vps-busy;
+                            }
+                            ActionButton {
+                                text: "Choose…";
+                                enabled: !Host.vps-busy;
+                                clicked => {
+                                    Host.choose-key();
+                                }
+                            }
+                        }
+                        Field {
+                            placeholder: Host.vps-auth == "key" ? "Key passphrase (if it has one)" : "Password";
+                            password: true;
+                            text <=> Host.vps-password;
+                            enabled: !Host.vps-busy;
                         }
                     }
                     HorizontalLayout {
@@ -258,12 +354,28 @@ component SetupScreen inherits Rectangle {
                         color: Palette.danger;
                         wrap: word-wrap;
                     }
+                    if Host.vps-busy: HorizontalLayout {
+                        spacing: 10px;
+                        Spinner {
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Text {
+                            text: Host.vps-step;
+                            color: Palette.muted;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                    }
                     ActionButton {
-                        text: "Start hosting";
+                        text: Host.setup-target == "here" ? "Start hosting" : Host.vps-busy ? "Installing…" : "Install on the server";
                         kind: "primary";
-                        enabled: Host.setup-name != "";
+                        enabled: Host.setup-name != "" && !Host.vps-busy && (Host.setup-target == "here" || Host.vps-host != "");
                         clicked => {
-                            Host.create();
+                            if Host.setup-target == "here" {
+                                Host.create();
+                            } else {
+                                Host.install-vps();
+                            }
                         }
                     }
                     HorizontalLayout {
@@ -556,14 +668,16 @@ component LogsCard inherits Card {
         border-radius: 8px;
         background: Palette.rail;
         ScrollView {
-            Text {
-                x: 10px;
-                width: parent.width - 20px;
-                text: Host.logs != "" ? Host.logs : "Nothing yet.";
-                color: Palette.muted;
-                font-family: "monospace";
-                font-size: 11px;
-                wrap: word-wrap;
+            VerticalLayout {
+                padding: 10px;
+                alignment: start;
+                Text {
+                    text: Host.logs != "" ? Host.logs : "Nothing yet.";
+                    color: Palette.muted;
+                    font-family: "monospace";
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
             }
         }
     }
@@ -798,6 +912,238 @@ component Dashboard inherits Rectangle {
     }
 }
 
+component VpsDashboard inherits Rectangle {
+    background: Palette.bg;
+    VerticalLayout {
+        Rectangle {
+            height: 64px;
+            background: Palette.panel;
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 16px;
+                spacing: 12px;
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: Icons.server;
+                    size: 24px;
+                    tint: Palette.accent;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: Host.server-name;
+                        color: Palette.text;
+                        font-size: Type.large + 1px;
+                        font-weight: 800;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: "On " + Host.vps-address + (Host.vps-busy ? " · " + Host.vps-step : "");
+                        color: Palette.muted;
+                        font-size: Type.small;
+                        overflow: elide;
+                    }
+                }
+                StatusPill {
+                    y: (parent.height - self.height) / 2;
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    icon: Icons.refresh;
+                    tooltip: "Check again";
+                    clicked => {
+                        Host.vps-refresh();
+                    }
+                }
+            }
+            Divider {
+                y: parent.height - 1px;
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            HorizontalLayout {
+                padding: 20px;
+                alignment: center;
+                VerticalLayout {
+                    width: min(640px, root.width - 40px);
+                    spacing: 20px;
+                    alignment: start;
+                    if Host.state == "failed" && !Host.vps-busy: Card {
+                        title: "Can't reach the server";
+                        icon: Icons.alert;
+                        Explainer {
+                            text: Host.state-detail;
+                        }
+                        Field {
+                            placeholder: "Password or key passphrase, if needed";
+                            password: true;
+                            text <=> Host.vps-password;
+                            accepted => {
+                                Host.vps-login();
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            ActionButton {
+                                text: "Connect";
+                                kind: "primary";
+                                clicked => {
+                                    Host.vps-login();
+                                }
+                            }
+                        }
+                    }
+                    if Host.owner-link != "": Card {
+                        title: "Step 1: claim your server";
+                        icon: Icons.crown;
+                        highlight: true;
+                        Explainer {
+                            text: "Open this link in the Campfire app to create your own account. The first person to use it becomes the owner, so use it now and don't share it.";
+                        }
+                        LinkWithQr {
+                            link: Host.owner-link;
+                            qr: Host.owner-qr;
+                            ActionButton {
+                                text: "Open in Campfire";
+                                has-icon: true;
+                                icon: Icons.external-link;
+                                clicked => {
+                                    Host.open-in-app(Host.owner-link);
+                                }
+                            }
+                        }
+                    }
+                    Card {
+                        title: "Invite friends";
+                        icon: Icons.user-plus;
+                        if Host.invite-link == "": HorizontalLayout {
+                            alignment: start;
+                            ActionButton {
+                                text: "Create invite link";
+                                kind: "primary";
+                                enabled: Host.state == "running" && !Host.vps-busy;
+                                has-icon: true;
+                                icon: Icons.link;
+                                clicked => {
+                                    Host.new-invite();
+                                }
+                            }
+                        }
+                        if Host.invite-link != "": LinkWithQr {
+                            link: Host.invite-link;
+                            qr: Host.invite-qr;
+                        }
+                    }
+                    Card {
+                        title: "Server";
+                        icon: Icons.settings;
+                        Explainer {
+                            text: "Campfire runs there as a system service: it starts on boot and restarts if it stops. Updating installs the server version that matches this app.";
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            ActionButton {
+                                text: "Restart";
+                                enabled: !Host.vps-busy;
+                                clicked => {
+                                    Host.vps-control("restart");
+                                }
+                            }
+                            if Host.state == "running": ActionButton {
+                                text: "Stop";
+                                enabled: !Host.vps-busy;
+                                clicked => {
+                                    Host.vps-control("stop");
+                                }
+                            }
+                            if Host.state != "running": ActionButton {
+                                text: "Start";
+                                kind: "primary";
+                                enabled: !Host.vps-busy;
+                                clicked => {
+                                    Host.vps-control("start");
+                                }
+                            }
+                            ActionButton {
+                                text: "Update";
+                                kind: "ghost";
+                                enabled: !Host.vps-busy;
+                                clicked => {
+                                    Host.vps-update();
+                                }
+                            }
+                        }
+                    }
+                    Card {
+                        title: "Backups";
+                        icon: Icons.save;
+                        Explainer {
+                            text: "Download an encrypted backup of everything on the server to " + Host.backup-folder + ". It uses the backup passphrase saved on this computer.";
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            ActionButton {
+                                text: Host.backing-up ? "Backing up…" : "Back up now";
+                                kind: "primary";
+                                enabled: !Host.backing-up && !Host.vps-busy;
+                                clicked => {
+                                    Host.vps-backup();
+                                }
+                            }
+                            ActionButton {
+                                text: Host.has-passphrase ? "Change passphrase" : "Set passphrase";
+                                kind: "ghost";
+                                clicked => {
+                                    Host.ask-passphrase();
+                                }
+                            }
+                        }
+                    }
+                    Card {
+                        title: "Server log";
+                        icon: Icons.info;
+                        Rectangle {
+                            height: 220px;
+                            border-radius: 8px;
+                            background: Palette.rail;
+                            ScrollView {
+                                VerticalLayout {
+                                    padding: 10px;
+                                    alignment: start;
+                                    Text {
+                                        text: Host.vps-logs != "" ? Host.vps-logs : "Nothing yet.";
+                                        color: Palette.muted;
+                                        font-family: "monospace";
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        ActionButton {
+                            text: "Forget this server";
+                            kind: "ghost";
+                            small: true;
+                            has-icon: true;
+                            icon: Icons.log-out;
+                            clicked => {
+                                Host.vps-forget();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 component PassphraseDialog inherits Modal {
     title: Host.has-passphrase ? "Change the backup passphrase" : "Choose a backup passphrase";
     card-width: 440px;
@@ -913,6 +1259,7 @@ export component HostWindow inherits Window {
     if Host.screen == "hosting": Dashboard {
         narrow: root.narrow;
     }
+    if Host.screen == "vps": VpsDashboard { }
     if Host.dialog == "passphrase": PassphraseDialog {
         close => {
             Host.dialog = "";

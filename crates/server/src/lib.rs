@@ -315,6 +315,37 @@ impl ServerHandle {
     }
 }
 
+/// Create a member invite straight in a server's data directory, for the
+/// operator of a headless server. Safe while the server runs.
+pub fn create_invite_offline(
+    data_dir: &std::path::Path,
+    advertise_host: &str,
+    port: u16,
+    max_uses: u32,
+    ttl: Duration,
+) -> anyhow::Result<InviteLink> {
+    let ttl_secs = ttl.as_secs();
+    anyhow::ensure!(
+        (1..=INVITE_MAX_USES).contains(&max_uses)
+            && (INVITE_TTL_MIN_SECS..=INVITE_TTL_MAX_SECS).contains(&ttl_secs),
+        "invites allow 1–{INVITE_MAX_USES} uses and last 5 minutes to 30 days"
+    );
+    let cert = std::fs::read(data_dir.join(identity::CERT_FILE))
+        .with_context(|| format!("there is no server in {}", data_dir.display()))?;
+    let address = ServerAddress::new(
+        authority(advertise_host, port),
+        identity::fingerprint(&cert),
+    )
+    .context("not a valid host name or IP address")?;
+    let connection = rusqlite::Connection::open(data_dir.join(DATABASE_FILE))?;
+    connection.busy_timeout(Duration::from_secs(10))?;
+    let (code, _) = db::insert_invite(&connection, None, max_uses, ttl_secs, now())?;
+    Ok(InviteLink {
+        server: address,
+        code,
+    })
+}
+
 fn authority(host: &str, port: u16) -> String {
     match host.parse::<Ipv6Addr>() {
         Ok(ip) => format!("[{ip}]:{port}"),

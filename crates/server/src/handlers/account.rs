@@ -180,6 +180,9 @@ pub(super) async fn register(
             Ok(user)
         })
         .await?;
+    if user.role == Role::Owner && rejoining.is_none() {
+        tracing::info!("the owner account was created; the owner link no longer works");
+    }
     state.publish(if rejoining.is_some() {
         Event::MemberUpdated(user.clone())
     } else {

@@ -46,6 +46,21 @@ enum Command {
         /// The backup file.
         backup: PathBuf,
     },
+    /// Print a new invite link. Works while the server runs.
+    Invite {
+        /// Host name or IP address friends connect to, as for --advertise.
+        #[arg(long)]
+        advertise: String,
+        /// The server's UDP port.
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        port: u16,
+        /// How many people can use it.
+        #[arg(long, default_value_t = 10)]
+        uses: u32,
+        /// How many days it works.
+        #[arg(long, default_value_t = 7)]
+        days: u64,
+    },
 }
 
 /// From CAMPFIRE_BACKUP_PASSPHRASE, or asked for without echoing.
@@ -84,6 +99,21 @@ fn run_command(command: Command, data_dir: &std::path::Path) -> anyhow::Result<(
             if let Some(kept) = kept {
                 println!("The data it replaced is in {}.", kept.display());
             }
+        }
+        Command::Invite {
+            advertise,
+            port,
+            uses,
+            days,
+        } => {
+            let link = campfire_server::create_invite_offline(
+                data_dir,
+                &advertise,
+                port,
+                uses,
+                std::time::Duration::from_secs(days * 24 * 60 * 60),
+            )?;
+            println!("{link}");
         }
     }
     Ok(())

@@ -118,6 +118,19 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   failing that in an owner-only file beside the server's data, so daily
   backups can run.
 
+### Hosting on a VPS
+
+- Campfire Host connects with SSH (russh, preferring a post-quantum key
+  exchange), logs in with a key or a password, and remembers each server's
+  host key the first time, refusing a different one later.
+- Passwords are never saved. A password given for sudo reaches the server on
+  standard input, never on a command line.
+- The server binary is downloaded on the VPS from the GitHub release matching
+  Campfire Host's version and checked against that release's `SHA256SUMS`.
+- The service runs as a throwaway system user that can write only to its own
+  data directory, with the hardening in the [self-hosting
+  guide](SELF-HOSTING.md#5-run-it-as-a-service-linux).
+
 ### Apps
 
 - Desktop apps keep session tokens in the system password store (Keychain,
@@ -185,6 +198,14 @@ end-to-end encrypted. A compromised server, app, or device can read them.
   built. It says nothing about whether that code, or any dependency, is safe.
 - Losing the data directory loses the server's identity; everyone must be
   invited again.
+- When installing on a VPS, the first connection trusts whatever host key the
+  server presents (as `ssh` does). Compare it with your provider's console if
+  that matters; Campfire Host logs it.
+- The release download on a VPS is checked against `SHA256SUMS` from the same
+  release, which catches damage but not a release replaced as a whole; the
+  attestation check (`gh attestation verify`) isn't run there.
+- A remote backup passes the backup passphrase to the server inside a script
+  on standard input; it is briefly in that root shell's environment.
 
 ## Reporting a vulnerability
 
