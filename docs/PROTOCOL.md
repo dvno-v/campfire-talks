@@ -312,12 +312,19 @@ These live in `campfire_proto::validate`, shared by the server and the apps.
 | Username | 2–32 characters of `A-Z a-z 0-9 _ - .`, unique ignoring case |
 | Password | 12–1024 characters |
 | Channel name | 1–32 characters of `a-z 0-9 - _` after lowercasing and joining words with `-` |
-| Topic | One line, at most 200 characters |
-| Group or server name | One line, at most 40 characters |
-| Message | At most 4000 characters, no control characters except newline and tab; may be empty only with attachments; at most 10 attachments |
+| Topic | One line, at most 200 characters, no invisible characters |
+| Group or server name | One line, at most 40 characters, no invisible characters |
+| Message | At most 4000 characters, no control characters except newline and tab, no direction overrides or isolates; may be empty only with attachments; at most 10 attachments |
 | Reaction | One emoji from the shared list; at most 20 different reactions per message |
 | GIF tags | 1–8 words of letters, digits, and `-`, up to 24 characters each |
 | Search | 1–100 characters |
+
+Invisible characters are direction overrides, isolates, and marks,
+zero-width spaces, line and paragraph separators, blank-looking fillers, and
+similar formatting codes; `validate::is_invisible` lists them. The joiners and
+variation selectors that emoji are built from are allowed everywhere.
+Device labels and upload names have such characters removed rather than
+refused.
 
 ## Limits
 

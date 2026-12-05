@@ -17,7 +17,7 @@ fn clean_name(raw: &str, mime: &str) -> String {
         .rsplit_once('.')
         .map_or(base, |(stem, _)| stem)
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !validate::is_invisible(*c))
         .take(NAME_MAX_CHARS)
         .collect();
     let stem = if stem.trim().is_empty() {
@@ -307,5 +307,9 @@ mod tests {
         );
         assert_eq!(clean_name("../../etc/passwd", "image/png"), "passwd.png");
         assert_eq!(clean_name("", "image/gif"), "image.gif");
+        assert_eq!(
+            clean_name("cat\u{202E}gnp.exe.png", "image/png"),
+            "catgnp.exe.png"
+        );
     }
 }
