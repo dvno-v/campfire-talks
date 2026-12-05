@@ -3,3 +3,4 @@
 # Data from the old Python version, if you still have it locally.
 /data
 .DS_Store
+/.claude/worktrees/
