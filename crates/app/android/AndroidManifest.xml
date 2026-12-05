@@ -15,6 +15,9 @@
     <!-- Calls. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Keeping a call going while the app is in the background. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
     <application
         android:label="Campfire"
@@ -25,7 +28,8 @@
 
         <!-- NativeActivity plus a little Java for what NativeActivity can't do:
              links that arrive while running, the photo picker, the
-             clipboard, notifications, and saving to Downloads. -->
+             clipboard, notifications, saving to Downloads, Back, and the
+             call service. -->
         <activity
             android:name="dev.campfire.app.CampfireActivity"
             android:exported="true"
@@ -48,5 +52,12 @@
                 <data android:scheme="campfire" />
             </intent-filter>
         </activity>
+
+        <!-- Holds the "In a call" notification so Android lets a call keep
+             the microphone while the app is in the background. -->
+        <service
+            android:name="dev.campfire.app.CallService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
     </application>
 </manifest>

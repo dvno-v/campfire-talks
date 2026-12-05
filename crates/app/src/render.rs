@@ -22,6 +22,9 @@ use crate::{
 /// Louder than this counts as speaking.
 const SPEAKING: f32 = 0.02;
 
+/// How often to try again to tell the system a call is going on.
+const CALL_SERVICE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Messages by the same author within this many seconds share one header.
 const GROUP_SECONDS: i64 = 5 * 60;
 
@@ -666,9 +669,12 @@ impl Controller {
         // Tell the system while a call goes on, so it isn't cut off in the
         // background.
         let in_call = self.call.is_some();
-        if in_call != self.call_service {
-            self.call_service = in_call;
-            platform::call_going(in_call);
+        let due = self
+            .call_service_failed
+            .is_none_or(|at| at.elapsed() >= CALL_SERVICE_RETRY);
+        if in_call != self.call_service && (!in_call || due) {
+            self.call_service = platform::call_going(in_call);
+            self.call_service_failed = (in_call && !self.call_service).then(Instant::now);
         }
     }
 

@@ -115,7 +115,21 @@ fn android_main(app: slint::android::AndroidApp) {
             }
         },
     );
+    // The activity hands Back to the app instead of closing, which would
+    // end a call.
+    let back = slint::Timer::default();
+    back.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(100),
+        || {
+            if android::take_back() {
+                controller::with(controller::Controller::back);
+            }
+        },
+    );
     if let Err(error) = run(store::Store::new(data_dir, None), None) {
         eprintln!("Campfire stopped: {error}");
     }
+    android::call_service(false);
+    android::stop_handling_back();
 }

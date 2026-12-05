@@ -354,6 +354,8 @@ pub struct Controller {
     /// Whether the system has been told a call is going on (on Android, so
     /// the call keeps going in the background).
     pub call_service: bool,
+    /// When telling the system last failed, to try again now and then.
+    pub call_service_failed: Option<Instant>,
     /// Listening to the microphone on the Calls settings page.
     pub mic_test: Option<campfire_voice::engine::MicTest>,
 }
@@ -407,6 +409,7 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
         ringing: None,
         ring_timer: Timer::default(),
         call_service: false,
+        call_service_failed: None,
         mic_test: None,
     };
     let state = ui.global::<AppState>();

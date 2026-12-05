@@ -95,7 +95,13 @@ mod imp {
 
     /// A call started or ended. Desktops keep running in the background
     /// anyway.
-    pub fn call_going(_going: bool) {}
+    pub fn call_going(going: bool) -> bool {
+        going
+    }
+
+    /// Back with nothing left to close; only Android has a Back button.
+    #[allow(dead_code)]
+    pub fn move_to_back() {}
 
     pub fn notify(title: &str, body: &str) {
         // Screenshots of the app shouldn't pop up on the desktop.
@@ -183,9 +189,15 @@ mod imp {
     }
 
     /// A call started or ended: keep the app (and the microphone) running in
-    /// the background while it lasts.
-    pub fn call_going(going: bool) {
-        android::call_service(going);
+    /// the background while it lasts. Returns whether that's arranged.
+    pub fn call_going(going: bool) -> bool {
+        android::call_service(going)
+    }
+
+    /// Back with nothing left to close: go to the background, keeping any
+    /// call going, rather than close.
+    pub fn move_to_back() {
+        android::move_to_back();
     }
 }
 

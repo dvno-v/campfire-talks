@@ -16,6 +16,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 
@@ -45,6 +46,18 @@ public class CampfireActivity extends NativeActivity {
     private volatile String pickedName;
     private int nextNotification = 1;
 
+    /** In front and focused: messages arriving now are being read. */
+    private volatile boolean resumed;
+    private volatile boolean focused;
+    private volatile long resumedAt;
+
+    /** Back goes to the app, which closes what's open or steps back. */
+    private volatile boolean handlingBack = true;
+    private volatile boolean backPressed;
+    private volatile long lastBackPoll;
+    /** Rust asks for Back ten times a second; quiet this long means it's gone. */
+    private static final long BACK_POLL_TIMEOUT = 3000;
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -56,6 +69,104 @@ public class CampfireActivity extends NativeActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         takeIntent(intent);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        resumedAt = SystemClock.uptimeMillis();
+        resumed = true;
+    }
+
+    @Override
+    protected void onPause() {
+        resumed = false;
+        super.onPause();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        focused = hasFocus;
+    }
+
+    /** Whether the person is looking at the app. */
+    public boolean isActive() {
+        return resumed && focused;
+    }
+
+    /** Whether the app is running and will handle Back itself. */
+    private boolean appHandlesBack() {
+        long now = SystemClock.uptimeMillis();
+        return handlingBack
+                && (now - lastBackPoll < BACK_POLL_TIMEOUT || now - resumedAt < BACK_POLL_TIMEOUT);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (appHandlesBack()) {
+            backPressed = true;
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    /**
+     * Newer Android hands Back to the UI toolkit, which closes the activity
+     * when the UI doesn't use it. Closing would end a call, so Back goes to
+     * the app instead while it runs.
+     */
+    @Override
+    public void finish() {
+        if (appHandlesBack()) {
+            backPressed = true;
+            return;
+        }
+        super.finish();
+    }
+
+    /** Whether Back was pressed since the last call. */
+    public boolean takeBack() {
+        lastBackPoll = SystemClock.uptimeMillis();
+        boolean pressed = backPressed;
+        backPressed = false;
+        return pressed;
+    }
+
+    /** The app is stopping: finish() closes the activity again. */
+    public void stopHandlingBack() {
+        handlingBack = false;
+    }
+
+    /** Go to the background like the Home button, keeping everything running. */
+    public void moveToBack() {
+        runOnUiThread(() -> moveTaskToBack(true));
+    }
+
+    /**
+     * Keep a call going while the app is in the background. Returns false if
+     * that isn't possible yet (no microphone permission), so the app asks
+     * again later.
+     */
+    public boolean startCallService() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return false;
+        }
+        try {
+            startForegroundService(new Intent(this, CallService.class));
+            return true;
+        } catch (Exception e) {
+            // Not allowed from the background; the app tries again later.
+            return false;
+        }
+    }
+
+    public void stopCallService() {
+        try {
+            stopService(new Intent(this, CallService.class));
+        } catch (Exception e) {
+            // Already stopped.
+        }
     }
 
     private void takeIntent(Intent intent) {
@@ -236,8 +347,33 @@ public class CampfireActivity extends NativeActivity {
         return pickedName;
     }
 
+    /** A file name with no folders in it, never empty or hidden. */
+    private static String safeName(String name) {
+        if (name == null) {
+            return "image";
+        }
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        String last = name.substring(slash + 1);
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < last.length(); i++) {
+            char c = last.charAt(i);
+            if (c >= ' ' && c != 127 && "<>:\"|?*".indexOf(c) < 0) {
+                out.append(c);
+            }
+        }
+        String cleaned = out.toString().trim();
+        while (cleaned.startsWith(".")) {
+            cleaned = cleaned.substring(1);
+        }
+        if (cleaned.length() > 100) {
+            cleaned = cleaned.substring(cleaned.length() - 100);
+        }
+        return cleaned.isEmpty() ? "image" : cleaned;
+    }
+
     /** Save a file where people find it. Returns where it went, or null. */
     public String saveToDownloads(String name, String mime, byte[] bytes) {
+        name = safeName(name);
         try {
             if (Build.VERSION.SDK_INT >= 29) {
                 ContentValues values = new ContentValues();

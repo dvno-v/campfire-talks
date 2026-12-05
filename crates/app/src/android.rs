@@ -6,7 +6,7 @@
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
 use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
 use jni::{JNIEnv, JavaVM};
@@ -16,9 +16,12 @@ struct Bridge {
     activity: GlobalRef,
 }
 
-static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+/// The current activity. Android may destroy the activity and make a new
+/// one in the same process, which starts the app again: each start replaces
+/// the bridge, so calls never go to an activity that's gone.
+static BRIDGE: Mutex<Option<Arc<Bridge>>> = Mutex::new(None);
 
-/// Remember the Java VM and the activity. Call once at startup with the
+/// Remember the Java VM and the activity. Call at each start with the
 /// pointers android-activity hands out.
 pub fn init(vm: *mut c_void, activity: *mut c_void) {
     // SAFETY: android-activity guarantees both pointers are valid for the
@@ -37,13 +40,13 @@ pub fn init(vm: *mut c_void, activity: *mut c_void) {
         };
         global
     };
-    let _ = BRIDGE.set(Bridge { vm, activity });
+    *BRIDGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Bridge { vm, activity }));
 }
 
 /// Run `f` against the activity on the current thread, attaching it to the
 /// VM if needed. A Java exception becomes `None`.
 fn call<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> jni::errors::Result<T>) -> Option<T> {
-    let bridge = BRIDGE.get()?;
+    let bridge = BRIDGE.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     let mut env = bridge.vm.attach_current_thread().ok()?;
     let result = f(&mut env, bridge.activity.as_obj());
     if env.exception_check().unwrap_or(false) {
@@ -128,19 +131,40 @@ pub fn ask_for_microphone() {
 }
 
 /// Start or stop the foreground service that keeps a call going while the
-/// app is in the background.
-pub fn call_service(on: bool) {
+/// app is in the background. Returns whether it runs now.
+pub fn call_service(on: bool) -> bool {
+    if !on {
+        call(|env, activity| {
+            env.call_method(activity, "stopCallService", "()V", &[])?;
+            Ok(())
+        });
+        return false;
+    }
     call(|env, activity| {
-        env.call_method(
-            activity,
-            if on {
-                "startCallService"
-            } else {
-                "stopCallService"
-            },
-            "()V",
-            &[],
-        )?;
+        env.call_method(activity, "startCallService", "()Z", &[])?
+            .z()
+    })
+    .unwrap_or(false)
+}
+
+/// Whether Back was pressed since the last time this was asked. Asking
+/// often also tells the activity the app is there to handle Back.
+pub fn take_back() -> bool {
+    call(|env, activity| env.call_method(activity, "takeBack", "()Z", &[])?.z()).unwrap_or(false)
+}
+
+/// The app is stopping: let Back close the activity as usual again.
+pub fn stop_handling_back() {
+    call(|env, activity| {
+        env.call_method(activity, "stopHandlingBack", "()V", &[])?;
+        Ok(())
+    });
+}
+
+/// Go to the background without closing, like the Home button.
+pub fn move_to_back() {
+    call(|env, activity| {
+        env.call_method(activity, "moveToBack", "()V", &[])?;
         Ok(())
     });
 }

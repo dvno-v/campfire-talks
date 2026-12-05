@@ -428,6 +428,28 @@ impl Controller {
         state.set_screen("join".into());
     }
 
+    /// The system Back button: close what's open, then go from a
+    /// conversation back to the list, then go to the background. The app
+    /// keeps running there, calls included.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn back(&mut self) {
+        let ui = self.ui();
+        let state = ui.global::<AppState>();
+        let window = ui.window();
+        let narrow = (window.size().width as f32) / window.scale_factor() < 720.0;
+        if state.get_overlay() != "" {
+            state.set_overlay("".into());
+        } else if state.get_watching_screen() {
+            self.watch_screen(None);
+        } else if state.get_screen() == "join" && state.get_can_cancel_join() {
+            state.set_screen("chat".into());
+        } else if state.get_screen() == "chat" && narrow && state.get_pane() == "chat" {
+            state.set_pane("nav".into());
+        } else {
+            platform::move_to_back();
+        }
+    }
+
     fn overlay(&self, name: &str) {
         self.ui().global::<AppState>().set_overlay(name.into());
     }
