@@ -68,7 +68,11 @@ pub(super) async fn join(
 }
 
 pub(super) fn leave(state: &State, conn: &Conn) -> Outcome {
-    limit(state, state.calls.user_of(conn.id), 1)?;
+    // Leaving is never refused: joining is what's held back, and leaving
+    // without a join publishes nothing.
+    if let Some(user) = state.calls.user_of(conn.id) {
+        state.calls.allow(user, 1);
+    }
     if let Some(changed) = state.calls.leave(conn.id) {
         state.call_changed(changed);
     }
