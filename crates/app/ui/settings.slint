@@ -1,29 +1,46 @@
 import { ScrollView } from "std-widgets.slint";
-import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Field, Divider, SectionLabel, Segment, ListRow } from "theme.slint";
+import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Field, Divider, SectionLabel, Segment, ListRow, KeyPress, FocusRing, Sizes } from "theme.slint";
 import { AppState, SessionItem, InviteItem, MemberItem } from "state.slint";
 
 component NavEntry inherits Rectangle {
     in property <string> text;
     in property <image> icon;
     in property <bool> selected;
+    // On a phone the list leads to the pages: a chevron says so.
+    in property <bool> leads-on;
+    in property <bool> danger;
     callback clicked;
-    height: 38px;
+    height: Sizes.touch ? 48px : 38px;
     border-radius: 6px;
     background: root.selected ? Palette.active : touch.has-hover ? Palette.hover : transparent;
     HorizontalLayout {
         padding-left: 10px;
+        padding-right: 10px;
         spacing: 10px;
         Icon {
             y: (parent.height - self.height) / 2;
             source: root.icon;
             size: 16px;
-            tint: root.selected ? Palette.text : Palette.muted;
+            tint: root.danger ? Palette.danger : root.selected ? Palette.text : Palette.muted;
         }
         Text {
             text: root.text;
-            color: root.selected ? Palette.text : Palette.muted;
+            color: root.danger ? Palette.danger : root.selected ? Palette.text : Palette.muted;
             font-weight: root.selected ? 600 : 500;
             vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if root.leads-on: Icon {
+            y: (parent.height - self.height) / 2;
+            source: Icons.chevron-right;
+            size: 16px;
+            tint: Palette.faint;
+        }
+    }
+    keys := KeyPress {
+        pressed => {
+            root.clicked();
         }
     }
     touch := TouchArea {
@@ -32,27 +49,112 @@ component NavEntry inherits Rectangle {
             root.clicked();
         }
     }
+    FocusRing {
+        show: keys.has-focus;
+        radius: 6px;
+    }
     accessible-role: button;
     accessible-label: root.text;
+    accessible-item-selected: root.selected;
+    accessible-action-default => {
+        root.clicked();
+    }
+}
+
+// A round mark for a choice among several, like a radio button.
+component RadioMark inherits Rectangle {
+    in property <bool> chosen;
+    width: 20px;
+    height: 20px;
+    border-radius: 10px;
+    border-width: 2px;
+    border-color: root.chosen ? Palette.accent : Palette.faint;
+    Rectangle {
+        width: 10px;
+        height: 10px;
+        border-radius: 5px;
+        background: root.chosen ? Palette.accent : transparent;
+    }
 }
 
 // A choice among several, like a radio button.
 component Choice inherits ListRow {
     in property <bool> chosen;
     clickable: true;
-    Rectangle {
+    accessible-role: radio-button;
+    accessible-label: root.title;
+    accessible-description: root.detail;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-action-default => {
+        root.clicked();
+    }
+    RadioMark {
         y: (parent.height - self.height) / 2;
-        width: 20px;
-        height: 20px;
-        border-radius: 10px;
-        border-width: 2px;
-        border-color: root.chosen ? Palette.accent : Palette.faint;
-        Rectangle {
-            width: 10px;
-            height: 10px;
-            border-radius: 5px;
-            background: root.chosen ? Palette.accent : transparent;
+        chosen: root.chosen;
+    }
+}
+
+// Someone in the members list: their face first, as everywhere else.
+component MemberEntry inherits Rectangle {
+    in property <MemberItem> item;
+    callback clicked;
+    min-height: Sizes.touch ? 56px : 52px;
+    border-radius: 8px;
+    background: touch.has-hover ? Palette.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.item.name + ", " + (root.item.role != "" ? root.item.role : "Member") + ", joined " + root.item.joined;
+    accessible-action-default => {
+        root.clicked();
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 12px;
+        Avatar {
+            y: (parent.height - self.height) / 2;
+            size: 32px;
+            initials: root.item.initials;
+            tone: root.item.tone;
+            presence: root.item.online ? "online" : "offline";
         }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: root.item.name;
+                color: Palette.text;
+                font-weight: 500;
+                overflow: elide;
+            }
+            Text {
+                text: (root.item.role != "" ? root.item.role : "Member") + " · joined " + root.item.joined;
+                color: Palette.muted;
+                font-size: Type.small;
+                overflow: elide;
+            }
+        }
+        if root.item.manageable: Icon {
+            y: (parent.height - self.height) / 2;
+            source: Icons.chevron-right;
+            size: 16px;
+            tint: Palette.faint;
+        }
+    }
+    keys := KeyPress {
+        pressed => {
+            root.clicked();
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+    FocusRing {
+        show: keys.has-focus;
     }
 }
 
@@ -67,424 +169,454 @@ component Explainer inherits Text {
     wrap: word-wrap;
 }
 
+export struct SettingsPage {
+    id: string,
+    label: string,
+    icon: image,
+}
+
+// The settings pages, as a list: beside the page on a computer, on its
+// own first on a phone.
+component SettingsNav inherits VerticalLayout {
+    in property <bool> phone;
+    callback picked(string);
+    spacing: 2px;
+    alignment: start;
+    for page in [
+        { id: "account", label: "My account", icon: Icons.key },
+        { id: "devices", label: "Devices", icon: Icons.devices },
+        { id: "calls", label: "Calls", icon: Icons.mic },
+        { id: "notifications", label: "Notifications", icon: Icons.bell },
+        { id: "privacy", label: "Privacy and data", icon: Icons.shield-check },
+        { id: "about", label: "About", icon: Icons.info },
+    ]: NavEntry {
+        text: page.label;
+        icon: page.icon;
+        selected: !root.phone && AppState.settings-page == page.id;
+        leads-on: root.phone;
+        clicked => {
+            root.picked(page.id);
+        }
+    }
+    Rectangle {
+        height: 12px;
+    }
+    Divider { }
+    Rectangle {
+        height: 8px;
+    }
+    NavEntry {
+        text: "Log out";
+        icon: Icons.log-out;
+        clicked => {
+            AppState.log-out();
+        }
+    }
+}
+
 export component AccountSettings inherits Rectangle {
     in property <bool> narrow;
     callback close();
+    // On a phone: whether a page is open, rather than the list of them.
+    property <bool> page-open;
+    property <string> page-name: AppState.settings-page == "account" ? "My account"
+        : AppState.settings-page == "devices" ? "Devices"
+        : AppState.settings-page == "calls" ? "Calls"
+        : AppState.settings-page == "notifications" ? "Notifications"
+        : AppState.settings-page == "privacy" ? "Privacy and data" : "About";
     background: Palette.bg;
     TouchArea { }
-    HorizontalLayout {
-        if !root.narrow: Rectangle {
-            width: 240px;
-            background: Palette.panel;
-            VerticalLayout {
-                padding: 16px;
-                padding-top: 24px;
-                spacing: 2px;
-                alignment: start;
-                HorizontalLayout {
-                    padding-left: 10px;
-                    SectionLabel {
-                        height: 28px;
-                        text: "SETTINGS";
-                    }
+    init => {
+        keys.focus();
+    }
+    // Escape steps back: from a page to the list on a phone, else closes.
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.narrow && root.page-open {
+                    root.page-open = false;
+                } else {
+                    root.close();
                 }
-                NavEntry {
-                    text: "My account";
-                    icon: Icons.key;
-                    selected: AppState.settings-page == "account";
-                    clicked => {
-                        AppState.show-settings-page("account");
-                    }
-                }
-                NavEntry {
-                    text: "Devices";
-                    icon: Icons.devices;
-                    selected: AppState.settings-page == "devices";
-                    clicked => {
-                        AppState.show-settings-page("devices");
-                    }
-                }
-                NavEntry {
-                    text: "Calls";
-                    icon: Icons.mic;
-                    selected: AppState.settings-page == "calls";
-                    clicked => {
-                        AppState.show-settings-page("calls");
-                    }
-                }
-                NavEntry {
-                    text: "Notifications";
-                    icon: Icons.bell;
-                    selected: AppState.settings-page == "notifications";
-                    clicked => {
-                        AppState.show-settings-page("notifications");
-                    }
-                }
-                NavEntry {
-                    text: "Privacy and data";
-                    icon: Icons.shield-check;
-                    selected: AppState.settings-page == "privacy";
-                    clicked => {
-                        AppState.show-settings-page("privacy");
-                    }
-                }
-                NavEntry {
-                    text: "About";
-                    icon: Icons.info;
-                    selected: AppState.settings-page == "about";
-                    clicked => {
-                        AppState.show-settings-page("about");
-                    }
-                }
-                Rectangle {
-                    height: 12px;
-                }
-                Divider { }
-                Rectangle {
-                    height: 8px;
-                }
-                NavEntry {
-                    text: "Log out";
-                    icon: Icons.log-out;
-                    clicked => {
-                        AppState.log-out();
-                    }
-                }
+                return accept;
             }
+            reject
         }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            HorizontalLayout {
-                height: 56px;
-                padding-left: 16px;
-                padding-right: 12px;
-                spacing: 4px;
-                if root.narrow: HorizontalLayout {
+        HorizontalLayout {
+            if !root.narrow: Rectangle {
+                width: 240px;
+                background: Palette.panel;
+                VerticalLayout {
+                    padding: 16px;
+                    padding-top: 24px;
                     spacing: 2px;
-                    horizontal-stretch: 1;
-                    for page in [
-                        { id: "account", label: "Account" },
-                        { id: "devices", label: "Devices" },
-                        { id: "calls", label: "Calls" },
-                        { id: "notifications", label: "Alerts" },
-                        { id: "privacy", label: "Data" },
-                    ]: Segment {
-                        y: 12px;
-                        text: page.label;
-                        selected: AppState.settings-page == page.id;
-                        clicked => {
-                            AppState.show-settings-page(page.id);
+                    alignment: start;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        SectionLabel {
+                            height: 28px;
+                            text: "SETTINGS";
+                        }
+                    }
+                    SettingsNav {
+                        picked(id) => {
+                            AppState.show-settings-page(id);
                         }
                     }
                 }
-                if !root.narrow: Rectangle {
-                    horizontal-stretch: 1;
+            }
+            if root.narrow && !root.page-open: VerticalLayout {
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    height: 56px;
+                    padding-left: 16px;
+                    padding-right: 6px;
+                    Text {
+                        text: "Settings";
+                        color: Palette.text;
+                        font-size: Type.title;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    IconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: Icons.close;
+                        tooltip: "Close settings";
+                        clicked => {
+                            root.close();
+                        }
+                    }
                 }
-                IconButton {
-                    y: 12px;
-                    icon: Icons.close;
-                    tooltip: "Close settings";
-                    clicked => {
-                        root.close();
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 8px;
+                        padding-top: 0px;
+                        alignment: start;
+                        SettingsNav {
+                            phone: true;
+                            picked(id) => {
+                                AppState.show-settings-page(id);
+                                root.page-open = true;
+                            }
+                        }
                     }
                 }
             }
-            page1 := ScrollView {
-                vertical-stretch: 1;
+            if !root.narrow || root.page-open: VerticalLayout {
+                horizontal-stretch: 1;
                 HorizontalLayout {
-                    alignment: start;
-                    padding-left: root.narrow ? 16px : 40px;
-                    padding-right: 16px;
-                    VerticalLayout {
-                        // Never wider than what's visible, so there's no
-                        // sideways scrolling.
-                        width: min(560px, page1.visible-width - (root.narrow ? 32px : 56px));
-                        spacing: 14px;
-                        padding-bottom: 32px;
+                    height: 56px;
+                    padding-left: root.narrow ? 4px : 16px;
+                    padding-right: root.narrow ? 6px : 12px;
+                    spacing: 4px;
+                    if root.narrow: IconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: Icons.arrow-left;
+                        tooltip: "Back to settings";
+                        clicked => {
+                            root.page-open = false;
+                        }
+                    }
+                    Text {
+                        text: root.narrow ? root.page-name : "";
+                        color: Palette.text;
+                        font-size: Type.large;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    IconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: Icons.close;
+                        tooltip: "Close settings";
+                        clicked => {
+                            root.close();
+                        }
+                    }
+                }
+                page1 := ScrollView {
+                    vertical-stretch: 1;
+                    HorizontalLayout {
                         alignment: start;
-
-                        if AppState.settings-page == "account": VerticalLayout {
+                        padding-left: root.narrow ? 16px : 40px;
+                        padding-right: 16px;
+                        VerticalLayout {
+                            // Never wider than what's visible, so there's no
+                            // sideways scrolling.
+                            width: min(560px, page1.visible-width - (root.narrow ? 32px : 56px));
                             spacing: 14px;
-                            PageTitle {
-                                text: "My account";
-                            }
-                            HorizontalLayout {
+                            padding-bottom: 32px;
+                            alignment: start;
+
+                            if AppState.settings-page == "account": VerticalLayout {
                                 spacing: 14px;
-                                Avatar {
-                                    size: 56px;
-                                    initials: AppState.me-initials;
-                                    tone: AppState.me-tone;
+                                if !root.narrow: PageTitle {
+                                    text: "My account";
                                 }
-                                VerticalLayout {
-                                    alignment: center;
-                                    Text {
-                                        text: AppState.me;
-                                        color: Palette.text;
-                                        font-size: Type.large;
-                                        font-weight: 700;
+                                HorizontalLayout {
+                                    spacing: 14px;
+                                    Avatar {
+                                        size: 56px;
+                                        initials: AppState.me-initials;
+                                        tone: AppState.me-tone;
                                     }
-                                    Text {
-                                        text: (AppState.me-role != "" ? AppState.me-role : "Member") + " on " + AppState.server-name;
-                                        color: Palette.muted;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Text {
+                                            text: AppState.me;
+                                            color: Palette.text;
+                                            font-size: Type.large;
+                                            font-weight: 700;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: (AppState.me-role != "" ? AppState.me-role : "Member") + " on " + AppState.server-name;
+                                            color: Palette.muted;
+                                            overflow: elide;
+                                        }
                                     }
                                 }
-                            }
-                            Divider { }
-                            Text {
-                                text: "Change password";
-                                color: Palette.text;
-                                font-weight: 700;
-                            }
-                            Explainer {
-                                text: "Your account belongs to this server only. Changing the password logs out your other devices.";
-                            }
-                            Field {
-                                placeholder: "Current password";
-                                password: true;
-                                text <=> AppState.password-current;
-                            }
-                            Field {
-                                placeholder: "New password (at least 12 characters)";
-                                password: true;
-                                text <=> AppState.password-new;
-                                accepted => {
-                                    AppState.change-password();
-                                }
-                            }
-                            if AppState.settings-error != "": Text {
-                                text: AppState.settings-error;
-                                color: Palette.danger;
-                                wrap: word-wrap;
-                            }
-                            HorizontalLayout {
-                                alignment: start;
-                                ActionButton {
+                                Divider { }
+                                Text {
                                     text: "Change password";
-                                    kind: "primary";
-                                    enabled: AppState.password-current != "" && AppState.password-new != "";
-                                    clicked => {
+                                    color: Palette.text;
+                                    font-weight: 700;
+                                }
+                                Explainer {
+                                    text: "Your account belongs to this server only. Changing the password logs out your other devices.";
+                                }
+                                Field {
+                                    placeholder: "Current password";
+                                    password: true;
+                                    enabled: !AppState.password-busy;
+                                    text <=> AppState.password-current;
+                                }
+                                Field {
+                                    placeholder: "New password (at least 12 characters)";
+                                    password: true;
+                                    enabled: !AppState.password-busy;
+                                    text <=> AppState.password-new;
+                                    accepted => {
                                         AppState.change-password();
                                     }
                                 }
-                            }
-                        }
-
-                        if AppState.settings-page == "devices": VerticalLayout {
-                            spacing: 14px;
-                            PageTitle {
-                                text: "Devices";
-                            }
-                            Explainer {
-                                text: "Where you're logged in to " + AppState.server-name + ". Log out any device you don't recognise or no longer use.";
-                            }
-                            for session in AppState.sessions: ListRow {
-                                title: session.label + (session.current ? " · this device" : "");
-                                detail: session.detail;
-                                has-icon: true;
-                                icon: Icons.devices;
-                                if !session.current: ActionButton {
-                                    y: (parent.height - self.height) / 2;
-                                    text: "Log out";
-                                    small: true;
-                                    clicked => {
-                                        AppState.revoke-session(session.id);
-                                    }
+                                if AppState.settings-error != "": Text {
+                                    text: AppState.settings-error;
+                                    color: Palette.danger;
+                                    wrap: word-wrap;
                                 }
-                            }
-                        }
-
-                        if AppState.settings-page == "calls": VerticalLayout {
-                            spacing: 14px;
-                            PageTitle {
-                                text: "Calls";
-                            }
-                            SectionLabel {
-                                text: "MICROPHONE";
-                            }
-                            if !AppState.can-choose-devices: Explainer {
-                                text: "Campfire uses the microphone your system is set to. To use another one, change it in your system's sound settings.";
-                            }
-                            if AppState.can-choose-devices: Choice {
-                                title: "Same as the system";
-                                chosen: AppState.microphone == "";
-                                clicked => {
-                                    AppState.choose-microphone("");
-                                }
-                            }
-                            if AppState.can-choose-devices: VerticalLayout {
-                                for device in AppState.microphones: Choice {
-                                    title: device.name;
-                                    chosen: AppState.microphone == device.id;
-                                    clicked => {
-                                        AppState.choose-microphone(device.id);
-                                    }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 12px;
-                                ActionButton {
-                                    y: (parent.height - self.height) / 2;
-                                    text: AppState.mic-testing ? "Stop the test" : "Test your microphone";
-                                    has-icon: true;
-                                    icon: Icons.mic;
-                                    clicked => {
-                                        AppState.toggle-mic-test();
-                                    }
-                                }
-                                if AppState.mic-testing && AppState.mic-problem == "": VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    alignment: center;
-                                    spacing: 6px;
-                                    Rectangle {
-                                        height: 10px;
-                                        border-radius: 5px;
-                                        background: Palette.raised;
-                                        Rectangle {
-                                            x: 0px;
-                                            width: parent.width * min(1.0, AppState.mic-level * 2.5);
-                                            height: parent.height;
-                                            border-radius: 5px;
-                                            background: AppState.mic-level > 0.02 ? Palette.online : Palette.faint;
-                                            animate width { duration: 60ms; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    ActionButton {
+                                        text: AppState.password-busy ? "Changing…" : "Change password";
+                                        kind: "primary";
+                                        enabled: AppState.password-current != "" && AppState.password-new != "" && !AppState.password-busy;
+                                        clicked => {
+                                            AppState.change-password();
                                         }
                                     }
-                                    Text {
-                                        text: "Say something: the bar should move.";
-                                        color: Palette.muted;
-                                        font-size: Type.small;
-                                    }
-                                }
-                                if !AppState.mic-testing: Rectangle {
-                                    horizontal-stretch: 1;
-                                }
-                                if AppState.mic-problem != "": Text {
-                                    text: AppState.mic-problem;
-                                    color: Palette.warning;
-                                    vertical-alignment: center;
-                                    wrap: word-wrap;
-                                    horizontal-stretch: 1;
                                 }
                             }
-                            SectionLabel {
-                                text: "SPEAKER OR HEADPHONES";
-                            }
-                            if !AppState.can-choose-devices: Explainer {
-                                text: "Campfire plays calls through the speaker or headphones your system is set to.";
-                            }
-                            if AppState.can-choose-devices: Choice {
-                                title: "Same as the system";
-                                chosen: AppState.speaker == "";
-                                clicked => {
-                                    AppState.choose-speaker("");
-                                }
-                            }
-                            if AppState.can-choose-devices: VerticalLayout {
-                                for device in AppState.speakers: Choice {
-                                    title: device.name;
-                                    chosen: AppState.speaker == device.id;
-                                    clicked => {
-                                        AppState.choose-speaker(device.id);
-                                    }
-                                }
-                            }
-                            Explainer {
-                                text: "Echo cancellation and noise suppression are always on, so you can use speakers without headphones.";
-                            }
-                        }
 
-                        if AppState.settings-page == "notifications": VerticalLayout {
-                            spacing: 14px;
-                            PageTitle {
-                                text: "Notifications";
-                            }
-                            Explainer {
-                                text: "When Campfire tells you about new messages on " + AppState.server-name + ". You can also mute a single channel from the server menu.";
-                            }
-                            for mode in [
-                                { id: "all", label: "Every message", detail: "In channels you haven't muted." },
-                                { id: "mentions", label: "Only when someone mentions me", detail: "When a message says @" + AppState.me + " or @everyone, and direct messages." },
-                                { id: "nothing", label: "Nothing", detail: "Unread counts still show; nothing pops up." },
-                            ]: ListRow {
-                                title: mode.label;
-                                detail: mode.detail;
-                                clickable: true;
-                                clicked => {
-                                    AppState.set-default-notify(mode.id);
+                            if AppState.settings-page == "devices": VerticalLayout {
+                                spacing: 14px;
+                                if !root.narrow: PageTitle {
+                                    text: "Devices";
                                 }
-                                Rectangle {
-                                    y: (parent.height - self.height) / 2;
-                                    width: 20px;
-                                    height: 20px;
-                                    border-radius: 10px;
-                                    border-width: 2px;
-                                    border-color: AppState.default-notify == mode.id ? Palette.accent : Palette.faint;
-                                    Rectangle {
-                                        width: 10px;
-                                        height: 10px;
-                                        border-radius: 5px;
-                                        background: AppState.default-notify == mode.id ? Palette.accent : transparent;
+                                Explainer {
+                                    text: "Where you're logged in to " + AppState.server-name + ". Log out any device you don't recognise or no longer use.";
+                                }
+                                for session in AppState.sessions: ListRow {
+                                    title: session.label + (session.current ? " · this device" : "");
+                                    detail: session.detail;
+                                    has-icon: true;
+                                    icon: Icons.devices;
+                                    if !session.current: ActionButton {
+                                        y: (parent.height - self.height) / 2;
+                                        text: "Log out";
+                                        small: true;
+                                        clicked => {
+                                            AppState.revoke-session(session.id);
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        if AppState.settings-page == "privacy": VerticalLayout {
-                            spacing: 14px;
-                            PageTitle {
-                                text: "Privacy and data";
-                            }
-                            Explainer {
-                                text: "Everything you post lives on " + AppState.server-name + "'s server, run by its owner. Nobody else, including Campfire's makers, receives a copy.";
-                            }
-                            ListRow {
-                                title: "Download my data";
-                                detail: "A file with your account, messages, reactions, and the list of images you shared.";
-                                has-icon: true;
-                                icon: Icons.download;
-                                ActionButton {
-                                    y: (parent.height - self.height) / 2;
-                                    text: "Download";
-                                    small: true;
+                            if AppState.settings-page == "calls": VerticalLayout {
+                                spacing: 14px;
+                                if !root.narrow: PageTitle {
+                                    text: "Calls";
+                                }
+                                SectionLabel {
+                                    text: "MICROPHONE";
+                                }
+                                if !AppState.can-choose-devices: Explainer {
+                                    text: "Campfire uses the microphone your system is set to. To use another one, change it in your system's sound settings.";
+                                }
+                                if AppState.can-choose-devices: Choice {
+                                    title: "Same as the system";
+                                    chosen: AppState.microphone == "";
                                     clicked => {
-                                        AppState.export-account();
+                                        AppState.choose-microphone("");
                                     }
                                 }
-                            }
-                            ListRow {
-                                title: "Delete my account";
-                                detail: "Erases your account on this server with every message, reaction, and image you posted. This can't be undone.";
-                                has-icon: true;
-                                icon: Icons.trash;
-                                ActionButton {
-                                    y: (parent.height - self.height) / 2;
-                                    text: "Delete";
-                                    small: true;
-                                    kind: "danger";
-                                    clicked => {
-                                        AppState.delete-account();
+                                if AppState.can-choose-devices: VerticalLayout {
+                                    for device in AppState.microphones: Choice {
+                                        title: device.name;
+                                        chosen: AppState.microphone == device.id;
+                                        clicked => {
+                                            AppState.choose-microphone(device.id);
+                                        }
                                     }
                                 }
-                            }
-                            if root.narrow: ActionButton {
-                                text: "Log out";
-                                has-icon: true;
-                                icon: Icons.log-out;
-                                clicked => {
-                                    AppState.log-out();
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    ActionButton {
+                                        y: (parent.height - self.height) / 2;
+                                        text: AppState.mic-testing ? "Stop the test" : "Test your microphone";
+                                        has-icon: true;
+                                        icon: Icons.mic;
+                                        clicked => {
+                                            AppState.toggle-mic-test();
+                                        }
+                                    }
+                                    if AppState.mic-testing && AppState.mic-problem == "": VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 6px;
+                                        Rectangle {
+                                            height: 10px;
+                                            border-radius: 5px;
+                                            background: Palette.raised;
+                                            Rectangle {
+                                                x: 0px;
+                                                width: parent.width * min(1.0, AppState.mic-level * 2.5);
+                                                height: parent.height;
+                                                border-radius: 5px;
+                                                background: AppState.mic-level > 0.02 ? Palette.online : Palette.faint;
+                                                animate width { duration: 60ms; }
+                                            }
+                                        }
+                                        Text {
+                                            text: "Say something: the bar should move.";
+                                            color: Palette.muted;
+                                            font-size: Type.small;
+                                        }
+                                    }
+                                    if !AppState.mic-testing: Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                    if AppState.mic-problem != "": Text {
+                                        text: AppState.mic-problem;
+                                        color: Palette.warning;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                SectionLabel {
+                                    text: "SPEAKER OR HEADPHONES";
+                                }
+                                if !AppState.can-choose-devices: Explainer {
+                                    text: "Campfire plays calls through the speaker or headphones your system is set to.";
+                                }
+                                if AppState.can-choose-devices: Choice {
+                                    title: "Same as the system";
+                                    chosen: AppState.speaker == "";
+                                    clicked => {
+                                        AppState.choose-speaker("");
+                                    }
+                                }
+                                if AppState.can-choose-devices: VerticalLayout {
+                                    for device in AppState.speakers: Choice {
+                                        title: device.name;
+                                        chosen: AppState.speaker == device.id;
+                                        clicked => {
+                                            AppState.choose-speaker(device.id);
+                                        }
+                                    }
+                                }
+                                Explainer {
+                                    text: "Echo cancellation and noise suppression are always on, so you can use speakers without headphones.";
                                 }
                             }
-                        }
 
-                        if AppState.settings-page == "about": VerticalLayout {
-                            spacing: 14px;
-                            PageTitle {
-                                text: "About Campfire";
+                            if AppState.settings-page == "notifications": VerticalLayout {
+                                spacing: 14px;
+                                if !root.narrow: PageTitle {
+                                    text: "Notifications";
+                                }
+                                Explainer {
+                                    text: "When Campfire tells you about new messages on " + AppState.server-name + ". To silence just one conversation, use the bell at the top of it" + (root.narrow ? ", in the ⋯ menu." : ".");
+                                }
+                                for mode in [
+                                    { id: "all", label: "Every message", detail: "In channels you haven't muted." },
+                                    { id: "mentions", label: "Only when someone mentions me", detail: "When a message says @" + AppState.me + " or @everyone, and direct messages." },
+                                    { id: "nothing", label: "Nothing", detail: "Unread counts still show; nothing pops up." },
+                                ]: Choice {
+                                    title: mode.label;
+                                    detail: mode.detail;
+                                    chosen: AppState.default-notify == mode.id;
+                                    clicked => {
+                                        AppState.set-default-notify(mode.id);
+                                    }
+                                }
                             }
-                            Explainer {
-                                text: "Campfire " + AppState.app-version + ". A chat app for friends, on a server one of you runs. No ads, no tracking, no third parties.";
+
+                            if AppState.settings-page == "privacy": VerticalLayout {
+                                spacing: 14px;
+                                if !root.narrow: PageTitle {
+                                    text: "Privacy and data";
+                                }
+                                Explainer {
+                                    text: "Everything you post lives on " + AppState.server-name + "'s server, run by its owner. Nobody else, including Campfire's makers, receives a copy.";
+                                }
+                                ListRow {
+                                    title: "Download my data";
+                                    detail: "A file with your account, messages, reactions, and the list of images you shared.";
+                                    has-icon: true;
+                                    icon: Icons.download;
+                                    ActionButton {
+                                        y: (parent.height - self.height) / 2;
+                                        text: "Download";
+                                        small: true;
+                                        clicked => {
+                                            AppState.export-account();
+                                        }
+                                    }
+                                }
+                                ListRow {
+                                    title: "Delete my account";
+                                    detail: "Erases your account on this server with every message, reaction, and image you posted. This can't be undone.";
+                                    has-icon: true;
+                                    icon: Icons.trash;
+                                    ActionButton {
+                                        y: (parent.height - self.height) / 2;
+                                        text: "Delete";
+                                        small: true;
+                                        kind: "danger";
+                                        clicked => {
+                                            AppState.delete-account();
+                                        }
+                                    }
+                                }
+
                             }
-                            Explainer {
-                                text: AppState.data-folder;
+
+                            if AppState.settings-page == "about": VerticalLayout {
+                                spacing: 14px;
+                                if !root.narrow: PageTitle {
+                                    text: "About Campfire";
+                                }
+                                Explainer {
+                                    text: "Campfire " + AppState.app-version + ". A chat app for friends, on a server one of you runs. No ads, no tracking, no third parties.";
+                                }
+                                Explainer {
+                                    text: AppState.data-folder;
+                                }
                             }
                         }
                     }
@@ -499,273 +631,282 @@ export component ServerSettings inherits Rectangle {
     callback close();
     background: Palette.bg;
     TouchArea { }
-    HorizontalLayout {
-        if !root.narrow: Rectangle {
-            width: 240px;
-            background: Palette.panel;
-            VerticalLayout {
-                padding: 16px;
-                padding-top: 24px;
-                spacing: 2px;
-                alignment: start;
-                HorizontalLayout {
-                    padding-left: 10px;
-                    SectionLabel {
-                        height: 28px;
-                        text: AppState.server-name;
-                        overflow: elide;
-                    }
-                }
-                if AppState.can-manage-server: NavEntry {
-                    text: "Overview";
-                    icon: Icons.server;
-                    selected: AppState.server-page == "overview";
-                    clicked => {
-                        AppState.show-server-page("overview");
-                    }
-                }
-                if AppState.can-invite: NavEntry {
-                    text: "Invites";
-                    icon: Icons.link;
-                    selected: AppState.server-page == "invites";
-                    clicked => {
-                        AppState.show-server-page("invites");
-                    }
-                }
-                NavEntry {
-                    text: "Members";
-                    icon: Icons.users;
-                    selected: AppState.server-page == "members";
-                    clicked => {
-                        AppState.show-server-page("members");
-                    }
-                }
+    init => {
+        keys.focus();
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close();
+                return accept;
             }
+            reject
         }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            HorizontalLayout {
-                height: 56px;
-                padding-left: 16px;
-                padding-right: 12px;
-                spacing: 2px;
-                if root.narrow: HorizontalLayout {
+        HorizontalLayout {
+            if !root.narrow: Rectangle {
+                width: 240px;
+                background: Palette.panel;
+                VerticalLayout {
+                    padding: 16px;
+                    padding-top: 24px;
                     spacing: 2px;
-                    horizontal-stretch: 1;
-                    if AppState.can-manage-server: Segment {
-                        y: 12px;
+                    alignment: start;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        SectionLabel {
+                            height: 28px;
+                            text: AppState.server-name;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    if AppState.can-manage-server: NavEntry {
                         text: "Overview";
+                        icon: Icons.server;
                         selected: AppState.server-page == "overview";
                         clicked => {
                             AppState.show-server-page("overview");
                         }
                     }
-                    if AppState.can-invite: Segment {
-                        y: 12px;
+                    if AppState.can-invite: NavEntry {
                         text: "Invites";
+                        icon: Icons.link;
                         selected: AppState.server-page == "invites";
                         clicked => {
                             AppState.show-server-page("invites");
                         }
                     }
-                    Segment {
-                        y: 12px;
+                    NavEntry {
                         text: "Members";
+                        icon: Icons.users;
                         selected: AppState.server-page == "members";
                         clicked => {
                             AppState.show-server-page("members");
                         }
                     }
                 }
-                if !root.narrow: Rectangle {
-                    horizontal-stretch: 1;
-                }
-                IconButton {
-                    y: 12px;
-                    icon: Icons.close;
-                    tooltip: "Close settings";
-                    clicked => {
-                        root.close();
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    height: 56px;
+                    padding-left: 16px;
+                    padding-right: 12px;
+                    spacing: 2px;
+                    if root.narrow: HorizontalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        if AppState.can-manage-server: Segment {
+                            y: 12px;
+                            text: "Overview";
+                            selected: AppState.server-page == "overview";
+                            clicked => {
+                                AppState.show-server-page("overview");
+                            }
+                        }
+                        if AppState.can-invite: Segment {
+                            y: 12px;
+                            text: "Invites";
+                            selected: AppState.server-page == "invites";
+                            clicked => {
+                                AppState.show-server-page("invites");
+                            }
+                        }
+                        Segment {
+                            y: 12px;
+                            text: "Members";
+                            selected: AppState.server-page == "members";
+                            clicked => {
+                                AppState.show-server-page("members");
+                            }
+                        }
+                    }
+                    if !root.narrow: Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                    IconButton {
+                        y: 12px;
+                        icon: Icons.close;
+                        tooltip: "Close settings";
+                        clicked => {
+                            root.close();
+                        }
                     }
                 }
-            }
-            page2 := ScrollView {
-                vertical-stretch: 1;
-                HorizontalLayout {
-                    alignment: start;
-                    padding-left: root.narrow ? 16px : 40px;
-                    padding-right: 16px;
-                    VerticalLayout {
-                        // Never wider than what's visible, so there's no
-                        // sideways scrolling.
-                        width: min(560px, page2.visible-width - (root.narrow ? 32px : 56px));
-                        spacing: 14px;
-                        padding-bottom: 32px;
+                page2 := ScrollView {
+                    vertical-stretch: 1;
+                    HorizontalLayout {
                         alignment: start;
-
-                        if AppState.server-page == "overview": VerticalLayout {
+                        padding-left: root.narrow ? 16px : 40px;
+                        padding-right: 16px;
+                        VerticalLayout {
+                            // Never wider than what's visible, so there's no
+                            // sideways scrolling.
+                            width: min(560px, page2.visible-width - (root.narrow ? 32px : 56px));
                             spacing: 14px;
-                            PageTitle {
-                                text: "Overview";
-                            }
-                            SectionLabel {
-                                text: "SERVER NAME";
-                            }
-                            Field {
-                                text <=> AppState.server-name-edit;
-                            }
-                            SectionLabel {
-                                text: "KEEP MESSAGES FOR";
-                            }
-                            HorizontalLayout {
-                                spacing: 4px;
-                                alignment: start;
-                                for choice in [
-                                    { days: "0", label: "Forever" },
-                                    { days: "30", label: "30 days" },
-                                    { days: "90", label: "90 days" },
-                                    { days: "365", label: "1 year" },
-                                ]: Segment {
-                                    text: choice.label;
-                                    selected: AppState.message-retention == choice.days;
-                                    clicked => {
-                                        AppState.message-retention = choice.days;
+                            padding-bottom: 32px;
+                            alignment: start;
+
+                            if AppState.server-page == "overview": VerticalLayout {
+                                spacing: 14px;
+                                PageTitle {
+                                    text: "Overview";
+                                }
+                                SectionLabel {
+                                    text: "SERVER NAME";
+                                }
+                                Field {
+                                    label: "Server name";
+                                    text <=> AppState.server-name-edit;
+                                }
+                                SectionLabel {
+                                    text: "KEEP MESSAGES";
+                                }
+                                FlexboxLayout {
+                                    spacing: 4px;
+                                    for choice in [
+                                        { days: "0", label: "Forever" },
+                                        { days: "30", label: "30 days" },
+                                        { days: "90", label: "90 days" },
+                                        { days: "365", label: "1 year" },
+                                    ]: Segment {
+                                        text: choice.label;
+                                        selected: AppState.message-retention == choice.days;
+                                        clicked => {
+                                            AppState.message-retention = choice.days;
+                                        }
                                     }
                                 }
-                            }
-                            SectionLabel {
-                                text: "KEEP IMAGES FOR";
-                            }
-                            HorizontalLayout {
-                                spacing: 4px;
-                                alignment: start;
-                                for choice in [
-                                    { days: "0", label: "Forever" },
-                                    { days: "30", label: "30 days" },
-                                    { days: "90", label: "90 days" },
-                                    { days: "365", label: "1 year" },
-                                ]: Segment {
-                                    text: choice.label;
-                                    selected: AppState.media-retention == choice.days;
-                                    clicked => {
-                                        AppState.media-retention = choice.days;
+                                SectionLabel {
+                                    text: "KEEP IMAGES";
+                                }
+                                FlexboxLayout {
+                                    spacing: 4px;
+                                    for choice in [
+                                        { days: "0", label: "Forever" },
+                                        { days: "30", label: "30 days" },
+                                        { days: "90", label: "90 days" },
+                                        { days: "365", label: "1 year" },
+                                    ]: Segment {
+                                        text: choice.label;
+                                        selected: AppState.media-retention == choice.days;
+                                        clicked => {
+                                            AppState.media-retention = choice.days;
+                                        }
                                     }
                                 }
-                            }
-                            Explainer {
-                                text: "Older messages and images are deleted for good, from everyone. GIFs saved to the library are kept.";
-                            }
-                            SectionLabel {
-                                text: "IMAGE STORAGE";
-                            }
-                            Rectangle {
-                                height: 8px;
-                                border-radius: 4px;
-                                background: Palette.raised;
+                                Explainer {
+                                    text: "Older messages and images are deleted for good, for everyone. GIFs saved to the server's library are kept.";
+                                }
+                                SectionLabel {
+                                    text: "IMAGE STORAGE";
+                                }
                                 Rectangle {
-                                    x: 0;
-                                    width: parent.width * max(0.01, min(1, AppState.storage-fraction));
+                                    height: 8px;
                                     border-radius: 4px;
-                                    background: AppState.storage-fraction > 0.9 ? Palette.danger : Palette.accent;
+                                    background: Palette.raised;
+                                    accessible-role: progress-indicator;
+                                    accessible-label: "Image storage used";
+                                    accessible-value: AppState.storage-used;
+                                    Rectangle {
+                                        x: 0;
+                                        width: parent.width * max(0.01, min(1, AppState.storage-fraction));
+                                        border-radius: 4px;
+                                        background: AppState.storage-fraction > 0.9 ? Palette.danger : Palette.accent;
+                                    }
                                 }
-                            }
-                            Text {
-                                text: AppState.storage-used;
-                                color: Palette.muted;
-                                font-size: Type.small;
-                            }
-                            if AppState.settings-error != "": Text {
-                                text: AppState.settings-error;
-                                color: Palette.danger;
-                                wrap: word-wrap;
-                            }
-                            HorizontalLayout {
-                                alignment: start;
-                                ActionButton {
-                                    text: "Save changes";
-                                    kind: "primary";
-                                    clicked => {
-                                        AppState.save-server();
+                                Text {
+                                    text: AppState.storage-used;
+                                    color: Palette.muted;
+                                    font-size: Type.small;
+                                }
+                                if AppState.settings-error != "": Text {
+                                    text: AppState.settings-error;
+                                    color: Palette.danger;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    ActionButton {
+                                        text: AppState.server-busy ? "Saving…" : "Save";
+                                        kind: "primary";
+                                        enabled: !AppState.server-busy;
+                                        clicked => {
+                                            AppState.save-server();
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        if AppState.server-page == "invites": VerticalLayout {
-                            spacing: 14px;
-                            PageTitle {
-                                text: "Invites";
-                            }
-                            Explainer {
-                                text: "Links that still work. The links themselves can't be shown again; revoke any you no longer trust.";
-                            }
-                            HorizontalLayout {
-                                alignment: start;
-                                ActionButton {
-                                    text: "New invite link";
-                                    kind: "primary";
+                            if AppState.server-page == "invites": VerticalLayout {
+                                spacing: 14px;
+                                PageTitle {
+                                    text: "Invites";
+                                }
+                                Explainer {
+                                    text: "Invite links that still work. A link can't be shown again once its dialog is closed; revoke any you no longer trust, and the link stops working.";
+                                }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    ActionButton {
+                                        text: "Create invite link";
+                                        kind: "primary";
+                                        has-icon: true;
+                                        icon: Icons.link;
+                                        clicked => {
+                                            AppState.open-invite();
+                                        }
+                                    }
+                                }
+                                if AppState.invites.length == 0: Text {
+                                    text: "No invite links work right now. Create one to invite friends.";
+                                    color: Palette.muted;
+                                    wrap: word-wrap;
+                                }
+                                for invite in AppState.invites: ListRow {
+                                    title: invite.title;
+                                    detail: invite.detail;
                                     has-icon: true;
                                     icon: Icons.link;
-                                    clicked => {
-                                        AppState.open-invite();
+                                    ActionButton {
+                                        y: (parent.height - self.height) / 2;
+                                        text: "Revoke";
+                                        small: true;
+                                        kind: "danger";
+                                        clicked => {
+                                            AppState.revoke-invite(invite.id);
+                                        }
                                     }
                                 }
                             }
-                            if AppState.invites.length == 0: Text {
-                                text: "No invite links are active.";
-                                color: Palette.faint;
-                            }
-                            for invite in AppState.invites: ListRow {
-                                title: invite.title;
-                                detail: invite.detail;
-                                has-icon: true;
-                                icon: Icons.link;
-                                ActionButton {
-                                    y: (parent.height - self.height) / 2;
-                                    text: "Revoke";
-                                    small: true;
-                                    clicked => {
-                                        AppState.revoke-invite(invite.id);
-                                    }
-                                }
-                            }
-                        }
 
-                        if AppState.server-page == "members": VerticalLayout {
-                            spacing: 14px;
-                            PageTitle {
-                                text: "Members";
-                            }
-                            Explainer {
-                                text: "Click someone to change their role or remove them. Removed members can come back with a new invite; banned members can't until you lift the ban.";
-                            }
-                            for member in AppState.members: ListRow {
-                                title: member.name;
-                                detail: (member.role != "" ? member.role : "Member") + " · joined " + member.joined;
-                                clickable: true;
-                                clicked => {
-                                    AppState.open-profile(member.id);
+                            if AppState.server-page == "members": VerticalLayout {
+                                spacing: 14px;
+                                PageTitle {
+                                    text: "Members";
                                 }
-                                Avatar {
-                                    y: (parent.height - self.height) / 2;
-                                    size: 28px;
-                                    initials: member.initials;
-                                    tone: member.tone;
-                                    presence: member.online ? "online" : "offline";
+                                Explainer {
+                                    text: (AppState.touch-screen ? "Tap" : "Click") + " someone to change their role or remove them. Removed members can come back with a new invite; banned members can't until you lift the ban.";
                                 }
-                            }
-                            if AppState.removed-members.length > 0: SectionLabel {
-                                text: "REMOVED AND BANNED";
-                            }
-                            for member in AppState.removed-members: ListRow {
-                                title: member.name;
-                                detail: member.status == "banned" ? "Banned" : "Removed; can rejoin with an invite";
-                                if member.status == "banned" && AppState.can-moderate: ActionButton {
-                                    y: (parent.height - self.height) / 2;
-                                    text: "Lift ban";
-                                    small: true;
+                                for member in AppState.members: MemberEntry {
+                                    item: member;
                                     clicked => {
-                                        AppState.unban(member.id);
+                                        AppState.open-profile(member.id);
+                                    }
+                                }
+                                if AppState.removed-members.length > 0: SectionLabel {
+                                    text: "REMOVED AND BANNED";
+                                }
+                                for member in AppState.removed-members: ListRow {
+                                    title: member.name;
+                                    detail: member.status == "banned" ? "Banned: can't come back until the ban is lifted" : "Removed: can rejoin with a new invite";
+                                    if member.status == "banned" && AppState.can-moderate: ActionButton {
+                                        y: (parent.height - self.height) / 2;
+                                        text: "Lift ban";
+                                        small: true;
+                                        clicked => {
+                                            AppState.unban(member.id);
+                                        }
                                     }
                                 }
                             }

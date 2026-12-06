@@ -1,4 +1,5 @@
-import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Toggle, Slider } from "theme.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Toggle, Slider, Modal, KeyPress, FocusRing, Sizes } from "theme.slint";
 import { AppState, CallPerson } from "state.slint";
 
 // A small red "LIVE" tag for someone sharing their screen.
@@ -6,13 +7,69 @@ export component LiveTag inherits Rectangle {
     height: 18px;
     width: live.preferred-width + 10px;
     border-radius: 4px;
-    background: Palette.danger;
+    background: Palette.danger-fill;
+    accessible-role: text;
+    accessible-label: "Sharing their screen";
     live := Text {
         text: "LIVE";
-        color: #ffffff;
-        font-size: 10px;
+        color: Palette.on-fill;
+        font-size: Type.tiny;
         font-weight: 800;
         letter-spacing: 0.5px;
+        accessible-role: none;
+    }
+}
+
+// A line under the call controls about the call code: the words to read
+// aloud, or what to do when it couldn't be checked. The info button
+// explains it where there's no hovering.
+export component CallCode inherits VerticalLayout {
+    in property <bool> compact;
+    property <bool> explain;
+    property <string> status: AppState.call-code-status;
+    spacing: 4px;
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: root.compact ? stretch : center;
+        Icon {
+            y: (parent.height - self.height) / 2;
+            source: root.status == "warning" ? Icons.alert : Icons.shield-check;
+            size: root.compact ? 14px : 16px;
+            tint: root.status == "warning" ? Palette.warning : root.status == "ready" ? Palette.online : Palette.faint;
+        }
+        Text {
+            text: root.status == "ready" ? (root.compact ? AppState.call-code : "Call code: " + AppState.call-code)
+                : root.status == "warning" ? "Couldn't check that this call is private"
+                : "Checking that this call is private…";
+            color: root.status == "warning" ? Palette.warning : root.status == "ready" ? Palette.text : Palette.muted;
+            font-size: root.compact ? Type.small : Type.body;
+            font-weight: root.status == "ready" ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: root.compact ? 1 : 0;
+        }
+        if root.compact && root.status == "ready": IconButton {
+            y: (parent.height - self.height) / 2;
+            size: root.compact ? Sizes.small-button : Sizes.button;
+            icon-size: 16px;
+            icon: Icons.info;
+            tooltip: root.explain ? "Hide what this means" : "What does this mean?";
+            active: root.explain;
+            clicked => {
+                root.explain = !root.explain;
+            }
+        }
+    }
+    // Always shown when something went wrong, since it says what to do,
+    // and wherever there's room.
+    if root.explain || root.status == "warning" || (!root.compact && root.status == "ready"): Text {
+        text: root.status == "warning"
+            ? "Someone may be listening in. If you're talking about something private, leave the call and tell whoever runs the server."
+            : "Read these words aloud: if everyone sees the same ones, nobody is listening in.";
+        color: Palette.muted;
+        font-size: Type.small;
+        horizontal-alignment: root.compact ? left : center;
+        wrap: word-wrap;
     }
 }
 
@@ -50,6 +107,8 @@ component CallTile inherits Rectangle {
                 source: root.person.deafened ? Icons.headphones-off : Icons.mic-off;
                 size: 14px;
                 tint: Palette.danger;
+                accessible-role: image;
+                accessible-label: root.person.deafened ? "Call sound off" : "Muted";
             }
         }
         if root.person.sharing && root.person.me: Text {
@@ -96,8 +155,9 @@ export component CallControls inherits HorizontalLayout {
         size: 44px;
         icon-size: 20px;
         icon: AppState.call-muted ? Icons.mic-off : Icons.mic;
-        tooltip: AppState.call-muted ? "Unmute" : "Mute";
+        tooltip: AppState.call-muted ? "Unmute your microphone" : "Mute your microphone";
         active: AppState.call-muted;
+        danger: AppState.call-muted;
         clicked => {
             AppState.toggle-call-mute();
         }
@@ -116,13 +176,15 @@ export component CallControls inherits HorizontalLayout {
         size: 44px;
         icon-size: 20px;
         icon: AppState.call-deafened ? Icons.headphones-off : Icons.headphones;
-        tooltip: AppState.call-deafened ? "Hear again" : "Deafen: hear nobody";
+        tooltip: AppState.call-deafened ? "Turn call sound back on" : "Turn off call sound";
         active: AppState.call-deafened;
+        danger: AppState.call-deafened;
         clicked => {
             AppState.toggle-call-deafen();
         }
     }
     if AppState.channel-in-call: ActionButton {
+        y: (parent.height - self.height) / 2;
         text: "Leave";
         kind: "danger";
         has-icon: true;
@@ -139,7 +201,7 @@ export component CallView inherits Rectangle {
     property <int> columns: root.narrow ? 2 : 3;
     background: Palette.bg;
     VerticalLayout {
-        padding: 24px;
+        padding: root.narrow ? 16px : 24px;
         spacing: 18px;
         if AppState.channel-call.length == 0: VerticalLayout {
             vertical-stretch: 1;
@@ -174,45 +236,29 @@ export component CallView inherits Rectangle {
                 wrap: word-wrap;
             }
         }
-        if AppState.channel-call.length > 0: VerticalLayout {
+        // Everyone in the call; with more people than fit, it scrolls.
+        if AppState.channel-call.length > 0: grid-view := ScrollView {
             vertical-stretch: 1;
-            alignment: center;
-            spacing: 14px;
-            for row in (AppState.channel-call.length + root.columns - 1) / root.columns: HorizontalLayout {
+            content-height: max(self.visible-height, grid.preferred-height);
+            grid := VerticalLayout {
+                width: grid-view.visible-width;
+                height: grid-view.content-height;
+                alignment: center;
                 spacing: 14px;
-                for column in root.columns: Rectangle {
-                    horizontal-stretch: 1;
-                    height: 168px;
-                    if row * root.columns + column < AppState.channel-call.length: CallTile {
-                        width: parent.width;
-                        person: AppState.channel-call[row * root.columns + column];
+                for row in (AppState.channel-call.length + root.columns - 1) / root.columns: HorizontalLayout {
+                    spacing: 14px;
+                    for column in root.columns: Rectangle {
+                        horizontal-stretch: 1;
+                        height: 168px;
+                        if row * root.columns + column < AppState.channel-call.length: CallTile {
+                            width: parent.width;
+                            person: AppState.channel-call[row * root.columns + column];
+                        }
                     }
                 }
             }
         }
-        if AppState.channel-in-call && AppState.call-code-status != "": HorizontalLayout {
-            alignment: center;
-            spacing: 8px;
-            Icon {
-                y: (parent.height - self.height) / 2;
-                source: AppState.call-code-status == "warning" ? Icons.alert : Icons.shield-check;
-                size: 16px;
-                tint: AppState.call-code-status == "warning" ? Palette.warning
-                    : AppState.call-code-status == "ready" ? Palette.online : Palette.faint;
-            }
-            Text {
-                text: AppState.call-code-status == "ready" ? "Call code: " + AppState.call-code
-                    : AppState.call-code-status == "warning" ? "The call code check failed: someone may be listening in"
-                    : "Working out the call code…";
-                color: AppState.call-code-status == "warning" ? Palette.warning : Palette.muted;
-                wrap: word-wrap;
-                Tooltip {
-                    text: AppState.call-code-status == "warning"
-                        ? @markdown("The server passed on something that didn't add up, so there's no call code to compare. Someone may be listening in; leave the call if it's private.")
-                        : @markdown("Everyone in the call should see these same four words. Read them out to check nobody is listening in.");
-                }
-            }
-        }
+        if AppState.channel-in-call && AppState.call-code-status != "": CallCode { }
         if AppState.call-problem != "" && AppState.channel-in-call: Text {
             text: AppState.call-problem;
             color: Palette.warning;
@@ -223,59 +269,84 @@ export component CallView inherits Rectangle {
     }
 }
 
-// A call in a direct conversation, shown above its messages.
+// A call in a direct conversation, shown above its messages. On a phone
+// the controls get a row of their own.
 export component CallStrip inherits Rectangle {
+    in property <bool> narrow;
     height: strip.preferred-height;
     background: Palette.online.with-alpha(0.08);
-    strip := HorizontalLayout {
+    strip := VerticalLayout {
         padding: 10px;
         padding-left: 16px;
         padding-right: 16px;
-        spacing: 10px;
-        Icon {
-            y: (parent.height - self.height) / 2;
-            source: Icons.phone;
-            size: 18px;
-            tint: Palette.online;
-        }
-        for person in AppState.channel-call: Rectangle {
-            y: (parent.height - self.height) / 2;
-            width: 34px;
-            height: 34px;
-            if person.sharing && !person.me && AppState.channel-in-call: TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    AppState.watch-screen(person.slot);
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 10px;
+            Icon {
+                y: (parent.height - self.height) / 2;
+                source: Icons.phone;
+                size: 18px;
+                tint: Palette.online;
+            }
+            // The first few faces; the rest would only crowd the row.
+            for person[index] in AppState.channel-call: Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: index < 5 ? 34px : 0px;
+                height: 34px;
+                visible: index < 5;
+                border-radius: 17px;
+                border-width: person.speaking ? 2px : 0px;
+                border-color: Palette.online;
+                accessible-role: image;
+                accessible-label: person.name + (person.sharing && !person.me && AppState.channel-in-call ? ", sharing their screen: tap to watch" : person.sharing ? ", sharing their screen" : "");
+                Avatar {
+                    x: 2px;
+                    y: 2px;
+                    size: 30px;
+                    initials: person.initials;
+                    tone: person.tone;
+                }
+                if person.sharing && !person.me && AppState.channel-in-call: TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        AppState.watch-screen(person.slot);
+                    }
                 }
             }
-            border-radius: 17px;
-            border-width: person.speaking ? 2px : 0px;
-            border-color: Palette.online;
-            Avatar {
-                x: 2px;
-                y: 2px;
-                size: 30px;
-                initials: person.initials;
-                tone: person.tone;
+            Text {
+                text: AppState.channel-in-call ? "You're in the call" : "A call is going on";
+                color: Palette.text;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                min-width: 0px;
             }
+            if !root.narrow: CallControls { }
         }
-        Text {
-            text: AppState.channel-in-call ? "You're in the call" : "A call is going on";
-            color: Palette.text;
-            font-weight: 600;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-        }
-        CallControls { }
+        if root.narrow: CallControls { }
     }
 }
 
 // Someone's shared screen, filling the window.
 export component ScreenViewer inherits Rectangle {
     in property <bool> narrow;
-    background: #0b0908;
+    background: Palette.stage;
     // Swallow clicks so nothing behind reacts.
     TouchArea { }
+    init => {
+        keys.focus();
+    }
+    // Escape stops watching.
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                AppState.stop-watching();
+                return accept;
+            }
+            reject
+        }
+    }
     VerticalLayout {
         HorizontalLayout {
             height: 52px;
@@ -287,7 +358,7 @@ export component ScreenViewer inherits Rectangle {
             }
             Text {
                 text: AppState.watching-name + "'s screen";
-                color: #ffffff;
+                color: Palette.text;
                 font-weight: 700;
                 vertical-alignment: center;
                 overflow: elide;
@@ -323,8 +394,9 @@ export component ScreenViewer inherits Rectangle {
             IconButton {
                 y: (parent.height - self.height) / 2;
                 icon: AppState.call-muted ? Icons.mic-off : Icons.mic;
-                tooltip: AppState.call-muted ? "Unmute" : "Mute";
+                tooltip: AppState.call-muted ? "Unmute your microphone" : "Mute your microphone";
                 active: AppState.call-muted;
+                danger: AppState.call-muted;
                 clicked => {
                     AppState.toggle-call-mute();
                 }
@@ -355,14 +427,15 @@ export component ScreenViewer inherits Rectangle {
                 spacing: 8px;
                 Text {
                     text: "Connecting to " + AppState.watching-name + "'s screen…";
-                    color: #ffffff;
+                    color: Palette.text;
                     font-size: Type.title;
                     font-weight: 700;
                     horizontal-alignment: center;
+                    wrap: word-wrap;
                 }
                 Text {
                     text: "The picture appears in a moment.";
-                    color: #ffffffa0;
+                    color: Palette.muted;
                     horizontal-alignment: center;
                 }
             }
@@ -378,7 +451,7 @@ export component IncomingCall inherits Rectangle {
     border-width: 1px;
     border-color: Palette.online.with-alpha(0.5);
     drop-shadow-blur: 24px;
-    drop-shadow-color: #00000080;
+    drop-shadow-color: Palette.shadow;
     row := HorizontalLayout {
         padding: 12px;
         padding-left: 14px;
@@ -434,19 +507,28 @@ export component IncomingCall inherits Rectangle {
     }
 }
 
-// One way to share, in the share dialog.
+// One way to share, in the share dialog: a plain name, what it's good
+// for, and the numbers for those who want them.
 component QualityChoice inherits Rectangle {
     in property <string> name;
     in property <string> title;
     in property <string> detail;
+    in property <string> numbers;
+    property <bool> chosen: AppState.share-quality == root.name;
     horizontal-stretch: 1;
     height: choice.preferred-height;
     border-radius: 10px;
-    background: AppState.share-quality == root.name ? Palette.active : touch.has-hover ? Palette.hover : Palette.raised;
+    background: root.chosen ? Palette.active : touch.has-hover ? Palette.hover : Palette.raised;
     border-width: 2px;
-    border-color: AppState.share-quality == root.name ? Palette.accent : transparent;
-    accessible-role: button;
+    border-color: root.chosen ? Palette.accent : transparent;
+    accessible-role: radio-button;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
     accessible-label: root.title;
+    accessible-description: root.detail;
+    accessible-action-default => {
+        AppState.choose-share-quality(root.name);
+    }
     choice := VerticalLayout {
         padding: 10px;
         spacing: 2px;
@@ -454,12 +536,24 @@ component QualityChoice inherits Rectangle {
             text: root.title;
             color: Palette.text;
             font-weight: 700;
+            wrap: word-wrap;
         }
         Text {
             text: root.detail;
             color: Palette.muted;
             font-size: Type.small;
             wrap: word-wrap;
+        }
+        Text {
+            text: root.numbers;
+            color: Palette.faint;
+            font-size: Type.label;
+            wrap: word-wrap;
+        }
+    }
+    keys := KeyPress {
+        pressed => {
+            AppState.choose-share-quality(root.name);
         }
     }
     touch := TouchArea {
@@ -468,164 +562,171 @@ component QualityChoice inherits Rectangle {
             AppState.choose-share-quality(root.name);
         }
     }
+    FocusRing {
+        show: keys.has-focus;
+        radius: 10px;
+    }
 }
 
 // How to share the screen, and which one when there's more than one and
 // the desktop doesn't ask itself.
-export component ScreenPicker inherits Rectangle {
-    callback close();
-    background: #000000b0;
-    TouchArea {
-        clicked => {
-            root.close();
+export component ScreenPicker inherits Modal {
+    title: "Share your screen";
+    card-width: 720px;
+    // Side by side when there's room, one under the other on a phone.
+    property <bool> stacked: root.width < 600px;
+    if !root.stacked: HorizontalLayout {
+        spacing: 10px;
+        QualityChoice {
+            name: "text";
+            title: "Sharp text";
+            detail: "Best for documents and code";
+            numbers: "Up to 10 pictures a second";
+        }
+        QualityChoice {
+            name: "720p";
+            title: "Smooth video";
+            detail: "Best for videos and games";
+            numbers: "720p · about 3 Mbit/s for each viewer";
+        }
+        QualityChoice {
+            name: "1080p";
+            title: "Sharper video";
+            detail: "Needs a fast connection";
+            numbers: "1080p · about 6 Mbit/s for each viewer";
         }
     }
-    Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        width: min(parent.width - 32px, 720px);
-        height: card.preferred-height;
-        border-radius: 16px;
-        background: Palette.panel;
-        border-width: 1px;
-        border-color: Palette.border;
-        // Clicks on the card stay on the card.
-        TouchArea { }
-        card := VerticalLayout {
-            padding: 20px;
-            spacing: 14px;
-            HorizontalLayout {
-                Text {
-                    text: "Share your screen";
-                    color: Palette.text;
-                    font-size: Type.title;
-                    font-weight: 800;
-                    horizontal-stretch: 1;
-                    vertical-alignment: center;
-                }
-                IconButton {
-                    icon: Icons.close;
-                    tooltip: "Cancel";
-                    clicked => {
-                        root.close();
-                    }
-                }
+    if root.stacked: VerticalLayout {
+        spacing: 8px;
+        QualityChoice {
+            name: "text";
+            title: "Sharp text";
+            detail: "Best for documents and code";
+            numbers: "Up to 10 pictures a second";
+        }
+        QualityChoice {
+            name: "720p";
+            title: "Smooth video";
+            detail: "Best for videos and games";
+            numbers: "720p · about 3 Mbit/s for each viewer";
+        }
+        QualityChoice {
+            name: "1080p";
+            title: "Sharper video";
+            detail: "Needs a fast connection";
+            numbers: "1080p · about 6 Mbit/s for each viewer";
+        }
+    }
+    HorizontalLayout {
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: "Share sound";
+                color: Palette.text;
+                font-weight: 600;
             }
-            HorizontalLayout {
-                spacing: 10px;
-                QualityChoice {
-                    name: "text";
-                    title: "Sharp text";
-                    detail: "Crisp documents and code, up to 10 pictures a second";
-                }
-                QualityChoice {
-                    name: "720p";
-                    title: "720p video";
-                    detail: "Smooth at 30 a second; about 3 Mbit/s per viewer";
-                }
-                QualityChoice {
-                    name: "1080p";
-                    title: "1080p video";
-                    detail: "Sharpest video at 30 a second; about 6 Mbit/s per viewer";
-                }
-            }
-            HorizontalLayout {
-                spacing: 10px;
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    Text {
-                        text: "Share sound";
-                        color: Palette.text;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: "Everything your computer plays, apart from this call";
-                        color: Palette.muted;
-                        font-size: Type.small;
-                        wrap: word-wrap;
-                    }
-                }
-                Toggle {
-                    y: (parent.height - self.height) / 2;
-                    checked: AppState.share-sound;
-                    accessible-label: "Share sound";
-                    toggled(on) => {
-                        AppState.set-share-sound(on);
-                    }
-                }
-            }
-            if AppState.screen-choices.length > 0: Text {
-                text: "Pick which screen the others see. Everything on it is shared, so close anything private first.";
+            Text {
+                text: "Everything your computer plays, apart from this call";
                 color: Palette.muted;
+                font-size: Type.small;
                 wrap: word-wrap;
             }
-            if AppState.screen-choices.length > 0: HorizontalLayout {
-                spacing: 12px;
-                for screen in AppState.screen-choices: Rectangle {
-                    horizontal-stretch: 1;
-                    height: tile.preferred-height;
-                    border-radius: 12px;
-                    background: pick.has-hover ? Palette.hover : Palette.raised;
-                    border-width: 2px;
-                    border-color: pick.has-hover ? Palette.accent : transparent;
-                    tile := VerticalLayout {
-                        padding: 10px;
-                        spacing: 8px;
-                        Rectangle {
-                            height: 120px;
-                            border-radius: 8px;
-                            background: #000000;
-                            clip: true;
-                            Image {
-                                width: parent.width;
-                                height: parent.height;
-                                source: screen.preview;
-                                image-fit: contain;
-                            }
-                        }
-                        Text {
-                            text: screen.name;
-                            color: Palette.text;
-                            font-weight: 600;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: screen.detail;
-                            color: Palette.muted;
-                            font-size: Type.small;
-                            overflow: elide;
-                        }
-                    }
-                    pick := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            AppState.share-screen(screen.id);
-                        }
-                    }
-                    accessible-role: button;
-                    accessible-label: "Share " + screen.name;
-                }
+        }
+        Toggle {
+            y: (parent.height - self.height) / 2;
+            checked: AppState.share-sound;
+            accessible-label: "Share sound";
+            toggled(on) => {
+                AppState.set-share-sound(on);
             }
-            if AppState.screen-choices.length == 0: HorizontalLayout {
-                alignment: end;
-                spacing: 10px;
+        }
+    }
+    if AppState.screen-choices.length > 0: Text {
+        text: "Pick which screen the others see. Everything on it is shared, so close anything private first.";
+        color: Palette.muted;
+        wrap: word-wrap;
+    }
+    if AppState.screen-choices.length > 0: FlexboxLayout {
+        spacing: 12px;
+        for screen in AppState.screen-choices: Rectangle {
+            width: 200px;
+            height: tile.preferred-height;
+            border-radius: 12px;
+            background: pick.has-hover ? Palette.hover : Palette.raised;
+            border-width: 2px;
+            border-color: pick.has-hover || pick-keys.has-focus ? Palette.accent : transparent;
+            tile := VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                Rectangle {
+                    height: 120px;
+                    border-radius: 8px;
+                    background: Palette.stage;
+                    clip: true;
+                    Image {
+                        width: parent.width;
+                        height: parent.height;
+                        source: screen.preview;
+                        image-fit: contain;
+                    }
+                }
                 Text {
-                    text: "Everything on the screen is shared, so close anything private first.";
+                    text: screen.name;
+                    color: Palette.text;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Text {
+                    text: screen.detail;
                     color: Palette.muted;
                     font-size: Type.small;
-                    wrap: word-wrap;
-                    horizontal-stretch: 1;
-                    vertical-alignment: center;
+                    overflow: elide;
                 }
-                ActionButton {
-                    text: AppState.screens-loading ? "Looking for screens…" : "Share";
-                    kind: "primary";
-                    enabled: !AppState.screens-loading;
-                    clicked => {
-                        AppState.share-screen(-1);
-                    }
+            }
+            pick-keys := KeyPress {
+                pressed => {
+                    AppState.share-screen(screen.id);
                 }
+            }
+            pick := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    AppState.share-screen(screen.id);
+                }
+            }
+            accessible-role: button;
+            accessible-label: "Share " + screen.name;
+            accessible-action-default => {
+                AppState.share-screen(screen.id);
+            }
+        }
+    }
+    if AppState.screen-choices.length == 0: Text {
+        text: "Everything on the screen is shared, so close anything private first.";
+        color: Palette.muted;
+        font-size: Type.small;
+        wrap: word-wrap;
+    }
+    if AppState.screen-choices.length == 0: HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        ActionButton {
+            text: "Cancel";
+            kind: "ghost";
+            clicked => {
+                root.close();
+            }
+        }
+        ActionButton {
+            text: AppState.screens-loading ? "Looking for screens…" : "Share";
+            kind: "primary";
+            enabled: !AppState.screens-loading;
+            has-icon: true;
+            icon: Icons.screen-share;
+            clicked => {
+                AppState.share-screen(-1);
             }
         }
     }

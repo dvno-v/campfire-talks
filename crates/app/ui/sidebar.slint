@@ -1,7 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
-import { Palette, Type, Icons, Icon, IconButton, Avatar, Badge, Divider, SectionLabel, ActionButton } from "theme.slint";
+import { Palette, Type, Icons, Icon, IconButton, Avatar, Badge, Divider, SectionLabel, ActionButton, KeyPress, FocusRing, Sizes } from "theme.slint";
 import { AppState, ServerItem, ChannelItem, MemberItem, CallPerson } from "state.slint";
-import { LiveTag } from "calls.slint";
+import { LiveTag, CallCode } from "calls.slint";
 
 component RailButton inherits Rectangle {
     in property <ServerItem> item;
@@ -28,16 +28,41 @@ component RailButton inherits Rectangle {
         Text {
             text: root.item.initials;
             color: root.item.active ? Palette.accent-text : Palette.text;
-            font-size: 16px;
+            font-size: Type.large;
             font-weight: 700;
             horizontal-alignment: center;
             vertical-alignment: center;
+        }
+    }
+    // Can't be reached right now: said with a sign, not just by fading.
+    if !root.item.online: Rectangle {
+        x: 46px;
+        y: 2px;
+        width: 22px;
+        height: 22px;
+        border-radius: 11px;
+        background: Palette.rail;
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
+            background: Palette.raised;
+            Icon {
+                source: Icons.wifi-off;
+                size: 12px;
+                tint: Palette.warning;
+            }
         }
     }
     if root.item.mentions > 0: Badge {
         x: 44px;
         y: 34px;
         count: root.item.mentions;
+    }
+    keys := KeyPress {
+        pressed => {
+            root.clicked();
+        }
     }
     touch := TouchArea {
         mouse-cursor: pointer;
@@ -46,10 +71,21 @@ component RailButton inherits Rectangle {
         }
     }
     Tooltip {
-        text: @markdown("\{root.item.name}");
+        text: @markdown("\{root.item.name}\{root.item.online ? "" : " (can't connect right now)"}");
+    }
+    FocusRing {
+        x: 12px;
+        width: 48px;
+        y: 4px;
+        height: 48px;
+        show: keys.has-focus;
+        radius: 16px;
     }
     accessible-role: button;
-    accessible-label: root.item.name;
+    accessible-label: root.item.name + (root.item.online ? "" : ", can't connect right now") + (root.item.mentions > 0 ? ", " + root.item.mentions + " mentions" : root.item.unread ? ", unread messages" : "");
+    accessible-action-default => {
+        root.clicked();
+    }
 }
 
 export component ServerRail inherits Rectangle {
@@ -112,8 +148,20 @@ export component ServerRail inherits Rectangle {
                 Tooltip {
                     text: @markdown("Join another server");
                 }
+                add-keys := KeyPress {
+                    pressed => {
+                        AppState.add-server();
+                    }
+                }
+                FocusRing {
+                    show: add-keys.has-focus;
+                    radius: 16px;
+                }
                 accessible-role: button;
                 accessible-label: "Join another server";
+                accessible-action-default => {
+                    AppState.add-server();
+                }
             }
         }
     }
@@ -122,11 +170,18 @@ export component ServerRail inherits Rectangle {
 component ChannelRow inherits Rectangle {
     in property <ChannelItem> item;
     callback clicked;
-    height: root.item.direct ? 42px : 34px;
+    height: root.item.direct ? max(42px, Sizes.row) : Sizes.row;
     border-radius: 6px;
     background: root.item.active ? Palette.active : touch.has-hover ? Palette.hover : transparent;
     accessible-role: button;
-    accessible-label: (root.item.direct ? "Conversation with " : "Channel ") + root.item.name;
+    accessible-label: (root.item.direct ? "Conversation with " : "Channel ") + root.item.name
+        + (root.item.mentions > 0 ? ", " + root.item.mentions + " mentions" : root.item.unread ? ", unread messages" : "")
+        + (root.item.muted ? ", notifications silenced" : "")
+        + (root.item.people.length > 0 ? ", call going on" : "");
+    accessible-item-selected: root.item.active;
+    accessible-action-default => {
+        root.clicked();
+    }
     HorizontalLayout {
         padding-left: 8px;
         padding-right: 8px;
@@ -170,11 +225,20 @@ component ChannelRow inherits Rectangle {
             count: root.item.mentions;
         }
     }
+    keys := KeyPress {
+        pressed => {
+            root.clicked();
+        }
+    }
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => {
             root.clicked();
         }
+    }
+    FocusRing {
+        show: keys.has-focus;
+        radius: 6px;
     }
 }
 
@@ -202,7 +266,7 @@ component CallPersonRow inherits HorizontalLayout {
     Text {
         text: root.person.name;
         color: root.person.speaking ? Palette.text : Palette.muted;
-        font-size: Type.small + 1px;
+        font-size: Type.caption;
         vertical-alignment: center;
         overflow: elide;
         horizontal-stretch: 1;
@@ -221,7 +285,7 @@ component CallPersonRow inherits HorizontalLayout {
 component VoiceRow inherits VerticalLayout {
     in property <ChannelItem> item;
     Rectangle {
-        height: 34px;
+        height: Sizes.row;
         border-radius: 6px;
         background: root.item.active ? Palette.active : touch.has-hover ? Palette.hover : transparent;
         HorizontalLayout {
@@ -243,14 +307,27 @@ component VoiceRow inherits VerticalLayout {
                 horizontal-stretch: 1;
             }
         }
+        keys := KeyPress {
+            pressed => {
+                AppState.select-channel(root.item.id);
+            }
+        }
         touch := TouchArea {
             mouse-cursor: pointer;
             clicked => {
                 AppState.select-channel(root.item.id);
             }
         }
+        FocusRing {
+            show: keys.has-focus;
+            radius: 6px;
+        }
         accessible-role: button;
-        accessible-label: "Voice channel " + root.item.name;
+        accessible-label: "Voice channel " + root.item.name + (root.item.people.length == 0 ? "" : root.item.people.length == 1 ? ", 1 person talking" : ", " + root.item.people.length + " people talking");
+        accessible-item-selected: root.item.active;
+        accessible-action-default => {
+            AppState.select-channel(root.item.id);
+        }
     }
     for person in root.item.people: CallPersonRow {
         person: person;
@@ -282,9 +359,9 @@ component CallPanel inherits Rectangle {
             IconButton {
                 y: (parent.height - self.height) / 2;
                 icon: AppState.call-muted ? Icons.mic-off : Icons.mic;
-                tooltip: AppState.call-muted ? "Unmute" : "Mute";
-                danger: AppState.call-muted;
+                tooltip: AppState.call-muted ? "Unmute your microphone" : "Mute your microphone";
                 active: AppState.call-muted;
+                danger: AppState.call-muted;
                 clicked => {
                     AppState.toggle-call-mute();
                 }
@@ -292,8 +369,9 @@ component CallPanel inherits Rectangle {
             IconButton {
                 y: (parent.height - self.height) / 2;
                 icon: AppState.call-deafened ? Icons.headphones-off : Icons.headphones;
-                tooltip: AppState.call-deafened ? "Hear again" : "Deafen: hear nobody";
+                tooltip: AppState.call-deafened ? "Turn call sound back on" : "Turn off call sound";
                 active: AppState.call-deafened;
+                danger: AppState.call-deafened;
                 clicked => {
                     AppState.toggle-call-deafen();
                 }
@@ -312,14 +390,19 @@ component CallPanel inherits Rectangle {
             }
             Rectangle {
                 y: (parent.height - self.height) / 2;
-                width: 44px;
-                height: 32px;
+                width: Sizes.button + 12px;
+                height: Sizes.button;
                 border-radius: 8px;
-                background: leave-touch.has-hover ? Palette.danger.brighter(0.1) : Palette.danger;
+                background: leave-touch.pressed ? Palette.danger-fill.darker(0.15) : leave-touch.has-hover ? Palette.danger-fill-hover : Palette.danger-fill;
                 Icon {
                     source: Icons.phone-off;
                     size: 16px;
-                    tint: #ffffff;
+                    tint: Palette.on-fill;
+                }
+                leave-keys := KeyPress {
+                    pressed => {
+                        AppState.leave-call();
+                    }
                 }
                 leave-touch := TouchArea {
                     mouse-cursor: pointer;
@@ -330,37 +413,24 @@ component CallPanel inherits Rectangle {
                 Tooltip {
                     text: @markdown("Leave the call");
                 }
+                FocusRing {
+                    show: leave-keys.has-focus;
+                    border-color: Palette.on-fill;
+                }
                 accessible-role: button;
                 accessible-label: "Leave the call";
-            }
-        }
-        if AppState.in-call && AppState.call-code-status != "": HorizontalLayout {
-            spacing: 6px;
-            Icon {
-                y: (parent.height - self.height) / 2;
-                source: AppState.call-code-status == "warning" ? Icons.alert : Icons.shield-check;
-                size: 13px;
-                tint: AppState.call-code-status == "warning" ? Palette.warning : Palette.faint;
-            }
-            Text {
-                text: AppState.call-code-status == "ready" ? AppState.call-code
-                    : AppState.call-code-status == "warning" ? "Call code failed: someone may be listening in"
-                    : "Working out the call code…";
-                color: AppState.call-code-status == "warning" ? Palette.warning : Palette.faint;
-                font-size: 11px;
-                overflow: elide;
-                horizontal-stretch: 1;
-                Tooltip {
-                    text: AppState.call-code-status == "warning"
-                        ? @markdown("The server passed on something that didn't add up, so there's no call code to compare. Someone may be listening in; leave the call if it's private.")
-                        : @markdown("Call code: everyone in the call should see these same four words. If someone's differ, the call may be overheard.");
+                accessible-action-default => {
+                    AppState.leave-call();
                 }
             }
+        }
+        if AppState.in-call && AppState.call-code-status != "": CallCode {
+            compact: true;
         }
         if AppState.call-problem != "": Text {
             text: AppState.call-problem;
             color: Palette.warning;
-            font-size: 11px;
+            font-size: Type.small;
             wrap: word-wrap;
         }
         if AppState.call-sharing || AppState.share-starting: HorizontalLayout {
@@ -380,11 +450,12 @@ component CallPanel inherits Rectangle {
                 if AppState.call-sharing: Text {
                     text: AppState.share-watchers == 0 ? "Nobody's watching yet" : AppState.share-watchers == 1 ? "1 person watching" : AppState.share-watchers + " people watching";
                     color: Palette.muted;
-                    font-size: 11px;
+                    font-size: Type.small;
                     overflow: elide;
                 }
             }
             if AppState.call-sharing: ActionButton {
+                y: (parent.height - self.height) / 2;
                 text: "Stop";
                 small: true;
                 clicked => {
@@ -438,15 +509,15 @@ export component ChannelSidebar inherits Rectangle {
                 spacing: 2px;
                 alignment: start;
                 HorizontalLayout {
-                    height: 36px;
+                    height: Sizes.small-button + 8px;
                     padding-left: 8px;
                     SectionLabel {
                         text: "CHANNELS";
                         horizontal-stretch: 1;
                     }
                     if AppState.can-manage-channels: IconButton {
-                        y: 4px;
-                        size: 28px;
+                        y: (parent.height - self.height) / 2;
+                        size: Sizes.small-button;
                         icon-size: 16px;
                         icon: Icons.plus;
                         tooltip: "Create a channel";
@@ -474,7 +545,7 @@ export component ChannelSidebar inherits Rectangle {
                     item: voice;
                 }
                 HorizontalLayout {
-                    height: 44px;
+                    height: Sizes.small-button + 16px;
                     padding-left: 8px;
                     padding-top: 8px;
                     SectionLabel {
@@ -482,8 +553,8 @@ export component ChannelSidebar inherits Rectangle {
                         horizontal-stretch: 1;
                     }
                     IconButton {
-                        y: 4px;
-                        size: 28px;
+                        y: (parent.height - self.height) / 2;
+                        size: Sizes.small-button;
                         icon-size: 16px;
                         icon: Icons.compose;
                         tooltip: "Start a conversation";
@@ -496,7 +567,7 @@ export component ChannelSidebar inherits Rectangle {
                     padding-left: 8px;
                     padding-right: 8px;
                     Text {
-                        text: "Message someone privately: press the pen above.";
+                        text: "Message someone privately: " + (AppState.touch-screen ? "tap" : "press") + " the pen above.";
                         color: Palette.faint;
                         font-size: Type.small;
                         wrap: word-wrap;
@@ -557,10 +628,14 @@ export component ChannelSidebar inherits Rectangle {
 
 component MemberRow inherits Rectangle {
     in property <MemberItem> item;
-    height: 44px;
+    height: Sizes.touch ? 48px : 44px;
     border-radius: 6px;
     background: touch.has-hover ? Palette.hover : transparent;
-    opacity: root.item.online ? 1 : 0.55;
+    accessible-role: button;
+    accessible-label: root.item.name + (root.item.role != "" ? ", " + root.item.role : "") + (root.item.online ? ", online" : ", offline");
+    accessible-action-default => {
+        AppState.open-profile(root.item.id);
+    }
     HorizontalLayout {
         padding-left: 8px;
         padding-right: 8px;
@@ -571,26 +646,28 @@ component MemberRow inherits Rectangle {
             initials: root.item.initials;
             tone: root.item.tone;
             presence: root.item.online ? "online" : "offline";
+            opacity: root.item.online ? 1 : 0.6;
         }
         Text {
             text: root.item.name;
-            color: Palette.text;
+            // Offline people are quieter, but still easy to read.
+            color: root.item.online ? Palette.text : Palette.muted;
             font-weight: 500;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
         }
-        if root.item.role == "Owner": Icon {
+        // Each role has its own sign, not just its own colour.
+        if root.item.role != "": Icon {
             y: (parent.height - self.height) / 2;
-            source: Icons.crown;
+            source: root.item.role == "Owner" ? Icons.crown : root.item.role == "Admin" ? Icons.shield-user : Icons.shield;
             size: 15px;
-            tint: Palette.warning;
+            tint: root.item.role == "Owner" ? Palette.warning : root.item.role == "Admin" ? Palette.accent : Palette.link;
         }
-        if root.item.role == "Admin" || root.item.role == "Moderator": Icon {
-            y: (parent.height - self.height) / 2;
-            source: Icons.shield;
-            size: 15px;
-            tint: root.item.role == "Admin" ? Palette.accent : Palette.link;
+    }
+    keys := KeyPress {
+        pressed => {
+            AppState.open-profile(root.item.id);
         }
     }
     touch := TouchArea {
@@ -598,6 +675,10 @@ component MemberRow inherits Rectangle {
         clicked => {
             AppState.open-profile(root.item.id);
         }
+    }
+    FocusRing {
+        show: keys.has-focus;
+        radius: 6px;
     }
     Tooltip {
         text: @markdown("\{root.item.role != "" ? root.item.role : "Member"}");

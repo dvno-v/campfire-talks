@@ -199,8 +199,12 @@ export global AppState {
     in-out property <string> pane: "chat";
     // Dialogs and panels drawn over the chat: "", "invite", "emoji", "gifs",
     // "image", "settings", "server-settings", "new-direct", "profile",
-    // "confirm", "save-gif", "channel", "search", "server-menu".
+    // "confirm", "save-gif", "channel", "search", "server-menu",
+    // "channel-menu", "members", "share-picker".
     in-out property <string> overlay;
+    // Fingers rather than a mouse: no hovering, so actions shown on hover
+    // get a visible button instead.
+    in property <bool> touch-screen;
     in-out property <bool> show-members: true;
     in property <string> notice;
 
@@ -227,6 +231,8 @@ export global AppState {
     // Why the server can't be used right now, in a sentence or two.
     in property <string> connection-problem;
     in property <bool> logged-out;
+    // Logging back in after being logged out.
+    in property <bool> relogin-busy;
     in property <string> me;
     in property <string> me-initials;
     in property <color> me-tone;
@@ -316,6 +322,9 @@ export global AppState {
     in property <string> channel-name;
     in property <string> channel-topic;
     in property <bool> channel-direct;
+    // A direct conversation with more than two people, which can be left.
+    in property <bool> channel-group;
+    // Notifications from the open conversation are silenced.
     in property <bool> channel-muted;
     // Why posting is impossible here, or "".
     in property <string> cannot-post;
@@ -394,7 +403,8 @@ export global AppState {
     in property <string> invite-link;
     in property <image> invite-qr;
     in-out property <int> invite-uses: 10;
-    in-out property <int> invite-days: 7;
+    in-out property <int> invite-hours: 168;
+    in property <bool> invite-busy;
     callback open-invite();
     callback create-invite();
     callback copy-invite();
@@ -419,6 +429,8 @@ export global AppState {
     in-out property <string> confirm-input;
     in property <bool> confirm-needs-password;
     callback confirm();
+    // Closed without confirming: back to where it was asked from.
+    callback cancel-confirm();
 
     // ----- Search -----
     in-out property <string> search-query;
@@ -436,6 +448,7 @@ export global AppState {
     in-out property <string> password-current;
     in-out property <string> password-new;
     in property <string> settings-error;
+    in property <bool> password-busy;
     in property <string> app-version;
     in property <string> data-folder;
     callback open-settings();
@@ -457,6 +470,7 @@ export global AppState {
     in property <float> storage-fraction;
     in property <[InviteItem]> invites;
     in property <[MemberItem]> removed-members;
+    in property <bool> server-busy;
     callback open-server-settings();
     callback show-server-page(string);
     callback save-server();
@@ -469,6 +483,7 @@ export global AppState {
     in-out property <bool> channel-edit-announce;
     in-out property <int> channel-edit-slow;
     in-out property <bool> channel-edit-voice;
+    in property <bool> channel-busy;
     callback open-channel-editor(int);
     callback new-channel();
     callback save-channel();

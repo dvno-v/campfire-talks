@@ -219,6 +219,13 @@ pub fn wire(ui: &AppWindow) {
     state.on_leave_direct(|| with(Controller::ask_leave));
 
     state.on_confirm(|| with(Controller::confirm));
+    state.on_cancel_confirm(|| {
+        with(|c| {
+            c.confirm = None;
+            let back = std::mem::take(&mut c.confirm_from);
+            c.ui().global::<AppState>().set_overlay(back);
+        })
+    });
 
     state.on_search(|query| with(|c| c.search(&query)));
     state.on_open_result(|channel, _| {
@@ -320,6 +327,34 @@ pub fn preview(c: &mut Controller, what: &str) {
             }
         }
         "menu" => c.overlay("server-menu"),
+        "channel-menu" => c.overlay("channel-menu"),
+        // A group conversation with everyone else, with its menu open.
+        "group" => {
+            let others: Vec<i64> = c
+                .current()
+                .and_then(|s| s.snapshot.as_ref())
+                .map(|s| {
+                    s.members
+                        .iter()
+                        .filter(|m| m.id != s.me.id)
+                        .map(|m| m.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            c.open_direct(others);
+            slint::Timer::single_shot(std::time::Duration::from_millis(1200), || {
+                with(|c| c.overlay("channel-menu"))
+            });
+        }
+        // Shortening how long messages are kept asks first.
+        "retention" => {
+            c.open_server_settings(Some("overview"));
+            c.ui()
+                .global::<AppState>()
+                .set_message_retention("30".into());
+            c.save_server();
+        }
+        "logged-out" => c.log_out(),
         // call:NAME joins the call there; watch:NAME also watches whoever
         // shares. Set CAMPFIRE_CALL_NO_DEVICES to leave the microphone alone.
         // Join the call in #hangout and open the screen picker, even with
@@ -538,7 +573,8 @@ impl Controller {
             password: password.to_owned(),
         };
         server.task = runtime.spawn(worker::run(key, server.address.clone(), auth, post));
-        server.logged_out = false;
+        // The bar stays, saying so, until the server answers.
+        server.relogging = true;
         server.status = "Logging in…".into();
     }
 
@@ -707,9 +743,9 @@ impl Controller {
             |c, result| {
                 match result {
                     Ok(()) => c.notice(if mode.is_some() {
-                        "Muted. Unread messages still show, but nothing pops up."
+                        "Notifications silenced. Unread messages still show, but nothing pops up."
                     } else {
-                        "Unmuted."
+                        "Notifications are back on."
                     }),
                     Err(error) => c.notice(describe(&error)),
                 }
@@ -722,9 +758,9 @@ impl Controller {
         let name = self.current().map(|s| s.name()).unwrap_or_default();
         self.ask(
             Confirm::Forget(key),
-            &format!("Remove {name} from this app?"),
+            &format!("Remove {name} from your list?"),
             "You'll be logged out here and the server disappears from your list. Your account and messages stay on the server; any invite link to it brings it back.",
-            "Remove",
+            "Remove from my list",
             false,
         );
     }
@@ -1229,18 +1265,13 @@ impl Controller {
     }
 
     fn remove_gif(&mut self, id: i64) {
-        call!(
-            self,
-            |client| client.remove_gif(id),
-            |c, result, key| match result {
-                Ok(()) => {
-                    if c.current == Some(key) {
-                        c.gifs.retain(|gif| gif.id != id);
-                    }
-                    c.notice("Removed from the library.");
-                }
-                Err(error) => c.notice(describe(&error)),
-            }
+        let Some(key) = self.current else { return };
+        self.ask(
+            Confirm::RemoveGif(key, id),
+            "Remove this GIF from the library?",
+            "It's taken out of the library for everyone here. Messages that already show it keep it.",
+            "Remove GIF",
+            false,
         );
     }
 
@@ -1288,26 +1319,37 @@ impl Controller {
         let address = server.address.clone();
         let ui = self.ui();
         let state = ui.global::<AppState>();
+        if state.get_invite_busy() {
+            return;
+        }
+        if self.client().is_none() {
+            self.notice("Not connected right now.");
+            return;
+        }
         let uses = state.get_invite_uses().clamp(1, 100) as u32;
-        let days = state.get_invite_days().clamp(1, 30) as u64;
+        let hours = state.get_invite_hours().clamp(1, 720) as u64;
+        state.set_invite_busy(true);
         call!(
             self,
-            |client| client.create_invite(&address, uses, Duration::from_secs(days * 86_400)),
-            |c, result, key| match result {
-                Ok(_) if c.current != Some(key) => {}
-                Ok(link) => {
-                    let link = link.to_string();
-                    let ui = c.ui();
-                    let state = ui.global::<AppState>();
-                    if let Some(pixels) = media::qr(&link) {
-                        state.set_invite_qr(Image::from_rgba8_premultiplied(pixels));
+            |client| client.create_invite(&address, uses, Duration::from_secs(hours * 3_600)),
+            |c, result, key| {
+                let ui = c.ui();
+                let state = ui.global::<AppState>();
+                state.set_invite_busy(false);
+                match result {
+                    Ok(_) if c.current != Some(key) => {}
+                    Ok(link) => {
+                        let link = link.to_string();
+                        if let Some(pixels) = media::qr(&link) {
+                            state.set_invite_qr(Image::from_rgba8_premultiplied(pixels));
+                        }
+                        state.set_invite_link(link.into());
+                        if state.get_server_page() == "invites" {
+                            c.load_invites();
+                        }
                     }
-                    state.set_invite_link(link.into());
-                    if state.get_server_page() == "invites" {
-                        c.load_invites();
-                    }
+                    Err(error) => c.notice(describe(&error)),
                 }
-                Err(error) => c.notice(describe(&error)),
             }
         );
     }
@@ -1434,9 +1476,9 @@ impl Controller {
         };
         self.ask(
             Confirm::LeaveDirect(key, channel),
-            "Leave this group?",
-            "You won't see new messages unless someone adds you to a new conversation.",
-            "Leave",
+            "Leave this conversation?",
+            "It disappears from your list and you won't get its new messages. To come back, someone has to start a new conversation with you.",
+            "Leave conversation",
             false,
         );
     }
@@ -1447,6 +1489,14 @@ impl Controller {
         self.confirm = Some(action);
         let ui = self.ui();
         let state = ui.global::<AppState>();
+        // Cancelling goes back to the dialog it was asked from; menus just
+        // close.
+        let from = state.get_overlay();
+        self.confirm_from = if from.ends_with("-menu") || from == "confirm" {
+            SharedString::new()
+        } else {
+            from
+        };
         state.set_confirm_title(title.into());
         state.set_confirm_text(text.into());
         state.set_confirm_label(label.into());
@@ -1463,7 +1513,16 @@ impl Controller {
         let ui = self.ui();
         let state = ui.global::<AppState>();
         let password = state.get_confirm_input().to_string();
-        state.set_overlay("".into());
+        let from = std::mem::take(&mut self.confirm_from);
+        // Back to the settings or library it came from; other dialogs are
+        // done with.
+        state.set_overlay(
+            if matches!(action, Confirm::SaveServer(..) | Confirm::RemoveGif(..)) {
+                from
+            } else {
+                SharedString::new()
+            },
+        );
         let client_of =
             |c: &Controller, key: ServerKey| c.server(key).and_then(|s| s.client.clone());
         match action {
@@ -1526,6 +1585,27 @@ impl Controller {
                             if let Err(error) = result {
                                 c.notice(describe(&error));
                             }
+                        }
+                    });
+                }
+            }
+            Confirm::SaveServer(key, changes) => {
+                if let Some(client) = client_of(self, key) {
+                    self.send_server_changes(client, changes);
+                }
+            }
+            Confirm::RemoveGif(key, id) => {
+                if let Some(client) = client_of(self, key) {
+                    self.spawn(async move {
+                        let result = client.remove_gif(id).await;
+                        move |c: &mut Controller| match result {
+                            Ok(()) => {
+                                if c.current == Some(key) {
+                                    c.gifs.retain(|gif| gif.id != id);
+                                }
+                                c.notice("Removed from the library.");
+                            }
+                            Err(error) => c.notice(describe(&error)),
                         }
                     });
                 }
@@ -1697,18 +1777,28 @@ impl Controller {
     fn change_password(&mut self) {
         let ui = self.ui();
         let state = ui.global::<AppState>();
+        if state.get_password_busy() {
+            return;
+        }
         let current = state.get_password_current().to_string();
         let new = state.get_password_new().to_string();
         if let Err(error) = validate::password(&new) {
             state.set_settings_error(error.0.into());
             return;
         }
+        if self.client().is_none() {
+            self.notice("Not connected right now.");
+            return;
+        }
+        state.set_settings_error(SharedString::new());
+        state.set_password_busy(true);
         call!(
             self,
             |client| client.change_password(&current, &new),
             |c, result| {
                 let ui = c.ui();
                 let state = ui.global::<AppState>();
+                state.set_password_busy(false);
                 match result {
                     Ok(()) => {
                         state.set_password_current(SharedString::new());
@@ -1814,6 +1904,7 @@ impl Controller {
             server.task.abort();
             server.client = None;
             server.logged_out = true;
+            server.relogging = false;
             server.status = "Logged out".into();
             if let Some(saved) = &mut server.saved {
                 saved.token.clear();
@@ -1913,6 +2004,9 @@ impl Controller {
         let messages: u32 = state.get_message_retention().parse().unwrap_or(0);
         let media_days: u32 = state.get_media_retention().parse().unwrap_or(0);
         let settings = snapshot.server.settings;
+        if state.get_server_busy() {
+            return;
+        }
         let changes = ServerChanges {
             name: (name != snapshot.server.name).then_some(name),
             message_retention_days: (messages != settings.message_retention_days)
@@ -1921,17 +2015,69 @@ impl Controller {
                 .then_some(media_days),
             storage_limit_bytes: None,
         };
-        call!(
-            self,
-            |client| client.update_server(changes),
-            |c, result| match result {
-                Ok(_) => c.notice("Saved."),
-                Err(error) => c
-                    .ui()
-                    .global::<AppState>()
-                    .set_settings_error(describe(&error).into()),
+        // Keeping things for less time deletes what's older, for everyone:
+        // say so first.
+        let shorter = |old: u32, new: u32| new != 0 && (old == 0 || new < old);
+        let fewer_messages = shorter(settings.message_retention_days, messages);
+        let fewer_images = shorter(settings.media_retention_days, media_days);
+        if fewer_messages || fewer_images {
+            let Some(key) = self.current else { return };
+            let span = |days: u32| match days {
+                365 => "a year".to_string(),
+                days => format!("{days} days"),
+            };
+            let what = match (fewer_messages, fewer_images) {
+                (true, true) if messages == media_days => {
+                    format!("Messages and images older than {}", span(messages))
+                }
+                (true, true) => format!(
+                    "Messages older than {} and images older than {}",
+                    span(messages),
+                    span(media_days)
+                ),
+                (true, false) => format!("Messages older than {}", span(messages)),
+                _ => format!("Images older than {}", span(media_days)),
+            };
+            self.ask(
+                Confirm::SaveServer(key, changes),
+                if fewer_messages {
+                    "Delete older messages for everyone?"
+                } else {
+                    "Delete older images for everyone?"
+                },
+                &format!(
+                    "{what} will be deleted for good, for everyone on {}, and from then on as they get that old. This can't be undone.",
+                    snapshot.server.name
+                ),
+                "Save and delete",
+                false,
+            );
+            return;
+        }
+        let Some(client) = self.client() else {
+            self.notice("Not connected right now.");
+            return;
+        };
+        self.send_server_changes(client, changes);
+    }
+
+    fn send_server_changes(&mut self, client: Arc<Client>, changes: ServerChanges) {
+        self.ui().global::<AppState>().set_server_busy(true);
+        self.spawn(async move {
+            let result = client.update_server(changes).await;
+            move |c: &mut Controller| {
+                let ui = c.ui();
+                let state = ui.global::<AppState>();
+                state.set_server_busy(false);
+                match result {
+                    Ok(_) => {
+                        state.set_settings_error(SharedString::new());
+                        c.notice("Changes saved.");
+                    }
+                    Err(error) => state.set_settings_error(describe(&error).into()),
+                }
             }
-        );
+        });
     }
 
     fn revoke_invite(&mut self, id: i64) {
@@ -1992,6 +2138,9 @@ impl Controller {
     fn save_channel(&mut self) {
         let ui = self.ui();
         let state = ui.global::<AppState>();
+        if state.get_channel_busy() {
+            return;
+        }
         let name = match validate::channel_name(&state.get_channel_edit_name()) {
             Ok(name) => name,
             Err(error) => {
@@ -2011,6 +2160,12 @@ impl Controller {
         };
         let existing = self.channel_editor;
         let voice = state.get_channel_edit_voice();
+        if self.client().is_none() {
+            self.notice("Not connected right now.");
+            return;
+        }
+        state.set_settings_error(SharedString::new());
+        state.set_channel_busy(true);
         call!(
             self,
             |client| async move {
@@ -2020,25 +2175,28 @@ impl Controller {
                 };
                 client.update_channel(channel, changes).await
             },
-            |c, result, key| match result {
-                Ok(channel) => {
-                    c.overlay("");
-                    if existing.is_none() {
-                        if let Some(server) = c.server_mut(key)
-                            && let Some(snapshot) = &mut server.snapshot
-                            && !snapshot.channels.iter().any(|ch| ch.id == channel.id)
-                        {
-                            snapshot.channels.push(channel.clone());
-                        }
-                        if c.current == Some(key) {
-                            c.select_channel(channel.id);
+            |c, result, key| {
+                c.ui().global::<AppState>().set_channel_busy(false);
+                match result {
+                    Ok(channel) => {
+                        c.overlay("");
+                        if existing.is_none() {
+                            if let Some(server) = c.server_mut(key)
+                                && let Some(snapshot) = &mut server.snapshot
+                                && !snapshot.channels.iter().any(|ch| ch.id == channel.id)
+                            {
+                                snapshot.channels.push(channel.clone());
+                            }
+                            if c.current == Some(key) {
+                                c.select_channel(channel.id);
+                            }
                         }
                     }
+                    Err(error) => c
+                        .ui()
+                        .global::<AppState>()
+                        .set_settings_error(describe(&error).into()),
                 }
-                Err(error) => c
-                    .ui()
-                    .global::<AppState>()
-                    .set_settings_error(describe(&error).into()),
             }
         );
     }

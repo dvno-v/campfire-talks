@@ -1,5 +1,5 @@
 import { ListView } from "std-widgets.slint";
-import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Field, Emoji } from "theme.slint";
+import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Field, Emoji, KeyPress, FocusRing, Sizes } from "theme.slint";
 import { AppState, MessageItem, ReactionItem, ImageItem, SuggestionItem, DraftImage } from "state.slint";
 
 component DayDivider inherits HorizontalLayout {
@@ -44,14 +44,17 @@ component NewDivider inherits HorizontalLayout {
         width: label.preferred-width + 12px;
         height: 18px;
         border-radius: 4px;
-        background: Palette.danger;
+        background: Palette.danger-fill;
+        accessible-role: text;
+        accessible-label: "New messages start here";
         label := Text {
             text: "NEW";
-            color: #ffffff;
-            font-size: 10px;
+            color: Palette.on-fill;
+            font-size: Type.tiny;
             font-weight: 800;
             horizontal-alignment: center;
             vertical-alignment: center;
+            accessible-role: none;
         }
     }
 }
@@ -91,22 +94,28 @@ export component ChannelIntro inherits VerticalLayout {
 component ReactionChip inherits Rectangle {
     in property <ReactionItem> item;
     in property <int> message;
-    height: 28px;
+    height: Sizes.touch ? 36px : 28px;
     width: row.preferred-width + 16px;
     border-radius: 8px;
     background: root.item.mine ? Palette.accent-soft : touch.has-hover ? Palette.active : Palette.raised;
     border-width: 1px;
-    border-color: root.item.mine ? Palette.accent : touch.has-hover ? Palette.border : transparent;
+    border-color: root.item.mine ? Palette.accent : touch.has-hover ? Palette.outline : transparent;
     accessible-role: button;
-    accessible-label: root.item.emoji + " " + root.item.count;
+    accessible-label: root.item.emoji + " " + root.item.count + ": " + root.item.who + (root.item.mine ? ". Press to take yours back." : ". Press to add yours.");
+    accessible-checkable: true;
+    accessible-checked: root.item.mine;
+    accessible-action-default => {
+        AppState.toggle-reaction(root.message, root.item.emoji);
+    }
     row := HorizontalLayout {
         alignment: center;
         spacing: 6px;
         Text {
             text: root.item.emoji;
             font-family: Emoji.family;
-            font-size: 15px;
+            font-size: Type.emoji-small;
             vertical-alignment: center;
+            accessible-role: none;
         }
         Text {
             text: root.item.count;
@@ -114,6 +123,12 @@ component ReactionChip inherits Rectangle {
             font-size: Type.small;
             font-weight: 700;
             vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    keys := KeyPress {
+        pressed => {
+            AppState.toggle-reaction(root.message, root.item.emoji);
         }
     }
     touch := TouchArea {
@@ -124,6 +139,9 @@ component ReactionChip inherits Rectangle {
     }
     Tooltip {
         text: @markdown("\{root.item.who}");
+    }
+    FocusRing {
+        show: keys.has-focus;
     }
 }
 
@@ -168,14 +186,19 @@ component Picture inherits Rectangle {
         width: 34px;
         height: 18px;
         border-radius: 4px;
-        background: #000000a0;
+        background: Palette.over-picture;
         Text {
             text: "GIF";
-            color: #ffffff;
-            font-size: 10px;
+            color: Palette.on-fill;
+            font-size: Type.tiny;
             font-weight: 800;
             horizontal-alignment: center;
             vertical-alignment: center;
+        }
+    }
+    keys := KeyPress {
+        pressed => {
+            AppState.open-image(root.message, root.index);
         }
     }
     TouchArea {
@@ -184,19 +207,27 @@ component Picture inherits Rectangle {
             AppState.open-image(root.message, root.index);
         }
     }
-    accessible-role: image;
-    accessible-label: root.item.name;
+    FocusRing {
+        show: keys.has-focus;
+    }
+    accessible-role: button;
+    accessible-label: (root.item.animated ? "GIF " : "Picture ") + root.item.name + ". Press to open it bigger.";
+    accessible-action-default => {
+        AppState.open-image(root.message, root.index);
+    }
 }
 
 export component MessageRow inherits VerticalLayout {
     in property <MessageItem> item;
-    in property <bool> touch-screen;
+    // No hovering on a touch screen: a ⋯ button on every message opens its
+    // actions instead (a long press does too).
+    property <bool> touch-screen: AppState.touch-screen;
     if root.item.intro: ChannelIntro { }
     if root.item.day != "": DayDivider {
         text: root.item.day;
     }
     if root.item.new-marker: NewDivider { }
-    ContextMenuArea {
+    actions-menu := ContextMenuArea {
         Menu {
             MenuItem {
                 title: "Add reaction";
@@ -223,7 +254,7 @@ export component MessageRow inherits VerticalLayout {
                 }
             }
             for picture[index] in root.item.images: MenuItem {
-                title: picture.animated ? "Save GIF to the library" : "Open image";
+                title: picture.animated ? "Save GIF to the library" : "Open picture";
                 activated => {
                     if picture.animated {
                         AppState.save-gif(picture.media);
@@ -253,7 +284,8 @@ export component MessageRow inherits VerticalLayout {
             }
             HorizontalLayout {
                 padding-left: 16px;
-                padding-right: 16px;
+                // Room for the ⋯ button on a touch screen.
+                padding-right: root.touch-screen ? 8px + Sizes.small-button : 16px;
                 padding-top: root.item.first ? 10px : 2px;
                 padding-bottom: 3px;
                 spacing: 12px;
@@ -265,6 +297,11 @@ export component MessageRow inherits VerticalLayout {
                         size: 40px;
                         initials: root.item.initials;
                         tone: root.item.tone;
+                        accessible-role: button;
+                        accessible-label: "Profile of " + root.item.author;
+                        accessible-action-default => {
+                            AppState.open-profile(root.item.author-id);
+                        }
                         TouchArea {
                             mouse-cursor: pointer;
                             clicked => {
@@ -277,7 +314,7 @@ export component MessageRow inherits VerticalLayout {
                         width: 100%;
                         text: root.item.time;
                         color: Palette.faint;
-                        font-size: 10px;
+                        font-size: Type.tiny;
                         horizontal-alignment: right;
                     }
                 }
@@ -293,11 +330,15 @@ export component MessageRow inherits VerticalLayout {
                             tint: Palette.faint;
                             y: 2px;
                         }
+                        // A long name gives way rather than push the text out.
                         Text {
                             text: root.item.reply-author;
                             color: Palette.muted;
                             font-size: Type.small;
                             font-weight: 700;
+                            overflow: elide;
+                            min-width: 0px;
+                            max-width: self.preferred-width;
                         }
                         Text {
                             text: root.item.reply-text;
@@ -305,6 +346,7 @@ export component MessageRow inherits VerticalLayout {
                             font-size: Type.small;
                             overflow: elide;
                             horizontal-stretch: 1;
+                            min-width: 40px;
                             TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => {
@@ -315,11 +357,13 @@ export component MessageRow inherits VerticalLayout {
                     }
                     if root.item.first: HorizontalLayout {
                         spacing: 8px;
-                        alignment: start;
                         Text {
                             text: root.item.author;
                             color: Palette.text;
                             font-weight: 700;
+                            overflow: elide;
+                            min-width: 0px;
+                            max-width: self.preferred-width;
                             TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => {
@@ -332,6 +376,7 @@ export component MessageRow inherits VerticalLayout {
                             color: Palette.faint;
                             font-size: Type.small;
                             vertical-alignment: center;
+                            horizontal-stretch: 1;
                             Tooltip {
                                 text: @markdown("\{root.item.full-time}");
                             }
@@ -340,7 +385,7 @@ export component MessageRow inherits VerticalLayout {
                     if root.item.has-body && root.item.jumbo: Text {
                         text: root.item.plain;
                         font-family: Emoji.family;
-                        font-size: 40px;
+                        font-size: Type.emoji-jumbo;
                     }
                     if root.item.has-body && !root.item.jumbo: Rectangle {
                         // Long words and links break anywhere rather than
@@ -369,7 +414,7 @@ export component MessageRow inherits VerticalLayout {
                     if root.item.edited: Text {
                         text: "(edited)";
                         color: Palette.faint;
-                        font-size: 11px;
+                        font-size: Type.small;
                     }
                     for picture[index] in root.item.images: HorizontalLayout {
                         alignment: start;
@@ -379,8 +424,8 @@ export component MessageRow inherits VerticalLayout {
                             index: index;
                         }
                     }
-                    if root.item.reactions.length > 0: HorizontalLayout {
-                        alignment: start;
+                    // Wraps onto more lines when there are many.
+                    if root.item.reactions.length > 0: FlexboxLayout {
                         spacing: 6px;
                         padding-top: 2px;
                         for reaction in root.item.reactions: ReactionChip {
@@ -390,8 +435,19 @@ export component MessageRow inherits VerticalLayout {
                     }
                 }
             }
+            // Touch screens: the way to this message's actions.
+            if root.touch-screen && !root.item.pending: more := IconButton {
+                x: parent.width - self.width - 4px;
+                y: root.item.first ? 6px : 0px;
+                size: Sizes.small-button;
+                icon: Icons.more;
+                tooltip: "Message actions";
+                clicked => {
+                    actions-menu.show({ x: self.x, y: self.y + self.height });
+                }
+            }
             // Quick actions on hover (desktop).
-            if hover.has-hover && !root.touch-screen && !root.item.pending: Rectangle {
+            if hover.has-hover && !root.touch-screen && !root.item.pending: bar := Rectangle {
                 x: parent.width - self.width - 16px;
                 y: -6px;
                 width: actions.preferred-width + 8px;
@@ -401,7 +457,7 @@ export component MessageRow inherits VerticalLayout {
                 border-width: 1px;
                 border-color: Palette.border;
                 drop-shadow-blur: 8px;
-                drop-shadow-color: #00000060;
+                drop-shadow-color: Palette.shadow-soft;
                 actions := HorizontalLayout {
                     padding: 2px;
                     x: 4px;
@@ -410,12 +466,18 @@ export component MessageRow inherits VerticalLayout {
                         height: 32px;
                         border-radius: 6px;
                         background: quick-touch.has-hover ? Palette.raised : transparent;
+                        accessible-role: button;
+                        accessible-label: "React with " + quick.name;
+                        accessible-action-default => {
+                            AppState.toggle-reaction(root.item.id, quick.emoji);
+                        }
                         Text {
                             text: quick.emoji;
                             font-family: Emoji.family;
-                            font-size: 16px;
+                            font-size: Type.emoji-small;
                             horizontal-alignment: center;
                             vertical-alignment: center;
+                            accessible-role: none;
                         }
                         quick-touch := TouchArea {
                             mouse-cursor: pointer;
@@ -453,6 +515,13 @@ export component MessageRow inherits VerticalLayout {
                             AppState.delete-message(root.item.id);
                         }
                     }
+                    more-desktop := IconButton {
+                        icon: Icons.more;
+                        tooltip: "More actions";
+                        clicked => {
+                            actions-menu.show({ x: bar.x + actions.x + self.x, y: bar.y + self.y + self.height });
+                        }
+                    }
                 }
             }
         }
@@ -460,7 +529,6 @@ export component MessageRow inherits VerticalLayout {
 }
 
 export component MessageList inherits Rectangle {
-    in property <bool> touch-screen;
     property <bool> stick-to-bottom: true;
     // Set while older messages load, so the view can stay where it was.
     property <bool> prepending;
@@ -486,7 +554,6 @@ export component MessageList inherits Rectangle {
         horizontal-scrollbar-policy: always-off;
         for message in AppState.messages: MessageRow {
             item: message;
-            touch-screen: root.touch-screen;
         }
         changed content-height => {
             if root.prepending && !AppState.loading-older {
@@ -545,11 +612,16 @@ export component MessageList inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: parent.height - self.height - 12px;
         width: jump.preferred-width + 28px;
-        height: 34px;
-        border-radius: 17px;
-        background: Palette.accent;
+        height: Sizes.touch ? 40px : 34px;
+        border-radius: self.height / 2;
+        background: jump-touch.has-hover ? Palette.accent-hover : Palette.accent;
         drop-shadow-blur: 10px;
-        drop-shadow-color: #00000070;
+        drop-shadow-color: Palette.shadow-soft;
+        accessible-role: button;
+        accessible-label: "Jump to the newest messages";
+        accessible-action-default => {
+            root.scroll-to-bottom();
+        }
         jump := HorizontalLayout {
             alignment: center;
             spacing: 6px;
@@ -563,15 +635,26 @@ export component MessageList inherits Rectangle {
                 text: "Jump to newest";
                 color: Palette.accent-text;
                 font-weight: 700;
-                font-size: Type.small + 1px;
+                font-size: Type.caption;
                 vertical-alignment: center;
+                accessible-role: none;
             }
         }
-        TouchArea {
+        jump-keys := KeyPress {
+            pressed => {
+                root.scroll-to-bottom();
+            }
+        }
+        jump-touch := TouchArea {
             mouse-cursor: pointer;
             clicked => {
                 root.scroll-to-bottom();
             }
+        }
+        FocusRing {
+            show: jump-keys.has-focus;
+            radius: self.height / 2;
+            border-color: Palette.accent-text;
         }
     }
 }
@@ -579,9 +662,14 @@ export component MessageList inherits Rectangle {
 component SuggestionRow inherits Rectangle {
     in property <SuggestionItem> item;
     in property <bool> first;
-    height: 36px;
+    height: Sizes.touch ? 44px : 36px;
     border-radius: 6px;
     background: touch.has-hover || root.first ? Palette.active : transparent;
+    accessible-role: button;
+    accessible-label: root.item.label + " " + root.item.detail;
+    accessible-action-default => {
+        AppState.pick-suggestion(root.item.insert);
+    }
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
@@ -589,7 +677,7 @@ component SuggestionRow inherits Rectangle {
         Text {
             text: root.item.label;
             font-family: root.item.emoji ? Emoji.family : "";
-            font-size: root.item.emoji ? 18px : Type.body;
+            font-size: root.item.emoji ? Type.emoji : Type.body;
             color: Palette.text;
             vertical-alignment: center;
         }
@@ -617,6 +705,8 @@ component DraftThumb inherits Rectangle {
     border-radius: 8px;
     clip: true;
     background: Palette.rail;
+    accessible-role: image;
+    accessible-label: root.item.name + (root.item.uploading ? ", uploading" : root.item.failed ? ", couldn't upload" : "");
     Image {
         width: 100%;
         height: 100%;
@@ -627,43 +717,64 @@ component DraftThumb inherits Rectangle {
     if root.item.uploading: Text {
         text: "Uploading…";
         color: Palette.text;
-        font-size: 10px;
+        font-size: Type.tiny;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
     if root.item.failed: Rectangle {
-        background: Palette.danger.with-alpha(0.6);
+        background: Palette.danger-fill.with-alpha(0.7);
         Icon {
             source: Icons.alert;
-            tint: #ffffff;
+            tint: Palette.on-fill;
         }
     }
+    // Take it off the message.
     Rectangle {
         x: parent.width - self.width - 2px;
         y: 2px;
-        width: 22px;
-        height: 22px;
-        border-radius: 11px;
-        background: #000000b0;
+        width: Sizes.touch ? 32px : 24px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: remove-touch.has-hover ? Palette.danger-fill : Palette.over-picture;
+        accessible-role: button;
+        accessible-label: "Remove " + root.item.name;
+        accessible-action-default => {
+            AppState.remove-draft-image(root.index);
+        }
         Icon {
             source: Icons.close;
             size: 14px;
-            tint: #ffffff;
+            tint: Palette.on-fill;
         }
-        TouchArea {
+        remove-keys := KeyPress {
+            pressed => {
+                AppState.remove-draft-image(root.index);
+            }
+        }
+        remove-touch := TouchArea {
             mouse-cursor: pointer;
             clicked => {
                 AppState.remove-draft-image(root.index);
             }
+        }
+        Tooltip {
+            text: @markdown("Remove");
+        }
+        FocusRing {
+            show: remove-keys.has-focus;
+            radius: self.width / 2;
+            border-color: Palette.on-fill;
         }
     }
 }
 
 export component Composer inherits VerticalLayout {
     in property <string> placeholder;
+    in property <bool> touch-screen;
     property <int> watched-reply: AppState.replying-to;
     property <int> watched-edit: AppState.editing;
     property <int> watched-channel: AppState.channel-id;
+    property <string> watched-overlay: AppState.overlay;
     changed watched-reply => {
         input.focus();
     }
@@ -672,6 +783,13 @@ export component Composer inherits VerticalLayout {
     }
     changed watched-channel => {
         input.focus();
+    }
+    // Dialogs take the keyboard; back to writing once they close. Not on
+    // a touch screen, where that would pop up the keyboard unasked.
+    changed watched-overlay => {
+        if AppState.overlay == "" && !root.touch-screen && self.visible {
+            input.focus();
+        }
     }
     padding-left: 16px;
     padding-right: 16px;
@@ -684,7 +802,7 @@ export component Composer inherits VerticalLayout {
         border-width: 1px;
         border-color: Palette.border;
         drop-shadow-blur: 12px;
-        drop-shadow-color: #00000070;
+        drop-shadow-color: Palette.shadow-soft;
         suggestion-list := VerticalLayout {
             padding: 6px;
             for suggestion[index] in AppState.suggestions: SuggestionRow {
@@ -694,12 +812,12 @@ export component Composer inherits VerticalLayout {
         }
     }
     if AppState.replying-to != 0 || AppState.editing != 0: Rectangle {
-        height: 36px;
+        height: Sizes.button + 4px;
         border-radius: 8px;
         background: Palette.panel;
         HorizontalLayout {
             padding-left: 12px;
-            padding-right: 4px;
+            padding-right: 2px;
             spacing: 8px;
             Icon {
                 y: (parent.height - self.height) / 2;
@@ -707,33 +825,37 @@ export component Composer inherits VerticalLayout {
                 size: 16px;
                 tint: Palette.accent;
             }
+            // A long name gives way rather than push the cancel button out.
             Text {
-                text: AppState.editing != 0 ? "Editing your message · Esc to cancel" : "Replying to " + AppState.reply-author;
+                text: AppState.editing != 0 ? (root.touch-screen ? "Editing your message" : "Editing your message · Esc to cancel") : "Replying to " + AppState.reply-author;
                 color: Palette.muted;
                 font-weight: 600;
-                font-size: Type.small + 1px;
+                font-size: Type.caption;
                 vertical-alignment: center;
+                overflow: elide;
+                min-width: 0px;
+                max-width: self.preferred-width;
             }
             Text {
                 text: AppState.editing != 0 ? "" : AppState.reply-text;
                 color: Palette.faint;
-                font-size: Type.small + 1px;
+                font-size: Type.caption;
                 vertical-alignment: center;
                 overflow: elide;
                 horizontal-stretch: 1;
             }
             IconButton {
-                y: 2px;
+                y: (parent.height - self.height) / 2;
                 icon: Icons.close;
-                tooltip: "Cancel";
+                tooltip: AppState.editing != 0 ? "Stop editing" : "Don't reply";
                 clicked => {
                     AppState.cancel-compose();
                 }
             }
         }
     }
-    if AppState.draft-images.length > 0: HorizontalLayout {
-        alignment: start;
+    // Pictures to send; they wrap when there are many.
+    if AppState.draft-images.length > 0: FlexboxLayout {
         spacing: 8px;
         for picture[index] in AppState.draft-images: DraftThumb {
             item: picture;
@@ -741,19 +863,19 @@ export component Composer inherits VerticalLayout {
         }
     }
     Rectangle {
-        height: max(48px, min(input.preferred-height + 26px, 220px));
+        height: max(Sizes.button + 16px, min(input.preferred-height + 26px, 220px));
         border-radius: 12px;
         background: Palette.raised;
-        border-width: 1px;
-        border-color: input.has-focus ? Palette.border.brighter(0.3) : transparent;
+        border-width: input.has-focus ? 2px : 1px;
+        border-color: input.has-focus ? Palette.accent.with-alpha(0.6) : Palette.border;
         HorizontalLayout {
             padding-left: 6px;
             padding-right: 6px;
             spacing: 2px;
             IconButton {
                 y: parent.height - self.height - 8px;
-                icon: Icons.plus;
-                tooltip: "Attach an image";
+                icon: Icons.attach-image;
+                tooltip: "Attach a picture";
                 clicked => {
                     AppState.attach();
                 }
@@ -762,15 +884,16 @@ export component Composer inherits VerticalLayout {
                 horizontal-stretch: 1;
                 if AppState.draft == "": Text {
                     x: 6px;
-                    y: 14px;
+                    y: (parent.height - self.height) / 2;
                     width: parent.width - 12px;
                     text: root.placeholder;
                     color: Palette.faint;
                     overflow: elide;
+                    accessible-role: none;
                 }
                 flick := Flickable {
-                    y: 13px;
-                    height: parent.height - 26px;
+                    y: max(13px, (parent.height - input.preferred-height) / 2);
+                    height: parent.height - 2 * self.y;
                     content-height: max(input.preferred-height, self.height);
                     keys := FocusScope {
                         capture-key-pressed(event) => {
@@ -807,6 +930,8 @@ export component Composer inherits VerticalLayout {
                             selection-background-color: Palette.accent.with-alpha(0.35);
                             selection-foreground-color: Palette.text;
                             enabled: AppState.connection-status == "";
+                            accessible-label: AppState.editing != 0 ? "Edit your message" : "Write a message";
+                            accessible-placeholder-text: root.placeholder;
                             edited => {
                                 AppState.draft-edited(self.text);
                             }
@@ -825,7 +950,7 @@ export component Composer inherits VerticalLayout {
             IconButton {
                 y: parent.height - self.height - 8px;
                 icon: Icons.sticker;
-                tooltip: "GIFs";
+                tooltip: "Send a GIF";
                 clicked => {
                     AppState.open-gifs();
                 }
@@ -833,7 +958,7 @@ export component Composer inherits VerticalLayout {
             IconButton {
                 y: parent.height - self.height - 8px;
                 icon: Icons.smile;
-                tooltip: "Emoji";
+                tooltip: "Add an emoji";
                 active: AppState.overlay == "emoji" && AppState.emoji-target == -1;
                 clicked => {
                     AppState.open-emoji(-1);
@@ -856,7 +981,7 @@ export component Composer inherits VerticalLayout {
         Text {
             text: AppState.typing != "" ? AppState.typing : AppState.slow-mode;
             color: Palette.muted;
-            font-size: 11px;
+            font-size: Type.label;
             font-weight: AppState.typing != "" ? 600 : 400;
             overflow: elide;
         }

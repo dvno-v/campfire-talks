@@ -232,6 +232,7 @@ impl Controller {
         let mut channel_name = String::new();
         let mut channel_topic = String::new();
         let mut channel_direct = false;
+        let mut channel_group = false;
         let mut channel_muted = false;
         let mut cannot_post = String::new();
         let mut slow_mode = String::new();
@@ -318,6 +319,7 @@ impl Controller {
                     if active {
                         channel_name = name.clone();
                         channel_direct = true;
+                        channel_group = channel.members.len() > 2;
                         channel_muted = muted;
                     }
                     let presence = match others.as_slice() {
@@ -441,6 +443,7 @@ impl Controller {
         state.set_channel_name(channel_name.into());
         state.set_channel_topic(channel_topic.into());
         state.set_channel_direct(channel_direct);
+        state.set_channel_group(channel_group);
         state.set_channel_muted(channel_muted);
         state.set_cannot_post(cannot_post.into());
         state.set_slow_mode(slow_mode.into());
@@ -462,6 +465,7 @@ impl Controller {
         state.set_connection_status(server.status.clone().into());
         state.set_connection_problem(server.problem.clone().into());
         state.set_logged_out(server.logged_out);
+        state.set_relogin_busy(server.relogging);
         state.set_has_older(loaded && !complete);
         state.set_loading_older(loaded && loading);
 

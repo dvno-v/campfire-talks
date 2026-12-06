@@ -15,32 +15,78 @@ export global Palette {
     out property <color> hover: #251e19;
     out property <color> raised: #2b231d;
     out property <color> active: #352b23;
+    // Dividers and card edges, decoration only.
     out property <color> border: #3a2f26;
-    // Text.
+    // The edge of a control, like a text field or a switch: at least 3:1
+    // against the surfaces around it, so it can be found.
+    out property <color> outline: #75645a;
+    // Text. Every text colour reads at 4.5:1 or better on every surface
+    // up to `active`.
     out property <color> text: #f3eae0;
     out property <color> muted: #b5a798;
-    out property <color> faint: #7f7368;
+    out property <color> faint: #a09386;
     // Accents.
     out property <color> accent: #f08a3c;
     out property <color> accent-hover: #f59b55;
     out property <color> accent-text: #1c130b;
     out property <color> accent-soft: #f08a3c26;
-    out property <color> danger: #e5675a;
-    out property <color> danger-soft: #e5675a22;
+    // Red text and icons on the dark surfaces.
+    out property <color> danger: #e86f61;
+    out property <color> danger-soft: #e86f6122;
+    // Red behind white text: buttons, badges, tags.
+    out property <color> danger-fill: #c4473b;
+    out property <color> danger-fill-hover: #b8423a;
+    // Text and icons on a coloured fill or on a picture.
+    out property <color> on-fill: #ffffff;
     out property <color> online: #7cc47f;
     out property <color> warning: #e8b04a;
     out property <color> link: #8ab8f0;
     out property <color> mention: #f08a3c1c;
+    // Behind dialogs.
     out property <color> scrim: #000000a8;
+    // Behind a full-window picture or shared screen.
+    out property <color> stage: #0b0908;
+    out property <color> lightbox: #0b0908f0;
+    // A dark chip laid over a picture, under on-fill text.
+    out property <color> over-picture: #000000a8;
+    // The light square behind a QR code, so phones can read it.
+    out property <color> paper: #ffffff;
+    out property <color> shadow: #00000080;
+    out property <color> shadow-soft: #00000066;
 }
 
 export global Type {
     out property <string> family: "Inter";
+    // Tags on pictures and names: LIVE, NEW, GIF.
+    out property <length> tiny: 10px;
+    // Uppercase section labels and counts.
+    out property <length> label: 11px;
     out property <length> small: 12px;
+    out property <length> caption: 13px;
     out property <length> body: 14px;
+    // Names at the top of a pane.
+    out property <length> heading: 15px;
     out property <length> large: 16px;
+    out property <length> dialog: 18px;
     out property <length> title: 20px;
     out property <length> hero: 28px;
+    // Emoji: on reactions, in buttons, in the picker, and alone in a message.
+    out property <length> emoji-small: 16px;
+    out property <length> emoji: 20px;
+    out property <length> emoji-large: 24px;
+    out property <length> emoji-jumbo: 40px;
+}
+
+// Sizes that grow where fingers do the tapping: on touch screens and in
+// phone-sized windows. The app sets `touch`; Campfire Host leaves it off.
+export global Sizes {
+    in-out property <bool> touch;
+    // A button showing only an icon.
+    out property <length> button: Sizes.touch ? 44px : 32px;
+    // A smaller icon button, as beside a section label.
+    out property <length> small-button: Sizes.touch ? 40px : 28px;
+    // A one-line row in a list, like a channel.
+    out property <length> row: Sizes.touch ? 44px : 34px;
 }
 
 // Platform-specific name of the colour emoji font, set by the app at start.
@@ -76,12 +122,16 @@ export global Icons {
     out property <image> headphones-off: @image-url("icons/headphone-off.svg");
     out property <image> hourglass: @image-url("icons/hourglass.svg");
     out property <image> image: @image-url("icons/image.svg");
+    out property <image> attach-image: @image-url("icons/image-plus.svg");
     out property <image> info: @image-url("icons/info.svg");
     out property <image> key: @image-url("icons/key-round.svg");
     out property <image> link: @image-url("icons/link.svg");
+    out property <image> remove-from-list: @image-url("icons/list-x.svg");
+    out property <image> spinner: @image-url("icons/loader-circle.svg");
     out property <image> lock: @image-url("icons/lock.svg");
     out property <image> log-in: @image-url("icons/log-in.svg");
     out property <image> log-out: @image-url("icons/log-out.svg");
+    out property <image> leave: @image-url("icons/door-open.svg");
     out property <image> menu: @image-url("icons/menu.svg");
     out property <image> message: @image-url("icons/message-circle.svg");
     out property <image> messages: @image-url("icons/messages-square.svg");
@@ -107,6 +157,7 @@ export global Icons {
     out property <image> settings: @image-url("icons/settings.svg");
     out property <image> shield: @image-url("icons/shield.svg");
     out property <image> shield-check: @image-url("icons/shield-check.svg");
+    out property <image> shield-user: @image-url("icons/shield-user.svg");
     out property <image> smile: @image-url("icons/smile.svg");
     out property <image> compose: @image-url("icons/square-pen.svg");
     out property <image> sticker: @image-url("icons/sticker.svg");
@@ -136,11 +187,38 @@ export component Icon inherits Image {
     image-rendering: smooth;
 }
 
+// The ring around whatever the keyboard is on. Put it last in a control,
+// so it draws over the rest; it fills the control and draws inside its
+// edge, so nothing around it can cut it off.
+export component FocusRing inherits Rectangle {
+    in property <bool> show;
+    in property <length> radius: 8px;
+    border-radius: root.radius;
+    border-width: root.show ? 2px : 0px;
+    border-color: Palette.accent;
+}
+
+// Lets the keyboard reach a control: Tab moves to it, Enter or Space
+// presses it. Clicking doesn't move the focus, so no ring appears then.
+export component KeyPress inherits FocusScope {
+    callback pressed;
+    focus-on-click: false;
+    key-pressed(event) => {
+        if event.text == Key.Return || event.text == " " {
+            root.pressed();
+            return accept;
+        }
+        reject
+    }
+}
+
 // A square button showing only an icon, with a tooltip for its meaning.
+// `active` marks something switched on; with `danger` as well it shows
+// red, for something switched off that matters, like a muted microphone.
 export component IconButton inherits Rectangle {
     in property <image> icon;
     in property <string> tooltip;
-    in property <length> size: 32px;
+    in property <length> size: Sizes.button;
     in property <length> icon-size: 18px;
     in property <bool> active;
     in property <bool> danger;
@@ -150,20 +228,33 @@ export component IconButton inherits Rectangle {
     height: self.size;
     border-radius: 8px;
     background: !root.enabled ? transparent
+        : root.active && root.danger ? Palette.danger-soft
         : root.active ? Palette.accent-soft
         : touch.pressed ? Palette.active
         : touch.has-hover ? Palette.raised : transparent;
     accessible-role: button;
     accessible-label: root.tooltip;
     accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
     animate background { duration: 100ms; }
     Icon {
         source: root.icon;
         size: root.icon-size;
         tint: !root.enabled ? Palette.faint
+            : root.active && root.danger ? Palette.danger
             : root.active ? Palette.accent
             : root.danger && touch.has-hover ? Palette.danger
             : touch.has-hover ? Palette.text : Palette.muted;
+    }
+    keys := KeyPress {
+        enabled: root.enabled;
+        pressed => {
+            root.clicked();
+        }
     }
     touch := TouchArea {
         enabled: root.enabled;
@@ -174,6 +265,9 @@ export component IconButton inherits Rectangle {
     }
     if root.tooltip != "" && root.enabled: Tooltip {
         text: @markdown("\{root.tooltip}");
+    }
+    FocusRing {
+        show: keys.has-focus;
     }
 }
 
@@ -189,22 +283,27 @@ export component ActionButton inherits Rectangle {
     in property <bool> small;
     callback clicked;
     property <string> style: root.primary ? "primary" : root.kind;
-    height: root.small ? 32px : 40px;
+    height: root.small ? (Sizes.touch ? 40px : 32px) : (Sizes.touch ? 44px : 40px);
     min-width: row.preferred-width + (root.small ? 20px : 32px);
     preferred-width: self.min-width;
     border-radius: 8px;
     background: !root.enabled ? Palette.raised.with-alpha(0.5)
         : root.style == "primary" ? (touch.pressed ? Palette.accent.darker(0.12) : touch.has-hover ? Palette.accent-hover : Palette.accent)
-        : root.style == "danger" ? (touch.pressed ? Palette.danger.darker(0.12) : touch.has-hover ? Palette.danger.brighter(0.08) : Palette.danger)
+        : root.style == "danger" ? (touch.pressed ? Palette.danger-fill.darker(0.15) : touch.has-hover ? Palette.danger-fill-hover : Palette.danger-fill)
         : root.style == "ghost" ? (touch.pressed ? Palette.active : touch.has-hover ? Palette.raised : transparent)
         : (touch.pressed ? Palette.hover : touch.has-hover ? Palette.active : Palette.raised);
     accessible-role: button;
     accessible-label: root.text;
     accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
     animate background { duration: 100ms; }
     property <color> ink: !root.enabled ? Palette.faint
         : root.style == "primary" ? Palette.accent-text
-        : root.style == "danger" ? #ffffff : Palette.text;
+        : root.style == "danger" ? Palette.on-fill : Palette.text;
     row := HorizontalLayout {
         alignment: center;
         spacing: 8px;
@@ -217,9 +316,15 @@ export component ActionButton inherits Rectangle {
         Text {
             text: root.text;
             color: root.ink;
-            font-size: root.small ? Type.small + 1px : Type.body;
+            font-size: root.small ? Type.caption : Type.body;
             font-weight: 600;
             vertical-alignment: center;
+        }
+    }
+    keys := KeyPress {
+        enabled: root.enabled;
+        pressed => {
+            root.clicked();
         }
     }
     touch := TouchArea {
@@ -229,12 +334,17 @@ export component ActionButton inherits Rectangle {
             root.clicked();
         }
     }
+    FocusRing {
+        show: keys.has-focus;
+    }
 }
 
-// A one-line text field.
+// A one-line text field. `label` names it for screen readers when the
+// placeholder alone doesn't.
 export component Field inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder;
+    in property <string> label;
     in property <bool> password;
     in property <bool> enabled: true;
     in property <bool> read-only;
@@ -244,15 +354,15 @@ export component Field inherits Rectangle {
     out property <bool> has-focus: input.has-focus;
     callback accepted();
     callback edited(string);
-    height: 40px;
+    height: Sizes.touch ? 44px : 40px;
     // Long text scrolls inside the field instead of widening it.
     min-width: 80px;
     preferred-width: 240px;
     horizontal-stretch: 1;
     border-radius: 8px;
     background: root.enabled ? Palette.rail : Palette.rail.with-alpha(0.5);
-    border-width: 1px;
-    border-color: root.invalid ? Palette.danger : input.has-focus ? Palette.accent : Palette.border;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: root.invalid ? Palette.danger : input.has-focus ? Palette.accent : Palette.outline;
     animate border-color { duration: 120ms; }
     public function focus-input() {
         input.focus();
@@ -288,6 +398,7 @@ export component Field inherits Rectangle {
                 color: Palette.faint;
                 vertical-alignment: center;
                 overflow: elide;
+                accessible-role: none;
             }
             input := TextInput {
                 width: 100%;
@@ -300,6 +411,8 @@ export component Field inherits Rectangle {
                 input-type: root.password ? InputType.password : InputType.text;
                 selection-background-color: Palette.accent.with-alpha(0.35);
                 selection-foreground-color: Palette.text;
+                accessible-label: root.label != "" ? root.label : root.placeholder;
+                accessible-placeholder-text: root.placeholder;
                 accepted => {
                     root.accepted();
                 }
@@ -325,7 +438,7 @@ export component Avatar inherits Rectangle {
         background: root.tone;
         Text {
             text: root.initials;
-            color: #ffffffee;
+            color: Palette.on-fill;
             font-size: root.size * 0.38;
             font-weight: 700;
             horizontal-alignment: center;
@@ -350,52 +463,79 @@ export component Avatar inherits Rectangle {
     }
 }
 
-// A pill with a number: accent for mentions, muted otherwise.
+// A pill with a number: red for mentions, quiet otherwise.
 export component Badge inherits Rectangle {
     in property <int> count;
     in property <bool> strong: true;
     height: 18px;
     width: max(18px, label.preferred-width + 10px);
     border-radius: 9px;
-    background: root.strong ? Palette.danger : Palette.active;
+    background: root.strong ? Palette.danger-fill : Palette.active;
+    accessible-role: text;
+    accessible-label: root.count == 1 ? "1 mention" : root.count + " mentions";
     label := Text {
         text: root.count > 99 ? "99+" : root.count;
-        color: #ffffff;
-        font-size: 11px;
+        color: root.strong ? Palette.on-fill : Palette.text;
+        font-size: Type.label;
         font-weight: 700;
         horizontal-alignment: center;
         vertical-alignment: center;
+        accessible-role: none;
     }
 }
 
+// An on/off switch. Give it an accessible-label saying what it switches.
 export component Toggle inherits Rectangle {
     in-out property <bool> checked;
     in property <bool> enabled: true;
     callback toggled(bool);
-    width: 40px;
-    height: 22px;
-    border-radius: 11px;
+    property <length> knob: Sizes.touch ? 22px : 16px;
+    width: Sizes.touch ? 48px : 40px;
+    height: root.knob + 6px;
+    border-radius: self.height / 2;
     background: root.checked ? Palette.accent : Palette.active;
+    border-width: root.checked ? 0px : 1px;
+    border-color: Palette.outline;
     opacity: root.enabled ? 1 : 0.5;
-    accessible-role: checkbox;
+    accessible-role: switch;
+    accessible-checkable: true;
     accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.flip();
+    }
+    function flip() {
+        if root.enabled {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
     animate background { duration: 120ms; }
     Rectangle {
         x: root.checked ? parent.width - self.width - 3px : 3px;
         y: 3px;
-        width: 16px;
-        height: 16px;
-        border-radius: 8px;
-        background: #ffffff;
+        width: root.knob;
+        height: root.knob;
+        border-radius: self.width / 2;
+        background: root.checked ? Palette.on-fill : Palette.muted;
         animate x { duration: 120ms; easing: ease-out; }
+    }
+    keys := KeyPress {
+        enabled: root.enabled;
+        pressed => {
+            root.flip();
+        }
     }
     TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
+            root.flip();
         }
+    }
+    FocusRing {
+        show: keys.has-focus;
+        radius: root.border-radius;
     }
 }
 
@@ -448,7 +588,7 @@ export component Slider inherits Rectangle {
         width: root.knob;
         height: root.knob;
         border-radius: root.knob / 2;
-        background: touch.pressed || touch.has-hover || keys.has-focus ? #ffffff : Palette.text;
+        background: touch.pressed || touch.has-hover || keys.has-focus ? Palette.on-fill : Palette.text;
         border-width: keys.has-focus ? 2px : 0px;
         border-color: Palette.accent;
     }
@@ -495,29 +635,42 @@ export component Slider inherits Rectangle {
 // A small uppercase heading above a group of items.
 export component SectionLabel inherits Text {
     color: Palette.faint;
-    font-size: 11px;
+    font-size: Type.label;
     font-weight: 700;
     letter-spacing: 0.6px;
     vertical-alignment: center;
 }
 
-// One choice in a row of segmented options.
+// One choice in a row of segmented options; only one is selected.
 export component Segment inherits Rectangle {
     in property <string> text;
     in property <bool> selected;
     callback clicked;
-    height: 32px;
+    height: Sizes.touch ? 40px : 32px;
     min-width: label.preferred-width + 24px;
     border-radius: 6px;
     background: root.selected ? Palette.active : touch.has-hover ? Palette.hover : transparent;
-    accessible-role: button;
+    border-width: root.selected ? 1px : 0px;
+    border-color: Palette.outline;
+    accessible-role: radio-button;
     accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-action-default => {
+        root.clicked();
+    }
     label := Text {
         text: root.text;
         color: root.selected ? Palette.text : Palette.muted;
         font-weight: root.selected ? 600 : 500;
         horizontal-alignment: center;
         vertical-alignment: center;
+        accessible-role: none;
+    }
+    keys := KeyPress {
+        pressed => {
+            root.clicked();
+        }
     }
     touch := TouchArea {
         mouse-cursor: pointer;
@@ -525,58 +678,95 @@ export component Segment inherits Rectangle {
             root.clicked();
         }
     }
+    FocusRing {
+        show: keys.has-focus;
+        radius: 6px;
+    }
 }
 
-// The frame of a dialog: a dimmed backdrop and a centred card. Put the
-// content inside as children.
+// The frame of a dialog: a dimmed backdrop and a centred card that
+// scrolls when the window is too short. Put the content inside as
+// children. Escape closes it, like clicking outside.
 export component Modal inherits Rectangle {
     in property <string> title;
     in property <length> card-width: 460px;
+    // A fixed height, for dialogs with a list that fills the rest.
     in property <length> card-height: 0px;
     in property <bool> dismissable: true;
     callback close();
     background: Palette.scrim;
-    TouchArea {
-        clicked => {
-            if root.dismissable {
+    // Takes the keyboard from whatever was behind, so Escape lands here.
+    // A dialog that focuses one of its fields in `init` does so after this.
+    init => {
+        keys.focus();
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape && root.dismissable {
                 root.close();
+                return accept;
+            }
+            reject
+        }
+        TouchArea {
+            clicked => {
+                if root.dismissable {
+                    root.close();
+                }
             }
         }
-    }
-    card := Rectangle {
-        width: min(root.card-width, root.width - 24px);
-        height: root.card-height > 0 ? min(root.card-height, root.height - 24px) : min(content.preferred-height, root.height - 24px);
-        border-radius: 14px;
-        background: Palette.panel;
-        border-width: 1px;
-        border-color: Palette.border;
-        drop-shadow-blur: 24px;
-        drop-shadow-color: #00000080;
-        // Swallow clicks so they don't close the dialog.
-        TouchArea { }
-        content := VerticalLayout {
-            padding: 20px;
-            spacing: 14px;
-            HorizontalLayout {
-                spacing: 8px;
-                Text {
-                    text: root.title;
-                    color: Palette.text;
-                    font-size: Type.title - 2px;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    wrap: word-wrap;
-                }
-                if root.dismissable: IconButton {
-                    icon: Icons.close;
-                    tooltip: "Close";
-                    clicked => {
-                        root.close();
+        card := Rectangle {
+            width: min(root.card-width, root.width - 24px);
+            height: root.card-height > 0 ? min(root.card-height, root.height - 24px) : min(content.preferred-height, root.height - 24px);
+            border-radius: 14px;
+            background: Palette.panel;
+            border-width: 1px;
+            border-color: Palette.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: Palette.shadow;
+            clip: true;
+            // Swallow clicks so they don't close the dialog.
+            TouchArea { }
+            flick := Flickable {
+                property <length> needed: root.card-height > 0 ? content.min-height : content.preferred-height;
+                content-width: self.width;
+                content-height: max(self.height, self.needed);
+                content := VerticalLayout {
+                    width: flick.width;
+                    height: flick.content-height;
+                    padding: 20px;
+                    spacing: 14px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: root.title;
+                            color: Palette.text;
+                            font-size: Type.dialog;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            wrap: word-wrap;
+                        }
+                        if root.dismissable: IconButton {
+                            icon: Icons.close;
+                            tooltip: "Close";
+                            clicked => {
+                                root.close();
+                            }
+                        }
                     }
+                    @children
                 }
             }
-            @children
+            // Where the view is, when there's more than fits.
+            if flick.needed > flick.height + 1px: Rectangle {
+                x: card.width - 8px;
+                width: 4px;
+                height: max(24px, flick.height * flick.height / flick.content-height);
+                y: (flick.height - self.height) * (-flick.content-y / max(1px, flick.content-height - flick.height));
+                border-radius: 2px;
+                background: Palette.outline;
+            }
         }
     }
 }
@@ -627,16 +817,26 @@ export component ListRow inherits Rectangle {
             root.clicked();
         }
     }
+    if root.clickable: keys := KeyPress {
+        pressed => {
+            root.clicked();
+        }
+        FocusRing {
+            show: keys.has-focus;
+        }
+    }
 }
 
-// A turning arrow for work in progress.
+// A turning circle for work in progress.
 export component Spinner inherits Rectangle {
     in property <length> size: 20px;
     width: self.size;
     height: self.size;
     property <angle> turn: 0deg;
+    accessible-role: progress-indicator;
+    accessible-label: "Working";
     Icon {
-        source: Icons.refresh;
+        source: Icons.spinner;
         size: root.size;
         tint: Palette.muted;
         transform-rotation: root.turn;

@@ -1,9 +1,9 @@
-import { Palette, Type, Icons, Icon, IconButton, ActionButton, Field, Divider, Emoji } from "theme.slint";
+import { Palette, Type, Icons, Icon, IconButton, ActionButton, Field, Divider, Emoji, Sizes } from "theme.slint";
 import { AppState } from "state.slint";
 import { JoinScreen } from "join.slint";
 import { ServerRail, ChannelSidebar, MemberPanel } from "sidebar.slint";
 import { MessageList, Composer } from "messages.slint";
-import { EmojiPicker, GifPicker, SaveGifDialog, ImageViewer, InviteDialog, ConfirmDialog, ProfileCard, NewDirectDialog, SearchPanel, ChannelEditor, ServerMenu } from "overlays.slint";
+import { EmojiPicker, GifPicker, SaveGifDialog, ImageViewer, InviteDialog, ConfirmDialog, ProfileCard, NewDirectDialog, SearchPanel, ChannelEditor, ServerMenu, ChannelMenu } from "overlays.slint";
 import { AccountSettings, ServerSettings } from "settings.slint";
 import { CallView, CallStrip, ScreenViewer, IncomingCall, ScreenPicker } from "calls.slint";
 
@@ -12,18 +12,19 @@ export { AppState, Palette, Emoji }
 component Conversation inherits Rectangle {
     in property <bool> narrow;
     in property <bool> wide;
-    in property <bool> touch-screen;
     background: Palette.bg;
+    // Header buttons sit in the middle of the header.
+    property <length> button-y: (52px - Sizes.button) / 2;
     VerticalLayout {
         // Channel header.
         Rectangle {
             height: 52px;
             HorizontalLayout {
-                padding-left: root.narrow ? 6px : 16px;
-                padding-right: 10px;
-                spacing: 8px;
+                padding-left: root.narrow ? 4px : 16px;
+                padding-right: root.narrow ? 4px : 10px;
+                spacing: root.narrow ? 2px : 8px;
                 if root.narrow: IconButton {
-                    y: 10px;
+                    y: root.button-y;
                     icon: Icons.menu;
                     tooltip: "Servers and channels";
                     clicked => {
@@ -40,9 +41,11 @@ component Conversation inherits Rectangle {
                     text: AppState.channel-name;
                     color: Palette.text;
                     font-weight: 700;
-                    font-size: Type.large - 1px;
+                    font-size: Type.heading;
                     vertical-alignment: center;
                     overflow: elide;
+                    horizontal-stretch: root.narrow ? 1 : 0;
+                    accessible-role: none;
                 }
                 if !root.narrow && AppState.channel-topic != "": Rectangle {
                     width: 1px;
@@ -50,10 +53,10 @@ component Conversation inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                     background: Palette.border;
                 }
-                Text {
-                    text: root.narrow ? "" : AppState.channel-topic;
+                if !root.narrow: Text {
+                    text: AppState.channel-topic;
                     color: Palette.muted;
-                    font-size: Type.small + 1px;
+                    font-size: Type.caption;
                     vertical-alignment: center;
                     overflow: elide;
                     horizontal-stretch: 1;
@@ -73,32 +76,34 @@ component Conversation inherits Rectangle {
                     }
                 }
                 if AppState.channel-direct && !AppState.channel-in-call && AppState.channel-call.length == 0: IconButton {
-                    y: 10px;
+                    y: root.button-y;
                     icon: Icons.phone;
                     tooltip: "Start a call";
                     clicked => {
                         AppState.join-call(AppState.channel-id);
                     }
                 }
+                // On phones these two live in the conversation menu.
                 if !AppState.channel-direct && AppState.can-manage-channels && !root.narrow: IconButton {
-                    y: 10px;
+                    y: root.button-y;
                     icon: Icons.settings;
                     tooltip: "Channel settings";
                     clicked => {
                         AppState.open-channel-editor(AppState.channel-id);
                     }
                 }
-                IconButton {
-                    y: 10px;
+                // The bell shows how things are: crossed out while silenced.
+                if !root.narrow: IconButton {
+                    y: root.button-y;
                     icon: AppState.channel-muted ? Icons.bell-off : Icons.bell;
-                    tooltip: AppState.channel-muted ? "Unmute this conversation" : "Mute this conversation";
+                    tooltip: AppState.channel-muted ? "Turn notifications back on" : "Silence notifications";
                     active: AppState.channel-muted;
                     clicked => {
                         AppState.toggle-mute();
                     }
                 }
                 IconButton {
-                    y: 10px;
+                    y: root.button-y;
                     icon: Icons.search;
                     tooltip: "Search messages";
                     active: AppState.overlay == "search";
@@ -107,7 +112,7 @@ component Conversation inherits Rectangle {
                     }
                 }
                 IconButton {
-                    y: 10px;
+                    y: root.button-y;
                     icon: Icons.users;
                     tooltip: "Members";
                     active: root.wide ? AppState.show-members : AppState.overlay == "members";
@@ -119,6 +124,15 @@ component Conversation inherits Rectangle {
                         }
                     }
                 }
+                if root.narrow || AppState.channel-group: IconButton {
+                    y: root.button-y;
+                    icon: Icons.more;
+                    tooltip: "More options";
+                    active: AppState.overlay == "channel-menu";
+                    clicked => {
+                        AppState.overlay = AppState.overlay == "channel-menu" ? "" : "channel-menu";
+                    }
+                }
             }
             Divider {
                 y: parent.height - 1px;
@@ -128,17 +142,20 @@ component Conversation inherits Rectangle {
             vertical-stretch: 1;
             narrow: root.narrow;
         }
-        if AppState.channel-direct && AppState.channel-call.length > 0: CallStrip { }
+        if AppState.channel-direct && AppState.channel-call.length > 0: CallStrip {
+            narrow: root.narrow;
+        }
         if !AppState.channel-voice: MessageList {
             vertical-stretch: 1;
-            touch-screen: root.touch-screen;
         }
-        if AppState.logged-out: Rectangle {
-            height: 64px;
+        // Logged out: the password brings it back. Stacked, so it fits a
+        // phone too.
+        if AppState.logged-out: VerticalLayout {
+            padding: 12px;
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
             HorizontalLayout {
-                padding: 12px;
-                padding-left: 16px;
-                padding-right: 16px;
                 spacing: 8px;
                 Icon {
                     y: (parent.height - self.height) / 2;
@@ -146,21 +163,30 @@ component Conversation inherits Rectangle {
                     tint: Palette.warning;
                 }
                 Text {
-                    text: "You're logged out of this server.";
+                    text: "You're logged out of " + AppState.server-name + ". Type your password to log back in.";
                     color: Palette.muted;
                     vertical-alignment: center;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
                 }
+            }
+            HorizontalLayout {
+                spacing: 8px;
                 relogin := Field {
-                    placeholder: "Password";
+                    placeholder: "Your password";
                     password: true;
+                    enabled: !AppState.relogin-busy;
                     accepted => {
-                        AppState.relogin(self.text);
-                        self.text = "";
+                        if !AppState.relogin-busy && self.text != "" {
+                            AppState.relogin(self.text);
+                            self.text = "";
+                        }
                     }
                 }
                 ActionButton {
-                    text: "Log in";
+                    text: AppState.relogin-busy ? "Logging in…" : "Log in";
                     kind: "primary";
+                    enabled: !AppState.relogin-busy && relogin.text != "";
                     clicked => {
                         AppState.relogin(relogin.text);
                         relogin.text = "";
@@ -211,12 +237,14 @@ component Conversation inherits Rectangle {
                             text: AppState.cannot-post;
                             color: Palette.muted;
                             vertical-alignment: center;
+                            overflow: elide;
                         }
                     }
                 }
             }
         }
         composer := Composer {
+            touch-screen: AppState.touch-screen;
             visible: !AppState.logged-out && AppState.cannot-post == "" && !AppState.channel-voice;
             height: self.visible ? self.preferred-height : 0px;
             placeholder: AppState.channel-name == "" ? "" : AppState.channel-direct ? "Message " + AppState.channel-name : "Message #" + AppState.channel-name;
@@ -226,7 +254,7 @@ component Conversation inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "Campfire";
-    icon: @image-url("icons/flame.svg");
+    icon: @image-url("icons/app-icon.png");
     preferred-width: 1180px;
     preferred-height: 760px;
     min-width: 320px;
@@ -235,9 +263,16 @@ export component AppWindow inherits Window {
     default-font-family: "Inter";
     default-font-size: 14px;
 
-    in property <bool> touch-screen;
     property <bool> narrow: root.width < 720px;
     property <bool> wide: root.width >= 1080px;
+    // Bigger buttons and rows where fingers tap: touch screens and phones.
+    property <bool> roomy: AppState.touch-screen || root.narrow;
+    init => {
+        Sizes.touch = root.roomy;
+    }
+    changed roomy => {
+        Sizes.touch = root.roomy;
+    }
 
     if AppState.screen == "join": JoinScreen { }
 
@@ -253,7 +288,6 @@ export component AppWindow inherits Window {
             horizontal-stretch: 1;
             narrow: root.narrow;
             wide: root.wide;
-            touch-screen: root.touch-screen;
         }
         if !root.narrow && AppState.overlay == "search": SearchPanel {
             width: 340px;
@@ -269,14 +303,26 @@ export component AppWindow inherits Window {
     // Members on narrower screens slide over the conversation.
     if AppState.screen == "chat" && !root.wide && AppState.overlay == "members": Rectangle {
         background: Palette.scrim;
-        TouchArea {
-            clicked => {
-                AppState.overlay = "";
-            }
+        init => {
+            members-keys.focus();
         }
-        MemberPanel {
-            x: parent.width - self.width;
-            width: min(280px, parent.width - 48px);
+        members-keys := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    AppState.overlay = "";
+                    return accept;
+                }
+                reject
+            }
+            TouchArea {
+                clicked => {
+                    AppState.overlay = "";
+                }
+            }
+            MemberPanel {
+                x: parent.width - self.width;
+                width: min(280px, parent.width - 48px);
+            }
         }
     }
 
@@ -287,8 +333,16 @@ export component AppWindow inherits Window {
     }
 
     if AppState.overlay == "server-menu": ServerMenu {
-        card-x: root.narrow ? 80px : 80px;
+        card-x: 80px;
         card-y: 52px;
+        close => {
+            AppState.overlay = "";
+        }
+    }
+    if AppState.overlay == "channel-menu": ChannelMenu {
+        card-x: root.width - 260px;
+        card-y: 52px;
+        narrow: root.narrow;
         close => {
             AppState.overlay = "";
         }
@@ -336,7 +390,7 @@ export component AppWindow inherits Window {
     }
     if AppState.overlay == "confirm": ConfirmDialog {
         close => {
-            AppState.overlay = "";
+            AppState.cancel-confirm();
         }
     }
     if AppState.overlay == "profile": ProfileCard {
@@ -383,7 +437,9 @@ export component AppWindow inherits Window {
         border-width: 1px;
         border-color: Palette.border;
         drop-shadow-blur: 16px;
-        drop-shadow-color: #00000080;
+        drop-shadow-color: Palette.shadow;
+        accessible-role: text;
+        accessible-label: AppState.notice;
         notice-text := Text {
             x: 18px;
             width: parent.width - 36px;

@@ -1,32 +1,46 @@
 import { ListView, ScrollView } from "std-widgets.slint";
-import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Field, Modal, Emoji, SectionLabel, Divider, Toggle, Segment, ListRow } from "theme.slint";
+import { Palette, Type, Icons, Icon, IconButton, Avatar, ActionButton, Field, Modal, Emoji, SectionLabel, Divider, Toggle, Segment, ListRow, KeyPress, FocusRing, Sizes } from "theme.slint";
 import { AppState, EmojiRow, GifItem, SearchItem, ChoiceItem } from "state.slint";
 
-// A floating card that closes when you click outside it.
+// A floating card that closes when you click outside it, or press Escape.
 component Popover inherits Rectangle {
     in property <length> card-x;
     in property <length> card-y;
     in property <length> card-width: 360px;
     in property <length> card-height: 420px;
     callback close();
-    TouchArea {
-        clicked => {
-            root.close();
-        }
+    // Takes the keyboard, so Escape lands here; a popover with a search
+    // field focuses it afterwards.
+    init => {
+        keys.focus();
     }
-    Rectangle {
-        x: max(8px, min(root.card-x, root.width - self.width - 8px));
-        y: max(8px, min(root.card-y, root.height - self.height - 8px));
-        width: min(root.card-width, root.width - 16px);
-        height: min(root.card-height, root.height - 16px);
-        border-radius: 12px;
-        background: Palette.panel;
-        border-width: 1px;
-        border-color: Palette.border;
-        drop-shadow-blur: 20px;
-        drop-shadow-color: #00000090;
-        TouchArea { }
-        @children
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close();
+                return accept;
+            }
+            reject
+        }
+        TouchArea {
+            clicked => {
+                root.close();
+            }
+        }
+        Rectangle {
+            x: max(8px, min(root.card-x, root.width - self.width - 8px));
+            y: max(8px, min(root.card-y, root.height - self.height - 8px));
+            width: min(root.card-width, root.width - 16px);
+            height: min(root.card-height, root.height - 16px);
+            border-radius: 12px;
+            background: Palette.panel;
+            border-width: 1px;
+            border-color: Palette.border;
+            drop-shadow-blur: 20px;
+            drop-shadow-color: Palette.shadow;
+            TouchArea { }
+            @children
+        }
     }
 }
 
@@ -53,16 +67,27 @@ export component EmojiPicker inherits Popover {
             }
             // Skin tone: a hand in the chosen tone; click to cycle.
             Rectangle {
-                width: 40px;
-                height: 40px;
+                width: search.height;
+                height: search.height;
                 border-radius: 8px;
                 background: tone-touch.has-hover ? Palette.raised : transparent;
+                accessible-role: button;
+                accessible-label: "Skin tone: " + (AppState.skin-tone == 0 ? "default" : AppState.skin-tone == 1 ? "light" : AppState.skin-tone == 2 ? "medium-light" : AppState.skin-tone == 3 ? "medium" : AppState.skin-tone == 4 ? "medium-dark" : "dark");
+                accessible-action-default => {
+                    AppState.set-skin-tone(mod(AppState.skin-tone + 1, 6));
+                }
                 Text {
                     text: AppState.skin-tone == 0 ? "✋" : AppState.skin-tone == 1 ? "✋🏻" : AppState.skin-tone == 2 ? "✋🏼" : AppState.skin-tone == 3 ? "✋🏽" : AppState.skin-tone == 4 ? "✋🏾" : "✋🏿";
                     font-family: Emoji.family;
-                    font-size: 20px;
+                    font-size: Type.emoji;
                     horizontal-alignment: center;
                     vertical-alignment: center;
+                    accessible-role: none;
+                }
+                tone-keys := KeyPress {
+                    pressed => {
+                        AppState.set-skin-tone(mod(AppState.skin-tone + 1, 6));
+                    }
                 }
                 tone-touch := TouchArea {
                     mouse-cursor: pointer;
@@ -72,6 +97,9 @@ export component EmojiPicker inherits Popover {
                 }
                 Tooltip {
                     text: @markdown("Skin tone");
+                }
+                FocusRing {
+                    show: tone-keys.has-focus;
                 }
             }
         }
@@ -96,7 +124,7 @@ export component EmojiPicker inherits Popover {
                         Text {
                             text: cell.emoji;
                             font-family: Emoji.family;
-                            font-size: 24px;
+                            font-size: Type.emoji-large;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -132,6 +160,11 @@ component GifTile inherits Rectangle {
     border-radius: 8px;
     clip: true;
     background: Palette.raised;
+    accessible-role: button;
+    accessible-label: "Send GIF: " + root.item.tags;
+    accessible-action-default => {
+        AppState.send-gif(root.item.media);
+    }
     if root.item.ready: Image {
         width: 100%;
         height: 100%;
@@ -142,44 +175,65 @@ component GifTile inherits Rectangle {
         source: Icons.image;
         tint: Palette.faint;
     }
+    keys := KeyPress {
+        pressed => {
+            AppState.send-gif(root.item.media);
+        }
+    }
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => {
             AppState.send-gif(root.item.media);
         }
-    }
-    if touch.has-hover: Rectangle {
-        y: parent.height - self.height;
-        height: 26px;
-        background: #000000a0;
-        HorizontalLayout {
-            padding-left: 8px;
-            padding-right: 4px;
-            Text {
-                text: root.item.tags;
-                color: #ffffff;
-                font-size: 11px;
-                vertical-alignment: center;
-                overflow: elide;
-                horizontal-stretch: 1;
-            }
-            if root.item.removable: Rectangle {
-                width: 22px;
-                Icon {
-                    source: Icons.trash;
-                    size: 14px;
-                    tint: #ffffff;
-                }
-                TouchArea {
-                    clicked => {
-                        AppState.remove-gif(root.item.id);
-                    }
+        // Its tags on hover; on a touch screen, where nothing hovers, always.
+        if touch.has-hover || AppState.touch-screen: Rectangle {
+            y: parent.height - self.height;
+            height: 26px;
+            background: Palette.over-picture;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                Text {
+                    text: root.item.tags;
+                    color: Palette.on-fill;
+                    font-size: Type.label;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
                 }
             }
         }
+        // Taking it out of the library, for those allowed to.
+        if root.item.removable && (touch.has-hover || AppState.touch-screen): Rectangle {
+            x: parent.width - self.width - 4px;
+            y: 4px;
+            width: Sizes.small-button;
+            height: Sizes.small-button;
+            border-radius: 8px;
+            background: remove-touch.has-hover ? Palette.danger-fill : Palette.over-picture;
+            accessible-role: button;
+            accessible-label: "Remove from the library";
+            accessible-action-default => {
+                AppState.remove-gif(root.item.id);
+            }
+            Icon {
+                source: Icons.trash;
+                size: 16px;
+                tint: Palette.on-fill;
+            }
+            remove-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    AppState.remove-gif(root.item.id);
+                }
+            }
+            Tooltip {
+                text: @markdown("Remove from the library");
+            }
+        }
     }
-    Tooltip {
-        text: @markdown("\{root.item.tags}");
+    FocusRing {
+        show: keys.has-focus;
     }
 }
 
@@ -226,7 +280,9 @@ export component GifPicker inherits Popover {
                 wrap: word-wrap;
             }
             Text {
-                text: "GIFs live on your server, not on a GIF website. Press Add to upload one, or right-click a GIF in the chat and save it here.";
+                text: AppState.touch-screen
+                    ? "GIFs live on your server, not on a GIF website. Tap Add to upload one, or tap ⋯ on a message with a GIF and save it here."
+                    : "GIFs live on your server, not on a GIF website. Press Add to upload one, or right-click a GIF in the chat and save it here.";
                 color: Palette.muted;
                 font-size: Type.small;
                 horizontal-alignment: center;
@@ -295,7 +351,7 @@ export component SaveGifDialog inherits Modal {
             }
         }
         ActionButton {
-            text: "Save";
+            text: "Save to library";
             kind: "primary";
             enabled: AppState.gif-tags != "";
             clicked => {
@@ -310,7 +366,19 @@ export component SaveGifDialog inherits Modal {
 
 export component ImageViewer inherits Rectangle {
     callback close();
-    background: #000000e6;
+    background: Palette.lightbox;
+    init => {
+        keys.focus();
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close();
+                return accept;
+            }
+            reject
+        }
+    }
     TouchArea {
         clicked => {
             root.close();
@@ -332,7 +400,7 @@ export component ImageViewer inherits Rectangle {
         spacing: 8px;
         Text {
             text: AppState.viewer-name;
-            color: #ffffff;
+            color: Palette.text;
             font-weight: 600;
             vertical-alignment: center;
             overflow: elide;
@@ -358,6 +426,9 @@ export component ImageViewer inherits Rectangle {
 export component InviteDialog inherits Modal {
     title: "Invite friends to " + AppState.server-name;
     card-width: 480px;
+    pure function lasting(hours: int) -> string {
+        return hours == 1 ? "hour" : hours == 24 ? "day" : (hours / 24) + " days";
+    }
     if AppState.invite-link == "": VerticalLayout {
         spacing: 14px;
         Text {
@@ -368,11 +439,10 @@ export component InviteDialog inherits Modal {
         SectionLabel {
             text: "HOW MANY PEOPLE CAN USE IT";
         }
-        HorizontalLayout {
+        FlexboxLayout {
             spacing: 4px;
-            alignment: start;
-            for choice in [1, 5, 10, 25, 100]: Segment {
-                text: choice == 1 ? "1 person" : choice;
+            for choice in [1, 5, 10, 100]: Segment {
+                text: choice == 1 ? "1 person" : choice + " people";
                 selected: AppState.invite-uses == choice;
                 clicked => {
                     AppState.invite-uses = choice;
@@ -382,22 +452,22 @@ export component InviteDialog inherits Modal {
         SectionLabel {
             text: "IT STOPS WORKING AFTER";
         }
-        HorizontalLayout {
+        FlexboxLayout {
             spacing: 4px;
-            alignment: start;
-            for choice in [1, 7, 30]: Segment {
-                text: choice == 1 ? "1 day" : choice + " days";
-                selected: AppState.invite-days == choice;
+            for choice in [1, 24, 168, 720]: Segment {
+                text: choice == 1 ? "1 hour" : choice == 24 ? "1 day" : (choice / 24) + " days";
+                selected: AppState.invite-hours == choice;
                 clicked => {
-                    AppState.invite-days = choice;
+                    AppState.invite-hours = choice;
                 }
             }
         }
         HorizontalLayout {
             alignment: end;
             ActionButton {
-                text: "Create link";
+                text: AppState.invite-busy ? "Creating…" : "Create invite link";
                 kind: "primary";
+                enabled: !AppState.invite-busy;
                 has-icon: true;
                 icon: Icons.link;
                 clicked => {
@@ -409,7 +479,7 @@ export component InviteDialog inherits Modal {
     if AppState.invite-link != "": VerticalLayout {
         spacing: 14px;
         Text {
-            text: "Send this link to your friends, or let them scan the code with their phone. It works for " + (AppState.invite-uses == 1 ? "one person" : AppState.invite-uses + " people") + " over the next " + (AppState.invite-days == 1 ? "day" : AppState.invite-days + " days") + ".";
+            text: "Send this link to your friends, or let them scan the code with their phone. It works for " + (AppState.invite-uses == 1 ? "one person" : AppState.invite-uses + " people") + " over the next " + root.lasting(AppState.invite-hours) + ".";
             color: Palette.muted;
             wrap: word-wrap;
         }
@@ -419,12 +489,14 @@ export component InviteDialog inherits Modal {
                 width: 200px;
                 height: 200px;
                 border-radius: 12px;
-                background: #ffffff;
+                background: Palette.paper;
                 Image {
                     width: 184px;
                     height: 184px;
                     source: AppState.invite-qr;
                     image-rendering: pixelated;
+                    accessible-role: image;
+                    accessible-label: "QR code of the invite link";
                 }
             }
         }
@@ -432,10 +504,11 @@ export component InviteDialog inherits Modal {
             spacing: 8px;
             link := Field {
                 text: AppState.invite-link;
+                label: "Invite link";
                 read-only: true;
             }
             ActionButton {
-                text: "Copy";
+                text: "Copy link";
                 kind: "primary";
                 has-icon: true;
                 icon: Icons.copy;
@@ -457,6 +530,7 @@ export component ConfirmDialog inherits Modal {
     }
     if AppState.confirm-needs-password: Field {
         placeholder: "Your password";
+        label: "Your password, to confirm";
         password: true;
         text <=> AppState.confirm-input;
         accepted => {
@@ -509,6 +583,7 @@ export component ProfileCard inherits Modal {
                 font-size: Type.title;
                 font-weight: 800;
                 overflow: elide;
+                min-width: 0px;
             }
             Text {
                 text: (AppState.profile.role != "" ? AppState.profile.role : "Member") + (AppState.profile.status == "removed" ? " · removed" : AppState.profile.status == "banned" ? " · banned" : "") + " · joined " + AppState.profile.joined;
@@ -533,9 +608,8 @@ export component ProfileCard inherits Modal {
         SectionLabel {
             text: "ROLE";
         }
-        HorizontalLayout {
+        FlexboxLayout {
             spacing: 4px;
-            alignment: start;
             for role in ["Member", "Moderator", "Admin"]: Segment {
                 text: role;
                 selected: AppState.profile.role == role || (role == "Member" && AppState.profile.role == "");
@@ -555,6 +629,7 @@ export component ProfileCard inherits Modal {
             ActionButton {
                 text: "Remove";
                 small: true;
+                kind: "danger";
                 has-icon: true;
                 icon: Icons.user-minus;
                 clicked => {
@@ -574,7 +649,7 @@ export component ProfileCard inherits Modal {
         }
     }
     if AppState.can-moderate && AppState.profile.status == "banned": ActionButton {
-        text: "Lift the ban";
+        text: "Lift ban";
         clicked => {
             AppState.unban(AppState.profile.id);
         }
@@ -678,18 +753,22 @@ component ResultRow inherits Rectangle {
             spacing: 2px;
             HorizontalLayout {
                 spacing: 6px;
-                alignment: start;
                 Text {
                     text: root.item.author;
                     color: Palette.text;
                     font-weight: 700;
-                    font-size: Type.small + 1px;
+                    font-size: Type.caption;
+                    overflow: elide;
+                    min-width: 0px;
+                    max-width: self.preferred-width;
                 }
                 Text {
                     text: root.item.place + " · " + root.item.time;
                     color: Palette.faint;
                     font-size: Type.small;
+                    vertical-alignment: center;
                     overflow: elide;
+                    horizontal-stretch: 1;
                 }
             }
             Text {
@@ -701,52 +780,84 @@ component ResultRow inherits Rectangle {
             }
         }
     }
+    accessible-role: button;
+    accessible-label: root.item.author + " in " + root.item.place + ": " + root.item.body;
+    accessible-action-default => {
+        AppState.open-result(root.item.channel-id, root.item.id);
+    }
+    keys := KeyPress {
+        pressed => {
+            AppState.open-result(root.item.channel-id, root.item.id);
+        }
+    }
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => {
             AppState.open-result(root.item.channel-id, root.item.id);
         }
     }
+    FocusRing {
+        show: keys.has-focus;
+    }
 }
 
 export component SearchPanel inherits Rectangle {
     callback close();
     background: Palette.panel;
-    VerticalLayout {
-        padding: 12px;
-        spacing: 10px;
-        HorizontalLayout {
-            spacing: 6px;
-            query := Field {
-                placeholder: "Search messages";
-                has-icon: true;
-                icon: Icons.search;
-                text <=> AppState.search-query;
-                accepted => {
-                    AppState.search(self.text);
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close();
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            padding: 12px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 6px;
+                query := Field {
+                    placeholder: "Search messages";
+                    has-icon: true;
+                    icon: Icons.search;
+                    text <=> AppState.search-query;
+                    accepted => {
+                        AppState.search(self.text);
+                    }
+                }
+                ActionButton {
+                    text: "Search";
+                    kind: "primary";
+                    enabled: AppState.search-query != "" && !AppState.searching;
+                    clicked => {
+                        AppState.search(AppState.search-query);
+                    }
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    icon: Icons.close;
+                    tooltip: "Close search";
+                    clicked => {
+                        root.close();
+                    }
                 }
             }
-            IconButton {
-                y: 4px;
-                icon: Icons.close;
-                tooltip: "Close search";
-                clicked => {
-                    root.close();
-                }
+            Text {
+                text: AppState.searching ? "Searching…"
+                    : AppState.search-status != "" ? AppState.search-status
+                    : "Type a word or name, then press " + (AppState.touch-screen ? "Search" : "Enter") + " to look through every channel and conversation you're in.";
+                color: AppState.search-status != "" || AppState.searching ? Palette.muted : Palette.faint;
+                font-size: Type.small;
+                wrap: word-wrap;
             }
-        }
-        Text {
-            text: AppState.searching ? "Searching…" : AppState.search-status;
-            color: Palette.faint;
-            font-size: Type.small;
-            wrap: word-wrap;
-        }
-        ListView {
-            vertical-stretch: 1;
-            for result in AppState.search-results: VerticalLayout {
-                padding-bottom: 6px;
-                ResultRow {
-                    item: result;
+            ListView {
+                vertical-stretch: 1;
+                for result in AppState.search-results: VerticalLayout {
+                    padding-bottom: 6px;
+                    ResultRow {
+                        item: result;
+                    }
                 }
             }
         }
@@ -764,11 +875,14 @@ export component ChannelEditor inherits Modal {
     }
     name := Field {
         placeholder: "game-night";
+        label: "Channel name";
         has-icon: true;
         icon: Icons.hash;
         text <=> AppState.channel-edit-name;
         accepted => {
-            AppState.save-channel();
+            if !AppState.channel-busy {
+                AppState.save-channel();
+            }
         }
     }
     if AppState.channel-editor-new: HorizontalLayout {
@@ -794,6 +908,7 @@ export component ChannelEditor inherits Modal {
     }
     Field {
         placeholder: "What it's for (optional)";
+        label: "Topic";
         text <=> AppState.channel-edit-topic;
     }
     if !AppState.channel-edit-voice: HorizontalLayout {
@@ -814,17 +929,17 @@ export component ChannelEditor inherits Modal {
         }
         Toggle {
             y: 4px;
+            accessible-label: "Announcements only";
             checked <=> AppState.channel-edit-announce;
         }
     }
     if !AppState.channel-edit-voice: SectionLabel {
         text: "SLOW MODE";
     }
-    if !AppState.channel-edit-voice: HorizontalLayout {
+    if !AppState.channel-edit-voice: FlexboxLayout {
         spacing: 4px;
-        alignment: start;
         for seconds in [0, 10, 30, 60, 300, 3600]: Segment {
-            text: seconds == 0 ? "Off" : seconds < 60 ? seconds + "s" : seconds < 3600 ? (seconds / 60) + "m" : "1h";
+            text: seconds == 0 ? "Off" : seconds < 60 ? seconds + " sec" : seconds < 3600 ? (seconds / 60) + " min" : "1 hour";
             selected: AppState.channel-edit-slow == seconds;
             clicked => {
                 AppState.channel-edit-slow = seconds;
@@ -832,7 +947,7 @@ export component ChannelEditor inherits Modal {
         }
     }
     if !AppState.channel-edit-voice: Text {
-        text: "With slow mode on, members wait between messages. Moderators are exempt.";
+        text: "With slow mode on, members wait this long between messages. Moderators don't have to.";
         color: Palette.faint;
         font-size: Type.small;
         wrap: word-wrap;
@@ -846,9 +961,10 @@ export component ChannelEditor inherits Modal {
         spacing: 8px;
         if !AppState.channel-editor-new: ActionButton {
             text: "Delete channel";
-            kind: "ghost";
+            kind: "danger";
             has-icon: true;
             icon: Icons.trash;
+            enabled: !AppState.channel-busy;
             clicked => {
                 AppState.delete-channel();
             }
@@ -857,9 +973,10 @@ export component ChannelEditor inherits Modal {
             horizontal-stretch: 1;
         }
         ActionButton {
-            text: AppState.channel-editor-new ? "Create" : "Save";
+            text: AppState.channel-busy ? (AppState.channel-editor-new ? "Creating…" : "Saving…")
+                : AppState.channel-editor-new ? "Create channel" : "Save";
             kind: "primary";
-            enabled: AppState.channel-edit-name != "";
+            enabled: AppState.channel-edit-name != "" && !AppState.channel-busy;
             clicked => {
                 AppState.save-channel();
             }
@@ -870,30 +987,42 @@ export component ChannelEditor inherits Modal {
     }
 }
 
+// One line in a menu: what it does, and an icon for it.
 component MenuEntry inherits Rectangle {
     in property <string> text;
     in property <image> icon;
     in property <bool> danger;
     callback clicked;
-    height: 38px;
+    height: Sizes.touch ? 44px : 38px;
     border-radius: 6px;
-    background: touch.has-hover ? (root.danger ? Palette.danger-soft : Palette.accent-soft) : transparent;
+    background: touch.has-hover || keys.has-focus ? (root.danger ? Palette.danger-soft : Palette.accent-soft) : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
         spacing: 10px;
+        Icon {
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            size: 16px;
+            tint: root.danger ? Palette.danger : touch.has-hover ? Palette.text : Palette.muted;
+        }
         Text {
             text: root.text;
             color: root.danger ? Palette.danger : touch.has-hover ? Palette.text : Palette.muted;
             font-weight: 500;
             vertical-alignment: center;
             horizontal-stretch: 1;
+            overflow: elide;
         }
-        Icon {
-            y: (parent.height - self.height) / 2;
-            source: root.icon;
-            size: 16px;
-            tint: root.danger ? Palette.danger : Palette.muted;
+    }
+    keys := KeyPress {
+        pressed => {
+            root.clicked();
         }
     }
     touch := TouchArea {
@@ -902,12 +1031,14 @@ component MenuEntry inherits Rectangle {
             root.clicked();
         }
     }
-    accessible-role: button;
-    accessible-label: root.text;
+    FocusRing {
+        show: keys.has-focus;
+        radius: 6px;
+    }
 }
 
 export component ServerMenu inherits Popover {
-    card-width: 232px;
+    card-width: 260px;
     card-height: menu.preferred-height + 12px;
     menu := VerticalLayout {
         padding: 6px;
@@ -932,21 +1063,49 @@ export component ServerMenu inherits Popover {
                 AppState.new-channel();
             }
         }
+        if AppState.can-invite || AppState.can-manage-server || AppState.can-moderate || AppState.can-manage-channels: Divider { }
         MenuEntry {
-            text: AppState.channel-muted ? "Unmute this channel" : "Mute this channel";
-            icon: AppState.channel-muted ? Icons.bell : Icons.bell-off;
+            text: "Remove this server from my list";
+            icon: Icons.remove-from-list;
+            danger: true;
+            clicked => {
+                AppState.forget-server();
+            }
+        }
+    }
+}
+
+// What can be done with the open conversation. On phones it holds what
+// doesn't fit in the header.
+export component ChannelMenu inherits Popover {
+    in property <bool> narrow;
+    card-width: 248px;
+    card-height: menu.preferred-height + 12px;
+    menu := VerticalLayout {
+        padding: 6px;
+        // The icon shows how things are, like the bell in the header.
+        MenuEntry {
+            text: AppState.channel-muted ? "Turn notifications back on" : "Silence notifications";
+            icon: AppState.channel-muted ? Icons.bell-off : Icons.bell;
             clicked => {
                 AppState.toggle-mute();
                 AppState.overlay = "";
             }
         }
-        Divider { }
-        MenuEntry {
-            text: "Remove from this app";
-            icon: Icons.log-out;
+        if !AppState.channel-direct && AppState.can-manage-channels: MenuEntry {
+            text: "Channel settings";
+            icon: Icons.settings;
+            clicked => {
+                AppState.open-channel-editor(AppState.channel-id);
+            }
+        }
+        if AppState.channel-group: Divider { }
+        if AppState.channel-group: MenuEntry {
+            text: "Leave conversation";
+            icon: Icons.leave;
             danger: true;
             clicked => {
-                AppState.forget-server();
+                AppState.leave-direct();
             }
         }
     }

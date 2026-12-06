@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use campfire_client::Client;
 use campfire_client::proto::{
     Attachment, ChannelId, ChannelKind, Event, Gif, MediaId, MediaKind, Message, MessageId,
-    NotifyMode, ServerAddress, Snapshot, UserId, validate,
+    NotifyMode, ServerAddress, ServerChanges, Snapshot, UserId, validate,
 };
 use slint::{
     ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak,
@@ -87,6 +87,8 @@ pub struct Server {
     /// Why the server can't be used right now, when that needs explaining.
     pub problem: String,
     pub logged_out: bool,
+    /// Logging back in with a password typed after being logged out.
+    pub relogging: bool,
     pub typing: HashMap<ChannelId, Vec<(UserId, Instant)>>,
     /// Where the "new" line goes: the last message read when the channel was
     /// opened.
@@ -168,6 +170,9 @@ pub enum Confirm {
     DeleteAccount(ServerKey),
     LeaveDirect(ServerKey, ChannelId),
     Forget(ServerKey),
+    /// Saving server settings that delete older messages or images.
+    SaveServer(ServerKey, ServerChanges),
+    RemoveGif(ServerKey, i64),
 }
 
 pub enum DraftState {
@@ -332,6 +337,9 @@ pub struct Controller {
     pub revealed: HashSet<MessageId>,
     // Dialogs.
     pub confirm: Option<Confirm>,
+    /// The dialog a confirmation was asked from, to go back to when it's
+    /// cancelled.
+    pub confirm_from: SharedString,
     pub choices: Vec<UserId>,
     pub gifs: Vec<Gif>,
     pub gif_search: u64,
@@ -394,6 +402,7 @@ pub fn install(ui: &AppWindow, runtime: Handle, store: Store) {
         animations: Vec::new(),
         revealed: HashSet::new(),
         confirm: None,
+        confirm_from: SharedString::new(),
         choices: Vec::new(),
         gifs: Vec::new(),
         gif_search: 0,
@@ -578,6 +587,7 @@ impl Controller {
             },
             problem: String::new(),
             logged_out,
+            relogging: false,
             typing: HashMap::new(),
             marker: HashMap::new(),
             generation: 0,
@@ -645,6 +655,7 @@ impl Controller {
             }
         }
         server.logged_out = false;
+        server.relogging = false;
         if self.joining == Some(key) {
             self.joining = None;
             self.current = Some(key);
@@ -670,6 +681,7 @@ impl Controller {
         } else {
             if let Some(server) = self.server_mut(key) {
                 server.logged_out = true;
+                server.relogging = false;
                 server.status = "Logged out".into();
                 server.problem.clear();
             }
@@ -681,6 +693,7 @@ impl Controller {
         self.end_call_on(key);
         if let Some(server) = self.server_mut(key) {
             server.logged_out = true;
+            server.relogging = false;
             server.client = None;
             server.status = "Logged out".into();
             server.problem.clear();
@@ -701,6 +714,7 @@ impl Controller {
         server.status.clear();
         server.problem.clear();
         server.logged_out = false;
+        server.relogging = false;
         let renamed = match &mut server.saved {
             Some(saved) if saved.name != snapshot.server.name => {
                 saved.name = snapshot.server.name.clone();

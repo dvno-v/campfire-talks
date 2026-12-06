@@ -20,6 +20,8 @@ mod text;
 mod worker;
 
 use std::path::PathBuf;
+
+use slint::ComponentHandle;
 use std::time::Duration;
 
 slint::include_modules!();
@@ -33,7 +35,11 @@ pub fn run(store: store::Store, link: Option<String>) -> Result<(), slint::Platf
         .build()
         .map_err(|error| slint::PlatformError::Other(error.to_string()))?;
     let ui = AppWindow::new()?;
-    ui.set_touch_screen(cfg!(target_os = "android"));
+    // CAMPFIRE_APP_TOUCH shows the touch-screen layout on a desktop, for
+    // trying it out.
+    ui.global::<AppState>().set_touch_screen(
+        cfg!(target_os = "android") || std::env::var_os("CAMPFIRE_APP_TOUCH").is_some(),
+    );
     controller::install(&ui, runtime.handle().clone(), store);
     if let Some(link) = link {
         controller::with(|c| c.open_link(&link));
