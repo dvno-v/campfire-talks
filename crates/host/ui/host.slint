@@ -226,10 +226,14 @@ component SetupScreen inherits Rectangle {
     background: Palette.bg;
     // Why the main button is greyed out, if it is.
     property <string> missing: Host.setup-name == "" ? "Give your server a name to continue." : Host.setup-target == "vps" && Host.vps-host == "" ? "Enter the server's address to continue." : "";
+    // A warm glow behind the card: a circle, so it fades out before its
+    // edges instead of stopping at a straight line.
     Rectangle {
-        y: -root.height * 0.25;
-        width: root.width * 1.2;
-        height: root.height * 0.9;
+        width: max(root.width, root.height) * 1.2;
+        height: self.width;
+        x: (root.width - self.width) / 2;
+        y: root.height * 0.3 - self.height / 2;
+        border-radius: self.width / 2;
         background: @radial-gradient(circle, Palette.accent.with-alpha(0.14) 0%, transparent 70%);
     }
     scroll := ScrollView {
