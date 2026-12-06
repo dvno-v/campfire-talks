@@ -279,6 +279,8 @@ component CallPersonRow inherits HorizontalLayout {
         source: root.person.deafened ? Icons.headphones-off : Icons.mic-off;
         size: 13px;
         tint: Palette.danger;
+        accessible-role: image;
+        accessible-label: root.person.deafened ? "Call sound off" : "Muted";
     }
 }
 

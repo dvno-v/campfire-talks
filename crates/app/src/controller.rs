@@ -762,6 +762,15 @@ impl Controller {
             Timer::single_shot(Duration::from_millis(800), move || {
                 with(|c| crate::actions::preview(c, &what));
             });
+            // Keys to press once it's open, for trying the keyboard.
+            if let Ok(keys) = std::env::var("CAMPFIRE_APP_PREVIEW_KEYS") {
+                Timer::single_shot(Duration::from_millis(1600), move || {
+                    // Outside the controller, as the keys may call back into it.
+                    if let Some(ui) = peek(|c| Some(c.ui())) {
+                        crate::actions::press_keys(&ui, &keys);
+                    }
+                });
+            }
         }
     }
 

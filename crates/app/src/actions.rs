@@ -365,6 +365,13 @@ pub fn preview(c: &mut Controller, what: &str) {
                 with(Controller::toggle_share_screen)
             });
         }
+        // A call in a direct conversation: the strip above its messages.
+        "strip" => {
+            preview(c, "direct");
+            if let Some(channel) = c.current().and_then(|s| s.channel) {
+                c.join_call(channel);
+            }
+        }
         "call" | "watch" => {
             let found = c
                 .current()
@@ -400,6 +407,31 @@ pub fn preview(c: &mut Controller, what: &str) {
             }
         }
         _ => {}
+    }
+}
+
+/// For trying the keyboard while developing: types `keys` into the window,
+/// with `<esc>`, `<tab>`, `<enter>` and `<space>` for those keys.
+pub fn press_keys(ui: &AppWindow, keys: &str) {
+    use slint::platform::{Key, WindowEvent};
+    let mut rest = keys;
+    while let Some(c) = rest.chars().next() {
+        let (text, len): (SharedString, usize) = [
+            ("<esc>", Key::Escape),
+            ("<tab>", Key::Tab),
+            ("<enter>", Key::Return),
+            ("<space>", Key::Space),
+        ]
+        .into_iter()
+        .find(|(name, _)| rest.starts_with(name))
+        .map_or_else(
+            || (c.to_string().into(), c.len_utf8()),
+            |(name, key)| (key.into(), name.len()),
+        );
+        rest = &rest[len..];
+        let window = ui.window();
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.dispatch_event(WindowEvent::KeyReleased { text });
     }
 }
 

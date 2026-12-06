@@ -781,8 +781,12 @@ export component Composer inherits VerticalLayout {
     changed watched-edit => {
         input.focus();
     }
+    // Not on a touch screen, where it would pop up the keyboard over the
+    // conversation just opened.
     changed watched-channel => {
-        input.focus();
+        if !root.touch-screen {
+            input.focus();
+        }
     }
     // Dialogs take the keyboard; back to writing once they close. Not on
     // a touch screen, where that would pop up the keyboard unasked.

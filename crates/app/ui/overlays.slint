@@ -9,10 +9,13 @@ component Popover inherits Rectangle {
     in property <length> card-width: 360px;
     in property <length> card-height: 420px;
     callback close();
-    // Takes the keyboard, so Escape lands here; a popover with a search
-    // field focuses it afterwards.
+    // Runs once the popover has the keyboard: focus a field here.
+    callback opened();
+    // Takes the keyboard, so Escape lands here, then lets the popover
+    // move it to its search field.
     init => {
         keys.focus();
+        root.opened();
     }
     keys := FocusScope {
         key-pressed(event) => {
@@ -149,7 +152,7 @@ export component EmojiPicker inherits Popover {
             horizontal-alignment: center;
         }
     }
-    init => {
+    opened => {
         search.focus-input();
     }
 }
@@ -308,7 +311,7 @@ export component GifPicker inherits Popover {
             }
         }
     }
-    init => {
+    opened => {
         search.focus-input();
     }
 }
@@ -359,7 +362,7 @@ export component SaveGifDialog inherits Modal {
             }
         }
     }
-    init => {
+    opened => {
         tags.focus-input();
     }
 }
@@ -982,7 +985,7 @@ export component ChannelEditor inherits Modal {
             }
         }
     }
-    init => {
+    opened => {
         name.focus-input();
     }
 }

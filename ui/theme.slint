@@ -694,11 +694,14 @@ export component Modal inherits Rectangle {
     in property <length> card-height: 0px;
     in property <bool> dismissable: true;
     callback close();
+    // Runs once the dialog has the keyboard: focus a field here.
+    callback opened();
     background: Palette.scrim;
-    // Takes the keyboard from whatever was behind, so Escape lands here.
-    // A dialog that focuses one of its fields in `init` does so after this.
+    // Takes the keyboard from whatever was behind, so Escape lands here,
+    // then lets the dialog move it to one of its fields.
     init => {
         keys.focus();
+        root.opened();
     }
     keys := FocusScope {
         key-pressed(event) => {

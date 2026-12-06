@@ -32,11 +32,13 @@ component Step inherits HorizontalLayout {
 export component JoinScreen inherits Rectangle {
     background: Palette.bg;
     // A warm glow behind the card.
+    // A circle, so the glow fades out before its edges.
     Rectangle {
-        y: -root.height * 0.25;
-        width: root.width * 1.2;
-        height: root.height * 0.9;
-        border-radius: root.width;
+        width: max(root.width, root.height) * 1.2;
+        height: self.width;
+        x: (root.width - self.width) / 2;
+        y: root.height * 0.3 - self.height / 2;
+        border-radius: self.width / 2;
         background: @radial-gradient(circle, Palette.accent.with-alpha(0.14) 0%, transparent 70%);
     }
     // Scrolls when the window is too short for the card, as on a phone
