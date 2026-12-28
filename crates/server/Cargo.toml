@@ -16,7 +16,7 @@ gif = "0.14.2"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs"] }
-rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 serde_json = "1.0.154"
 sha2 = "0.11.3"
